@@ -1,0 +1,463 @@
+import Decimal from "decimal.js";
+import {
+  calculateFee,
+  calculateRoundTrip,
+  priceInput,
+  quantityInput,
+  tickSize,
+  validateFees,
+  type Asset,
+  type FeeProfile,
+} from "../core/calculator";
+import { estimatePlan } from "./planner";
+import { INTRADAY_TIMES } from "./chart";
+
+/** A single quote sampled on the intraday time axis. */
+export interface PricePoint {
+  time: string;
+  price: string;
+  /** Cumulative volume in lots (手). Optional for hand-entered series. */
+  volume?: string;
+  /** Cumulative turnover in yuan. When present with volume, builds the VWAP line. */
+  amount?: string | null;
+}
+
+export type AutoTDirection = "both" | "forward" | "reverse";
+
+export interface AutoTConfig {
+  asset: Asset;
+  fees: FeeProfile;
+  /** Shares per T cycle; must be a multiple of 100. */
+  quantity: string;
+  /** Opening position held through the session. Must be >= quantity. */
+  baseQuantity: string;
+  /** Cash available for buy legs. */
+  cash: string;
+  /** VWAP deviation threshold in percent, e.g. "0.5". */
+  deviation: string;
+  /** Minimum net profit in yuan per matched cycle, after all fees. */
+  minNetProfit: string;
+  /** Maximum completed cycles in the session; 0 means unlimited. */
+  maxCycles: number;
+  /** Force-close an open leg after this many sampled bars; 0 means hold to end. */
+  maxHoldBars: number;
+  /** Backtests close at the last bar; live simulation keeps the open leg. */
+  forceCloseAtEnd?: boolean;
+  direction: AutoTDirection;
+}
+
+export interface SimTrade {
+  index: number;
+  time: string;
+  side: "buy" | "sell";
+  price: string;
+  quantity: string;
+  avg: string;
+  cycle: number;
+  reason: string;
+}
+
+export interface SimCycle {
+  index: number;
+  type: "forward" | "reverse";
+  quantity: string;
+  openTime: string;
+  openPrice: string;
+  closeTime: string;
+  closePrice: string;
+  gross: string;
+  fees: string;
+  net: string;
+  closeReason: string;
+}
+
+export interface EquityPoint {
+  index: number;
+  time: string;
+  price: string;
+  avg: string;
+  cumulativeNet: string;
+  openLegValue: string;
+}
+
+export interface AutoTSummary {
+  cycles: number;
+  wins: number;
+  losses: number;
+  flats: number;
+  winRate: string;
+  totalNet: string;
+  totalGross: string;
+  totalFees: string;
+  avgNetPerCycle: string;
+  maxDrawdown: string;
+  finalCash: string;
+  finalAvailable: string;
+  maxSharedCycles: number;
+  buyHoldNet: string;
+  excessNet: string;
+}
+
+export interface AutoTResult {
+  avgLine: string[];
+  trades: SimTrade[];
+  cycles: SimCycle[];
+  equity: EquityPoint[];
+  summary: AutoTSummary;
+  notes: string[];
+}
+
+const D = (value: Decimal.Value) => new Decimal(value);
+const num = (value: string | number | Decimal, label: string) => {
+  const d = D(value as Decimal.Value);
+  if (!d.isFinite()) throw new Error(`${label}无效`);
+  return d;
+};
+
+function validateConfig(config: AutoTConfig): void {
+  validateFees(config.fees);
+  const qty = quantityInput(config.quantity);
+  const base = quantityInput(config.baseQuantity);
+  if (base.lt(qty))
+    throw new Error("底仓不能小于单次做T数量，否则没有可卖出的股票");
+  num(config.cash, "可用现金");
+  if (D(config.cash).lt(0)) throw new Error("可用现金不能为负");
+  const dev = num(config.deviation, "均价线偏离阈值");
+  if (dev.lt(0) || dev.gt(20)) throw new Error("均价线偏离阈值须在 0 至 20 之间");
+  const minNet = num(config.minNetProfit, "单次净利门槛");
+  if (minNet.lt(0)) throw new Error("单次净利门槛不能为负");
+  if (!Number.isInteger(config.maxCycles) || config.maxCycles < 0)
+    throw new Error("最多做T次数须为非负整数");
+  if (!Number.isInteger(config.maxHoldBars) || config.maxHoldBars < 0)
+    throw new Error("最长持有分钟数须为非负整数");
+}
+
+/**
+ * VWAP-style average line. Real chart points carry cumulative turnover+volume,
+ * so the line matches the app's yellow 均价线; hand-entered series fall back to
+ * a volume-weighted running mean of price.
+ */
+export function averageLine(points: PricePoint[]): string[] {
+  const useTurnover =
+    points.length > 0 &&
+    points.some((p) => p.amount != null && p.volume != null && num(p.volume!, "成交量").gt(0));
+  let cumAmount = D(0),
+    cumVolume = D(0),
+    weightedPrice = D(0),
+    weight = D(0);
+  return points.map((p) => {
+    const price = num(p.price, "价格");
+    if (useTurnover && p.amount != null && p.volume != null) {
+      const volume = num(p.volume, "成交量");
+      if (volume.gt(0)) {
+        cumAmount = num(p.amount, "成交额");
+        cumVolume = volume.mul(100);
+        return cumAmount.div(cumVolume).toFixed(4);
+      }
+    }
+    const w = p.volume != null && num(p.volume, "成交量").gt(0) ? num(p.volume, "成交量") : D(1);
+    weightedPrice = weightedPrice.plus(price.mul(w));
+    weight = weight.plus(w);
+    return weightedPrice.div(weight).toFixed(4);
+  });
+}
+
+interface OpenLeg {
+  type: "forward" | "reverse";
+  price: string;
+  time: string;
+  index: number;
+  cycle: number;
+}
+
+/**
+ * Deterministic simulation of均价线偏离+价差门槛 over a fixed price series.
+ * One leg is open at a time; completed cycles restore the opening position but
+ * reduce same-day sellable shares because shares bought today are T+1 locked.
+ */
+export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult {
+  validateConfig(config);
+  const notes: string[] = [];
+  if (!points.length) throw new Error("价格序列为空，无法回测");
+  for (const p of points) priceInput(p.price, config.asset);
+
+  const qty = quantityInput(config.quantity);
+  const base = quantityInput(config.baseQuantity);
+  const dev = num(config.deviation, "均价线偏离阈值").div(100);
+  const minNet = num(config.minNetProfit, "单次净利门槛");
+  const tick = tickSize(config.asset);
+  const maxShared = base.div(qty).floor().toNumber();
+
+  const avgLine = averageLine(points);
+  const trades: SimTrade[] = [];
+  const cycles: SimCycle[] = [];
+  const equity: EquityPoint[] = [];
+  let cash = D(config.cash);
+  let available = base;
+  let open: OpenLeg | null = null;
+  let cycleNo = 0;
+  let cumulativeNet = D(0);
+  let peak = D(0),
+    maxDrawdown = D(0);
+
+  const closeLeg = (p: PricePoint, index: number, avg: string, closeReason: string) => {
+    if (!open) return;
+    const leg = open;
+    const price = p.price;
+    let gross: Decimal, fees: Decimal, net: Decimal, buyPrice: string, sellPrice: string;
+    if (leg.type === "forward") {
+      buyPrice = leg.price;
+      sellPrice = price;
+      const trip = calculateRoundTrip({
+        asset: config.asset,
+        buyPrice,
+        sellPrice,
+        quantity: config.quantity,
+        fees: config.fees,
+      });
+      gross = D(trip.gross);
+      fees = D(trip.totalFees);
+      net = D(trip.net);
+      available = available.minus(qty);
+      cash = cash.plus(D(trip.sell.cash));
+      trades.push({
+        index, time: p.time, side: "sell", price, quantity: config.quantity, avg,
+        cycle: leg.cycle, reason: closeReason,
+      });
+    } else {
+      sellPrice = leg.price;
+      buyPrice = price;
+      const plan = estimatePlan({
+        asset: config.asset,
+        buyPrice,
+        sellPrice,
+        buyQty: config.quantity,
+        sellQty: config.quantity,
+        fees: config.fees,
+      });
+      gross = D(plan.gross);
+      fees = D(plan.allocatedFees);
+      net = D(plan.exactProfit);
+      const buy = calculateFee({
+        asset: config.asset, side: "buy", price, quantity: config.quantity, fees: config.fees,
+      });
+      if (cash.lt(D(buy.cash)))
+        notes.push(`${p.time} 现金不足以回补反T卖出，按模拟口径允许资金为负，请核对资金`);
+      cash = cash.minus(D(buy.cash));
+      trades.push({
+        index, time: p.time, side: "buy", price, quantity: config.quantity, avg,
+        cycle: leg.cycle, reason: closeReason,
+      });
+    }
+    cycles.push({
+      index: leg.cycle,
+      type: leg.type,
+      quantity: config.quantity,
+      openTime: leg.time,
+      openPrice: leg.price,
+      closeTime: p.time,
+      closePrice: price,
+      gross: gross.toFixed(2),
+      fees: fees.toFixed(2),
+      net: net.toFixed(2),
+      closeReason,
+    });
+    cumulativeNet = cumulativeNet.plus(net);
+    peak = Decimal.max(peak, cumulativeNet);
+    maxDrawdown = Decimal.max(maxDrawdown, peak.minus(cumulativeNet));
+    open = null;
+  };
+
+  const live = config.forceCloseAtEnd === false;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const price = D(p.price);
+    const avg = D(avgLine[i]);
+    const avgText = avgLine[i];
+
+    if (open) {
+      const held = i - open.index;
+      const thresholdHit =
+        open.type === "forward"
+          ? D(calculateRoundTrip({
+              asset: config.asset,
+              buyPrice: open.price,
+              sellPrice: p.price,
+              quantity: config.quantity,
+              fees: config.fees,
+            }).net).gte(minNet)
+          : D(estimatePlan({
+              asset: config.asset,
+              buyPrice: p.price,
+              sellPrice: open.price,
+              buyQty: config.quantity,
+              sellQty: config.quantity,
+              fees: config.fees,
+            }).exactProfit).gte(minNet);
+
+      const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
+      const atEnd = i === points.length - 1;
+      if (thresholdHit || timeStop || (atEnd && config.forceCloseAtEnd !== false)) {
+        closeLeg(
+          p, i, avgText,
+          atEnd && !thresholdHit && config.forceCloseAtEnd !== false
+            ? "收盘平仓"
+            : timeStop && !thresholdHit
+              ? "时间止损"
+              : "达到净利门槛",
+        );
+      }
+    }
+
+    if (
+      !open &&
+      (live || i < points.length - 1) &&
+      (config.maxCycles === 0 || cycleNo < config.maxCycles) &&
+      available.gte(qty)
+    ) {
+      const wantForward =
+        (config.direction === "both" || config.direction === "forward") &&
+        price.lte(avg.mul(D(1).minus(dev)));
+      const wantReverse =
+        (config.direction === "both" || config.direction === "reverse") &&
+        price.gte(avg.mul(D(1).plus(dev)));
+
+      if (wantForward) {
+        const buy = calculateFee({
+          asset: config.asset, side: "buy", price: p.price, quantity: config.quantity, fees: config.fees,
+        });
+        if (cash.gte(D(buy.cash))) {
+          cash = cash.minus(D(buy.cash));
+          cycleNo++;
+          open = { type: "forward", price: p.price, time: p.time, index: i, cycle: cycleNo };
+          trades.push({
+            index: i, time: p.time, side: "buy", price: p.price, quantity: config.quantity,
+            avg: avgText, cycle: cycleNo, reason: "低于均价线·正T买入",
+          });
+        } else if (config.direction !== "reverse") {
+          notes.push(`${p.time} 现金不足，正T买入信号未执行`);
+        }
+      } else if (wantReverse) {
+        const sell = calculateFee({
+          asset: config.asset, side: "sell", price: p.price, quantity: config.quantity, fees: config.fees,
+        });
+        cash = cash.plus(D(sell.cash));
+        available = available.minus(qty);
+        cycleNo++;
+        open = { type: "reverse", price: p.price, time: p.time, index: i, cycle: cycleNo };
+        trades.push({
+          index: i, time: p.time, side: "sell", price: p.price, quantity: config.quantity,
+          avg: avgText, cycle: cycleNo, reason: "高于均价线·反T卖出",
+        });
+      }
+    }
+
+    let openLegValue = D(0);
+    if (open) {
+      const l = open;
+      openLegValue =
+        l.type === "forward"
+          ? price.minus(D(l.price)).mul(qty)
+          : D(l.price).minus(price).mul(qty);
+    }
+    equity.push({
+      index: i,
+      time: p.time,
+      price: p.price,
+      avg: avgText,
+      cumulativeNet: cumulativeNet.toFixed(2),
+      openLegValue: openLegValue.toFixed(2),
+    });
+  }
+
+  if (open && !live) {
+    notes.push("价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓");
+  } else if (open) {
+    notes.push("当前仍有未平仓腿，实时模拟继续等待下一次报价平仓");
+  }
+
+  const wins = cycles.filter((c) => D(c.net).gt(0)).length;
+  const losses = cycles.filter((c) => D(c.net).lt(0)).length;
+  const flats = cycles.length - wins - losses;
+  const totalNet = cycles.reduce((s, c) => s.plus(c.net), D(0));
+  const totalGross = cycles.reduce((s, c) => s.plus(c.gross), D(0));
+  const totalFees = cycles.reduce((s, c) => s.plus(c.fees), D(0));
+  const holdTrip = calculateRoundTrip({
+    asset: config.asset,
+    buyPrice: points[0].price,
+    sellPrice: points[points.length - 1].price,
+    quantity: base.toString(),
+    fees: config.fees,
+  });
+  const buyHoldNet = holdTrip.net;
+
+  return {
+    avgLine,
+    trades,
+    cycles,
+    equity,
+    summary: {
+      cycles: cycles.length,
+      wins,
+      losses,
+      flats,
+      winRate: cycles.length ? D(wins).div(cycles.length).mul(100).toFixed(1) : "0.0",
+      totalNet: totalNet.toFixed(2),
+      totalGross: totalGross.toFixed(2),
+      totalFees: totalFees.toFixed(2),
+      avgNetPerCycle: cycles.length ? totalNet.div(cycles.length).toFixed(2) : "0.00",
+      maxDrawdown: maxDrawdown.toFixed(2),
+      finalCash: cash.toFixed(2),
+      finalAvailable: available.toString(),
+      maxSharedCycles: maxShared,
+      buyHoldNet,
+      excessNet: totalNet.minus(buyHoldNet).toFixed(2),
+    },
+    notes,
+  };
+}
+
+/** Deterministic mean-reverting walk for browser preview and demos. */
+export function demoPoints(options: {
+  count?: number;
+  start?: string;
+  seed?: number;
+  volatility?: string;
+} = {}): PricePoint[] {
+  const count = Math.min(options.count ?? 240, INTRADAY_TIMES.length);
+  const start = options.start ?? "10.00";
+  const volatility = options.volatility ?? "0.004";
+  let seed = options.seed ?? 20261214;
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed / 2147483648;
+  };
+  const anchor = num(start, "起始价");
+  const vol = num(volatility, "波动率");
+  let price = anchor;
+  let cumAmount = D(0),
+    cumVolume = D(0);
+  const points: PricePoint[] = [];
+  for (let i = 0; i < count; i++) {
+    const drift = anchor.minus(price).mul("0.06");
+    const shock = D(rand() - 0.5).mul(2).mul(vol).mul(anchor);
+    price = Decimal.max(D("0.01"), price.plus(drift).plus(shock)).toDecimalPlaces(
+      configDecimals("stock"),
+    );
+    const lots = Math.floor(20 + rand() * 180);
+    cumVolume = cumVolume.plus(lots);
+    cumAmount = cumAmount.plus(price.mul(lots).mul(100));
+    const time = INTRADAY_TIMES[i];
+    points.push({
+      time: `${time.slice(0, 2)}:${time.slice(2)}`,
+      price: price.toFixed(2),
+      volume: cumVolume.toString(),
+      amount: cumAmount.toFixed(2),
+    });
+  }
+  return points;
+}
+
+function configDecimals(asset: Asset): number {
+  return asset === "stock" ? 2 : 3;
+}

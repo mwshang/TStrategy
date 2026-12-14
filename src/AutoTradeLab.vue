@@ -1,0 +1,529 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import Decimal from "decimal.js";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import type { Account, Security } from "./sim/model";
+import { shanghaiDate } from "./sim/model";
+import { replay } from "./sim/ledger";
+import {
+  autoTradeDefaults,
+  loadAutoTradeSettings,
+  saveAutoTradeSettings,
+  type AutoTradeSettings,
+} from "./sim/autoTradeSettings";
+import {
+  runAutoT,
+  demoPoints,
+  type AutoTConfig,
+  type AutoTResult,
+  type PricePoint,
+  type EquityPoint,
+} from "./sim/autoT";
+import type { ChartData } from "./sim/chart";
+import type { Quote } from "./quotes";
+
+const props = defineProps<{
+  account: Account;
+  symbol: string;
+  quotes: Record<string, Quote>;
+}>();
+
+const settings = reactive<AutoTradeSettings>(loadAutoTradeSettings());
+const mode = ref<"backtest" | "live">("backtest");
+const source = ref<"demo" | "chart">("demo");
+const running = ref(false);
+const status = ref("选择证券与参数后运行回测");
+const error = ref("");
+const result = ref<AutoTResult | null>(null);
+const chartLoading = ref(false);
+
+const securities = computed(() => props.account.securities);
+const selected = computed(
+  () =>
+    securities.value.find((s) => s.id === settings.securityId) ??
+    securities.value[0],
+);
+const quote = computed(() =>
+  selected.value ? props.quotes[selected.value.id] : undefined,
+);
+const ledger = computed(() => replay(props.account));
+const position = computed(() =>
+  selected.value ? ledger.value.positions[selected.value.id] : undefined,
+);
+const fees = computed(() =>
+  selected.value ? props.account.profiles[selected.value.asset] : null,
+);
+
+const config = computed<AutoTConfig | null>(() => {
+  const s = selected.value;
+  if (!s || !fees.value) return null;
+  return {
+    asset: s.asset,
+    fees: fees.value,
+    quantity: settings.quantity,
+    baseQuantity: settings.baseQuantity,
+    cash: settings.cash,
+    deviation: settings.deviation,
+    minNetProfit: settings.minNetProfit,
+    maxCycles: Number(settings.maxCycles) || 0,
+    maxHoldBars: Number(settings.maxHoldBars) || 0,
+    direction: settings.direction,
+    forceCloseAtEnd: mode.value === "backtest",
+  };
+});
+
+function fmt(value: string | number | null | undefined, digits = 2) {
+  if (value == null) return "—";
+  try {
+    return new Decimal(value).toNumber().toLocaleString("zh-CN", {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    });
+  } catch {
+    return String(value);
+  }
+}
+const tone = (value: string | null | undefined) =>
+  value && new Decimal(value).gt(0)
+    ? "gain"
+    : value && new Decimal(value).lt(0)
+      ? "loss"
+      : "";
+
+watch(
+  settings,
+  () => saveAutoTradeSettings(settings),
+  { deep: true },
+);
+
+function useAccountPosition() {
+  if (!selected.value || !position.value) return;
+  const q = position.value.quantity;
+  if (new Decimal(q).gt(0)) {
+    settings.baseQuantity = q;
+    settings.cash = ledger.value.cash;
+    status.value = `已带入账本持仓 ${q} 股/份与可用现金`;
+  } else status.value = "账本中该证券无持仓，请手动填写底仓";
+}
+
+function useQuotePrice() {
+  if (quote.value) {
+    settings.startPrice = quote.value.latest;
+    status.value = `已带入最新价 ${quote.value.latest}`;
+  } else status.value = "当前无实时报价，请在桌面版打开行情";
+}
+
+async function fetchChartPoints(): Promise<PricePoint[]> {
+  if (!selected.value) throw new Error("请先选择证券");
+  if (!isTauri()) throw new Error("浏览器预览无历史分时，请用演示数据或打开桌面版");
+  const data = await invoke<ChartData>("fetch_chart", {
+    market: selected.value.market,
+    code: selected.value.code,
+    mode: "intraday",
+    background: false,
+  });
+  const session = data.sessions[0];
+  if (!session || !session.points.length) throw new Error("该证券暂无当日分时数据");
+  return session.points
+    .filter((p) => Number(p.price) > 0)
+    .map((p) => ({
+      time: p.time.slice(0, 2) + ":" + p.time.slice(2, 4),
+      price: p.price,
+      volume: p.volume,
+      amount: p.amount,
+    }));
+}
+
+async function runBacktest() {
+  error.value = "";
+  result.value = null;
+  if (!config.value) {
+    error.value = "请选择证券并确认费率";
+    return;
+  }
+  running.value = true;
+  status.value = "正在准备价格序列…";
+  try {
+    const points =
+      source.value === "chart"
+        ? await fetchChartPoints()
+        : demoPoints({
+            count: Number(settings.demoCount) || 240,
+            start: settings.startPrice,
+            seed: Number(settings.seed) || 20261214,
+            volatility: settings.volatility,
+          });
+    result.value = runAutoT(config.value, points);
+    status.value =
+      source.value === "chart"
+        ? `回测完成 · 基于当日真实分时 ${points.length} 个采样点`
+        : `回测完成 · 基于可复现演示序列 ${points.length} 个采样点（非真实行情）`;
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+    status.value = "回测未执行";
+  } finally {
+    running.value = false;
+  }
+}
+
+const livePoints = ref<PricePoint[]>([]);
+const liveResult = ref<AutoTResult | null>(null);
+let liveTimer: ReturnType<typeof setInterval> | undefined;
+let liveCursor = 0;
+const liveFeed = ref<"quote" | "replay">("replay");
+
+function stepLive(price?: string) {
+  if (!config.value) return;
+  let p = price;
+  if (p === undefined) {
+    const demo = demoPoints({
+      count: Number(settings.demoCount) || 240,
+      start: settings.startPrice,
+      seed: Number(settings.seed) || 20261214,
+      volatility: settings.volatility,
+    });
+    const next = demo[liveCursor % demo.length];
+    liveCursor++;
+    p = next.price;
+  }
+  const time = new Date().toLocaleTimeString("zh-CN", {
+    hour12: false,
+    timeZone: "Asia/Shanghai",
+  });
+  livePoints.value.push({ time, price: p });
+  if (livePoints.value.length > 500) livePoints.value.shift();
+  liveResult.value = runAutoT(
+    { ...config.value, forceCloseAtEnd: false },
+    livePoints.value,
+  );
+  status.value = `实时模拟 · 已接收 ${livePoints.value.length} 个报价点`;
+}
+
+function startLive() {
+  error.value = "";
+  if (!config.value) {
+    error.value = "请先选择证券并确认费率";
+    return;
+  }
+  if (!livePoints.value.length) {
+    livePoints.value = [];
+    liveCursor = 0;
+    stepLive(quote.value?.latest);
+  }
+  running.value = true;
+  status.value = "实时模拟运行中";
+  if (liveFeed.value === "replay") {
+    liveTimer = setInterval(() => stepLive(), 1000);
+  } else {
+    if (!quote.value) {
+      running.value = false;
+      error.value = "当前无实时报价，请切换到演示步进或打开桌面版行情";
+      return;
+    }
+    liveTimer = setInterval(() => stepLive(quote.value?.latest), 3000);
+  }
+}
+
+function stopLive() {
+  running.value = false;
+  if (liveTimer) clearInterval(liveTimer);
+  liveTimer = undefined;
+  status.value = "实时模拟已暂停";
+}
+
+function resetLive() {
+  stopLive();
+  livePoints.value = [];
+  liveResult.value = null;
+  liveCursor = 0;
+  status.value = "实时模拟已重置";
+}
+
+onMounted(() => {
+  if (
+    securities.value.length &&
+    !securities.value.some((s) => s.id === settings.securityId)
+  )
+    settings.securityId = securities.value[0].id;
+});
+
+onBeforeUnmount(() => {
+  if (liveTimer) clearInterval(liveTimer);
+});
+
+watch(mode, () => {
+  result.value = null;
+  error.value = "";
+  status.value = mode.value === "backtest" ? "选择参数后运行回测" : "配置后启动实时模拟";
+});
+
+const shown = computed(() => (mode.value === "backtest" ? result.value : liveResult.value));
+const summary = computed(() => shown.value?.summary ?? null);
+
+function chartGeometry(equity: EquityPoint[]) {
+  const width = 720;
+  const height = 220;
+  const pad = { l: 48, r: 12, t: 12, b: 24 };
+  const innerW = width - pad.l - pad.r;
+  const innerH = height - pad.t - pad.b;
+  const n = equity.length;
+  const prices = equity.flatMap((e) => [Number(e.price), Number(e.avg)]);
+  const nets = equity.map((e) => Number(e.cumulativeNet));
+  const pMin = Math.min(...prices, 0);
+  const pMax = Math.max(...prices, 1);
+  const nMin = Math.min(...nets, 0);
+  const nMax = Math.max(...nets, 1);
+  const x = (i: number) => pad.l + (n <= 1 ? innerW / 2 : (i / (n - 1)) * innerW);
+  const yp = (v: number) => pad.t + innerH - ((v - pMin) / (pMax - pMin || 1)) * innerH;
+  const yn = (v: number) => pad.t + innerH - ((v - nMin) / (nMax - nMin || 1)) * innerH;
+  const path = (vals: number[], y: (v: number) => number) =>
+    vals.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  return {
+    width, height, pad, x,
+    pricePath: path(equity.map((e) => Number(e.price)), yp),
+    avgPath: path(equity.map((e) => Number(e.avg)), yp),
+    netPath: path(nets, yn),
+    zeroY: yn(0),
+    pMin, pMax, nMin, nMax,
+  };
+}
+
+const geometry = computed(() =>
+  shown.value && shown.value.equity.length
+    ? chartGeometry(shown.value.equity)
+    : null,
+);
+</script>
+
+<template>
+  <section class="auto-lab">
+    <div class="lab-head">
+      <div>
+        <h2>自动做 T 模拟</h2>
+        <p>均价线偏离 + 净价差门槛策略 · 先回测验证，再实时模拟 · 不连接券商、不下真实委托</p>
+      </div>
+      <div class="segmented">
+        <button :class="{ active: mode === 'backtest' }" @click="mode = 'backtest'">历史回测</button>
+        <button :class="{ active: mode === 'live' }" @click="mode = 'live'">实时模拟</button>
+      </div>
+    </div>
+
+    <div class="lab-grid">
+      <aside class="lab-panel lab-config">
+        <div class="section-heading"><h3>策略参数</h3></div>
+
+        <label class="lab-field">
+          <span>证券</span>
+          <select v-model="settings.securityId">
+            <option v-for="s in securities" :key="s.id" :value="s.id">
+              {{ s.name }} {{ s.code }}（{{ s.asset === "stock" ? "股票" : "ETF" }}）
+            </option>
+          </select>
+        </label>
+
+        <div class="lab-quick">
+          <button @click="useAccountPosition">带入账本持仓</button>
+          <button @click="useQuotePrice">带入最新价</button>
+        </div>
+
+        <div class="lab-field-row">
+          <label class="lab-field">
+            <span>底仓数量</span>
+            <input v-model="settings.baseQuantity" inputmode="numeric" />
+          </label>
+          <label class="lab-field">
+            <span>每次T数量</span>
+            <input v-model="settings.quantity" inputmode="numeric" />
+          </label>
+        </div>
+
+        <label class="lab-field">
+          <span>可用现金（元）</span>
+          <input v-model="settings.cash" inputmode="decimal" />
+        </label>
+
+        <label class="lab-field">
+          <span>做T方向</span>
+          <select v-model="settings.direction">
+            <option value="both">双向（正T + 反T）</option>
+            <option value="forward">仅正T（先买后卖）</option>
+            <option value="reverse">仅反T（先卖后买）</option>
+          </select>
+        </label>
+
+        <div class="lab-field-row">
+          <label class="lab-field">
+            <span>均价线偏离 %</span>
+            <input v-model="settings.deviation" inputmode="decimal" />
+          </label>
+          <label class="lab-field">
+            <span>单次净利门槛（元）</span>
+            <input v-model="settings.minNetProfit" inputmode="decimal" />
+          </label>
+        </div>
+
+        <div class="lab-field-row">
+          <label class="lab-field">
+            <span>最多次数（0不限）</span>
+            <input v-model="settings.maxCycles" inputmode="numeric" />
+          </label>
+          <label class="lab-field">
+            <span>时间止损（分钟）</span>
+            <input v-model="settings.maxHoldBars" inputmode="numeric" />
+          </label>
+        </div>
+
+        <template v-if="mode === 'backtest'">
+          <label class="lab-field">
+            <span>数据来源</span>
+            <select v-model="source">
+              <option value="demo">演示序列（可复现，非真实行情）</option>
+              <option value="chart">当日真实分时（需桌面版行情）</option>
+            </select>
+          </label>
+          <div class="lab-field-row">
+            <label class="lab-field">
+              <span>采样点数</span>
+              <input v-model="settings.demoCount" inputmode="numeric" />
+            </label>
+            <label class="lab-field">
+              <span>起始价</span>
+              <input v-model="settings.startPrice" inputmode="decimal" />
+            </label>
+          </div>
+          <div class="lab-field-row">
+            <label class="lab-field">
+              <span>波动率</span>
+              <input v-model="settings.volatility" inputmode="decimal" />
+            </label>
+            <label class="lab-field">
+              <span>随机种子</span>
+              <input v-model="settings.seed" inputmode="numeric" />
+            </label>
+          </div>
+          <button class="primary wide" :disabled="running" @click="runBacktest">
+            {{ running ? "回测中…" : "运行回测" }}
+          </button>
+        </template>
+
+        <template v-else>
+          <label class="lab-field">
+            <span>报价来源</span>
+            <select v-model="liveFeed">
+              <option value="replay">演示报价（每秒一点，便于观察）</option>
+              <option value="quote">实时行情（桌面版，每3秒）</option>
+            </select>
+          </label>
+          <div class="lab-actions">
+            <button v-if="!running" class="primary" @click="startLive">启动</button>
+            <button v-else @click="stopLive">暂停</button>
+            <button @click="stepLive(quote?.latest)">手动走一步</button>
+            <button @click="resetLive">重置</button>
+          </div>
+        </template>
+
+        <p v-if="error" class="lab-error">{{ error }}</p>
+        <p class="lab-status">{{ status }}</p>
+        <p class="lab-hint">
+          费用沿用「费用设置」中已确认的费率；每次做T会消耗当日可卖底仓（T+1）。演示数据仅用于验证策略逻辑，不代表真实行情或收益。
+        </p>
+      </aside>
+
+      <div class="lab-main">
+        <div v-if="summary" class="lab-kpis">
+          <div>
+            <span>配对净收益</span>
+            <strong :class="tone(summary.totalNet)">{{ fmt(summary.totalNet) }}<small>元</small></strong>
+          </div>
+          <div>
+            <span>配对次数</span>
+            <strong>{{ summary.cycles }}<small>次</small></strong>
+          </div>
+          <div>
+            <span>胜率</span>
+            <strong>{{ summary.winRate }}<small>%</small></strong>
+          </div>
+          <div>
+            <span>手续费合计</span>
+            <strong>{{ fmt(summary.totalFees) }}<small>元</small></strong>
+          </div>
+          <div>
+            <span>最大回撤</span>
+            <strong>{{ fmt(summary.maxDrawdown) }}<small>元</small></strong>
+          </div>
+          <div>
+            <span>相对持有超额</span>
+            <strong :class="tone(summary.excessNet)">{{ fmt(summary.excessNet) }}<small>元</small></strong>
+          </div>
+        </div>
+
+        <div v-if="geometry && shown" class="lab-panel lab-chart">
+          <div class="section-heading">
+            <h3>价格、均价线与累计净利</h3>
+            <span class="lab-legend">
+              <i class="dot price"></i>价格
+              <i class="dot avg"></i>均价线
+              <i class="dot net"></i>累计净利
+            </span>
+          </div>
+          <svg :viewBox="`0 0 ${geometry.width} ${geometry.height}`" preserveAspectRatio="none" class="lab-svg">
+            <line
+              :x1="geometry.pad.l" :x2="geometry.width - geometry.pad.r"
+              :y1="geometry.zeroY" :y2="geometry.zeroY" class="lab-zero"
+            />
+            <path :d="geometry.pricePath" class="lab-line price" />
+            <path :d="geometry.avgPath" class="lab-line avg" />
+            <path :d="geometry.netPath" class="lab-line net" />
+            <text :x="4" :y="geometry.pad.t + 10" class="lab-axis">
+              {{ fmt(geometry.pMax, 2) }}
+            </text>
+            <text :x="4" :y="geometry.height - geometry.pad.b" class="lab-axis">
+              {{ fmt(geometry.pMin, 2) }}
+            </text>
+          </svg>
+          <p class="lab-footnote">累计净利为已配对做T收益，不含持仓浮动盈亏；价格与净利用不同纵轴，仅看相对走势。</p>
+        </div>
+
+        <div v-if="shown" class="lab-panel lab-trades">
+          <div class="section-heading"><h3>配对明细</h3></div>
+          <div class="lab-table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th><th>类型</th><th>开仓时间</th><th>开仓价</th>
+                  <th>平仓价</th><th>价差收益</th><th>费用</th><th>净收益</th><th>平仓原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="c in shown.cycles" :key="c.index">
+                  <td>{{ c.index }}</td>
+                  <td>{{ c.type === "forward" ? "正T" : "反T" }}</td>
+                  <td>{{ c.openTime }}</td>
+                  <td class="mono">{{ c.openPrice }}</td>
+                  <td class="mono">{{ c.closePrice }}</td>
+                  <td class="mono">{{ fmt(c.gross) }}</td>
+                  <td class="mono">{{ fmt(c.fees) }}</td>
+                  <td class="mono" :class="tone(c.net)">{{ fmt(c.net) }}</td>
+                  <td>{{ c.closeReason }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低均价线偏离阈值或净利门槛。</p>
+          </div>
+          <p v-for="n in shown.notes" :key="n" class="lab-note">{{ n }}</p>
+        </div>
+
+        <div v-if="!shown" class="lab-empty-main">
+          <b>还没有模拟结果</b>
+          <p>
+            {{ mode === "backtest"
+              ? "点击「运行回测」查看策略在价格序列上的表现。"
+              : "点击「启动」或「手动走一步」开始实时模拟。" }}
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped src="./auto-lab.css"></style>

@@ -2603,7 +2603,8 @@ body,
   margin-top: auto;
   --button-height: var(--ui-field-height);
 }
-.desk-page:has(.recovery-center) {
+.desk-page:has(.recovery-center),
+.desk-page:has(.auto-lab) {
   overflow: auto;
   overscroll-behavior: contain;
 }

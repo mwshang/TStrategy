@@ -25,6 +25,7 @@ import MarketChart from "./components/MarketChart.vue";
 import LedgerWorkbench from "./LedgerWorkbench.vue";
 import RecoveryCenter from "./components/RecoveryCenter.vue";
 import PnlAnalysis from "./PnlAnalysis.vue";
+import AutoTradeLab from "./AutoTradeLab.vue";
 import SettingsHub from "./components/SettingsHub.vue";
 import StockAnalysisDrawer from "./ai/StockAnalysisDrawer.vue";
 import type { SecurityRef } from "./ai/types";
@@ -1232,6 +1233,7 @@ onBeforeUnmount(() => {
             { id: 'market', name: '自选与持仓' },
             { id: 'trades', name: '历史成交' },
             { id: 'analysis', name: '盈亏分析' },
+            { id: 'autotrade', name: '自动做T模拟' },
             { id: 'cash', name: '资金流水' },
             { id: 'settings', name: '设置' },
             { id: 'backup', name: '备份恢复' },
@@ -1908,6 +1910,13 @@ onBeforeUnmount(() => {
     />
     <section v-else-if="page === 'analysis'" class="desk-page">
       <PnlAnalysis :account="account" />
+    </section>
+    <section v-else-if="page === 'autotrade'" class="desk-page">
+      <AutoTradeLab
+        :account="account"
+        :symbol="selected"
+        :quotes="marketQuotes"
+      />
     </section>
     <section v-else-if="page === 'backup'" class="desk-page">
       <RecoveryCenter
