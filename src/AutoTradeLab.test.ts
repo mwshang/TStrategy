@@ -27,7 +27,7 @@ function makeAccount(): Account {
       },
     ],
     profiles: defaults,
-    feeConfirmed: { stock: true, etf: true, bond: true, gold: true },
+    feeConfirmed: { stock: true, etf: true },
   };
 }
 
