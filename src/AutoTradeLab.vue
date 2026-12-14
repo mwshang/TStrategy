@@ -89,7 +89,7 @@ const config = computed<AutoTConfig | null>(() => {
       deviation: settings.ruleDeviation === "1",
     },
     deviation: settings.deviation,
-    minNetProfit: settings.minNetProfit,
+    perShareMove: settings.perShareMove,
     maxCycles: Number(settings.maxCycles) || 0,
     maxHoldBars: Number(settings.maxHoldBars) || 0,
     forceCloseAtEnd: mode.value === "backtest",
@@ -381,10 +381,11 @@ function chartGeometry(equity: EquityPoint[]) {
   const n = equity.length;
   const prices = equity.flatMap((e) => [Number(e.price), Number(e.avg)]);
   const nets = equity.map((e) => Number(e.cumulativeNet));
+  const totals = equity.map((e) => Number(e.cumulativeWithFloating));
   const pMin = Math.min(...prices, 0);
   const pMax = Math.max(...prices, 1);
-  const nMin = Math.min(...nets, 0);
-  const nMax = Math.max(...nets, 1);
+  const nMin = Math.min(...nets, ...totals, 0);
+  const nMax = Math.max(...nets, ...totals, 1);
   const x = (i: number) => pad.l + (n <= 1 ? innerW / 2 : (i / (n - 1)) * innerW);
   const yp = (v: number) => pad.t + innerH - ((v - pMin) / (pMax - pMin || 1)) * innerH;
   const yn = (v: number) => pad.t + innerH - ((v - nMin) / (nMax - nMin || 1)) * innerH;
@@ -395,6 +396,7 @@ function chartGeometry(equity: EquityPoint[]) {
     pricePath: path(equity.map((e) => Number(e.price)), yp),
     avgPath: path(equity.map((e) => Number(e.avg)), yp),
     netPath: path(nets, yn),
+    totalPath: path(totals, yn),
     zeroY: yn(0),
     pMin, pMax, nMin, nMax,
   };
@@ -412,7 +414,7 @@ const geometry = computed(() =>
     <div class="lab-head">
       <div>
         <h2>自动做 T 模拟</h2>
-        <p>可组合信号（单根涨跌幅 / 成交量倍数 / 均价线偏离）+ 净价差门槛 · 先回测验证，再实时模拟 · 不连接券商</p>
+        <p>可组合信号（单根涨跌幅 / 成交量倍数 / 均价线偏离）+ 单股涨跌浮度 · 先回测验证，再实时模拟 · 不连接券商</p>
       </div>
       <div class="segmented">
         <button :class="{ active: mode === 'backtest' }" @click="mode = 'backtest'">历史回测</button>
@@ -516,8 +518,11 @@ const geometry = computed(() =>
         </div>
 
         <label class="lab-field">
-          <span>单次净利门槛（元）</span>
-          <input v-model="settings.minNetProfit" inputmode="decimal" />
+          <span>单股涨跌浮度（元/股）</span>
+          <input v-model="settings.perShareMove" inputmode="decimal" />
+          <small class="lab-field-hint">
+            开仓后每股价差达到此值即平仓，不按总金额判断：同样 0.05 元/股，100 股毛利 5 元、1000 股毛利 50 元，数量越多盈利越大；费用会单独列出并从净收益扣除。
+          </small>
         </label>
 
         <div class="lab-field-row">
@@ -610,6 +615,13 @@ const geometry = computed(() =>
             <strong :class="tone(summary.totalNet)">{{ fmt(summary.totalNet) }}<small>元</small></strong>
           </div>
           <div>
+            <span>做T累计收益（含浮动）</span>
+            <strong :class="tone(summary.cumulativeWithFloating)">
+              {{ fmt(summary.cumulativeWithFloating) }}<small>元</small>
+            </strong>
+            <em class="lab-kpi-sub">已实现 {{ fmt(summary.totalNet) }} · 浮动 {{ fmt(summary.floatingNet) }}</em>
+          </div>
+          <div>
             <span>配对次数</span>
             <strong>{{ summary.cycles }}<small>次</small></strong>
           </div>
@@ -626,18 +638,22 @@ const geometry = computed(() =>
             <strong>{{ fmt(summary.maxDrawdown) }}<small>元</small></strong>
           </div>
           <div>
-            <span>相对持有超额</span>
+            <span title="配对净收益 − 买入并持有（首根买入、末根卖出，含全部费用）的净收益；为负说明做T不如直接持有。">相对持有超额</span>
             <strong :class="tone(summary.excessNet)">{{ fmt(summary.excessNet) }}<small>元</small></strong>
           </div>
         </div>
+        <p class="lab-kpi-hint">
+          相对持有超额 = 配对净收益 − 全程买入持有净收益（首根K线买入、末根卖出，含往返费用，按底仓+可做T总量计算）；为正说明做T跑赢了什么都不做。做T累计收益 = 已配对净收益 + 当前未平仓腿的浮动盈亏（浮动未扣退出费用，仅供观察）。
+        </p>
 
         <div v-if="geometry && shown" class="lab-panel lab-chart">
           <div class="section-heading">
-            <h3>价格、均价线与累计净利</h3>
+            <h3>价格、均价线与累计收益</h3>
             <span class="lab-legend">
               <i class="dot price"></i>价格
               <i class="dot avg"></i>均价线
-              <i class="dot net"></i>累计净利
+              <i class="dot net"></i>配对净利
+              <i class="dot total"></i>累计收益（含浮动）
             </span>
           </div>
           <svg :viewBox="`0 0 ${geometry.width} ${geometry.height}`" preserveAspectRatio="none" class="lab-svg">
@@ -648,6 +664,7 @@ const geometry = computed(() =>
             <path :d="geometry.pricePath" class="lab-line price" />
             <path :d="geometry.avgPath" class="lab-line avg" />
             <path :d="geometry.netPath" class="lab-line net" />
+            <path :d="geometry.totalPath" class="lab-line total" />
             <text :x="4" :y="geometry.pad.t + 10" class="lab-axis">
               {{ fmt(geometry.pMax, 2) }}
             </text>
@@ -655,7 +672,7 @@ const geometry = computed(() =>
               {{ fmt(geometry.pMin, 2) }}
             </text>
           </svg>
-          <p class="lab-footnote">累计净利为已配对做T收益，不含持仓浮动盈亏；价格与净利用不同纵轴，仅看相对走势。</p>
+          <p class="lab-footnote">配对净利只统计已完成的配对；累计收益（含浮动）另加当前未平仓腿按最新价的浮动盈亏，未扣退出费用。价格与收益用不同纵轴，仅看相对走势。</p>
         </div>
 
         <div v-if="shown" class="lab-panel lab-trades">
@@ -664,7 +681,7 @@ const geometry = computed(() =>
             <table>
               <thead>
                 <tr>
-                  <th>#</th><th>类型</th><th>开仓时间</th><th>开仓价</th>
+                  <th>#</th><th>类型</th><th>开仓数量</th><th>开仓时间</th><th>开仓价</th>
                   <th>平仓价</th><th>价差收益</th><th>费用</th><th>净收益</th><th>平仓原因</th>
                 </tr>
               </thead>
@@ -672,6 +689,7 @@ const geometry = computed(() =>
                 <tr v-for="c in shown.cycles" :key="c.index">
                   <td>{{ c.index }}</td>
                   <td>{{ c.type === "forward" ? "正T" : "反T" }}</td>
+                  <td class="mono">{{ fmt(c.quantity, 0) }}</td>
                   <td>{{ c.openTime }}</td>
                   <td class="mono">{{ c.openPrice }}</td>
                   <td class="mono">{{ c.closePrice }}</td>
@@ -682,7 +700,7 @@ const geometry = computed(() =>
                 </tr>
               </tbody>
             </table>
-            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低均价线偏离阈值或净利门槛。</p>
+            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低均价线偏离阈值或单股涨跌浮度。</p>
           </div>
           <p v-for="n in shown.notes" :key="n" class="lab-note">{{ n }}</p>
         </div>

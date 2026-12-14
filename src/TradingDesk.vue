@@ -1136,6 +1136,15 @@ function visibility() {
   }
 }
 onMounted(async () => {
+  // Deep-link support: ?page=autotrade opens a specific tab directly (used by
+  // previews); ignore unknown ids so the default market page stays intact.
+  try {
+    const requested = new URLSearchParams(window.location.search).get("page");
+    if (requested && /^(market|trades|analysis|autotrade|cash|settings|backup)$/.test(requested))
+      page.value = requested;
+  } catch {
+    /* URL parsing may be unavailable in some hosts; keep the default page. */
+  }
   try {
     const loaded = await loadAccount();
     account.value = upgradeWorkspace(upgradeAccount(loaded.account));

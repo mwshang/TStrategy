@@ -92,6 +92,11 @@
   border-color: #3268cf;
   box-shadow: 0 0 0 2px rgba(50, 104, 207, 0.12);
 }
+.lab-field-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  color: #9aa7b6;
+}
 .lab-field-row {
   display: flex;
   gap: 10px;
@@ -286,6 +291,18 @@ button.wide {
   margin-left: 3px;
   color: #9aa7b6;
 }
+.lab-kpi-sub {
+  font-size: 10px;
+  font-style: normal;
+  color: #9aa7b6;
+  line-height: 1.4;
+}
+.lab-kpi-hint {
+  margin: -4px 0 0;
+  font-size: 11px;
+  color: #9aa7b6;
+  line-height: 1.6;
+}
 .gain {
   color: #c6414b !important;
 }
@@ -316,6 +333,9 @@ button.wide {
 .dot.net {
   background: #c6414b;
 }
+.dot.total {
+  background: #8a63d2;
+}
 
 .lab-svg {
   width: 100%;
@@ -337,6 +357,10 @@ button.wide {
 }
 .lab-line.net {
   stroke: #c6414b;
+}
+.lab-line.total {
+  stroke: #8a63d2;
+  stroke-dasharray: 6 3;
 }
 .lab-zero {
   stroke: #d5dde8;

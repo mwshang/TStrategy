@@ -11,7 +11,8 @@ export interface AutoTradeSettings {
   volumeMultiple: string;
   ruleDeviation: string;
   deviation: string;
-  minNetProfit: string;
+  /** Per-share price move (yuan) required to close a T leg; profit scales with quantity. */
+  perShareMove: string;
   maxCycles: string;
   maxHoldBars: string;
   demoCount: string;
@@ -36,7 +37,7 @@ export function autoTradeDefaults(firstId = "sh510300"): AutoTradeSettings {
     volumeMultiple: "3",
     ruleDeviation: "0",
     deviation: "0.5",
-    minNetProfit: "10",
+    perShareMove: "0.05",
     maxCycles: "0",
     maxHoldBars: "0",
     demoCount: "240",
@@ -56,6 +57,15 @@ export function loadAutoTradeSettings(): AutoTradeSettings {
     for (const key of Object.keys(defaults) as (keyof AutoTradeSettings)[]) {
       const value = parsed[key];
       if (typeof value === "string") next[key] = value;
+    }
+    // Migrate legacy absolute net-profit threshold into a per-share move:
+    // old yuan threshold / per-T quantity ≈ equivalent per-share price move.
+    const legacy = (parsed as Record<string, unknown>).minNetProfit;
+    if (typeof legacy === "string" && parsed.perShareMove === undefined) {
+      const net = Number(legacy);
+      const qty = Number(next.quantity);
+      if (Number.isFinite(net) && Number.isFinite(qty) && qty > 0)
+        next.perShareMove = (net / qty).toFixed(3);
     }
     for (const key of ["ruleChange", "ruleVolume", "ruleDeviation"] as const) {
       next[key] = next[key] === "1" ? "1" : "0";
@@ -88,7 +98,8 @@ export interface PeriodParams {
   volumeMultiple: string;
   ruleDeviation: string;
   deviation: string;
-  minNetProfit: string;
+  /** Per-share price move (yuan) required to close a T leg; profit scales with quantity. */
+  perShareMove: string;
   maxCycles: string;
   maxHoldBars: string;
 }
@@ -109,7 +120,7 @@ export function periodParamsFrom(settings: AutoTradeSettings): PeriodParams {
     volumeMultiple: settings.volumeMultiple,
     ruleDeviation: settings.ruleDeviation,
     deviation: settings.deviation,
-    minNetProfit: settings.minNetProfit,
+    perShareMove: settings.perShareMove,
     maxCycles: settings.maxCycles,
     maxHoldBars: settings.maxHoldBars,
   };
@@ -129,7 +140,7 @@ export function applyPeriodParams(
   settings.volumeMultiple = params.volumeMultiple;
   settings.ruleDeviation = params.ruleDeviation;
   settings.deviation = params.deviation;
-  settings.minNetProfit = params.minNetProfit;
+  settings.perShareMove = params.perShareMove;
   settings.maxCycles = params.maxCycles;
   settings.maxHoldBars = params.maxHoldBars;
 }

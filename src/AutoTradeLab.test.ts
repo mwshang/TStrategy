@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { mount } from "@vue/test-utils";
+import { flushPromises, mount } from "@vue/test-utils";
 import AutoTradeLab from "./AutoTradeLab.vue";
 import { newAccount } from "./sim/ledger";
 import { defaults } from "./core/calculator";
@@ -71,5 +71,26 @@ describe("自动做T参数面板折叠", () => {
     expect(hidden(".lab-source-params")).toBe(false);
     await srcBtn!.trigger("click");
     expect(hidden(".lab-source-params")).toBe(true);
+  });
+});
+
+describe("回测结果展示", () => {
+  it("配对明细显示开仓数量，KPI 显示含浮动的做T累计收益", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const sourceSelect = wrapper
+      .findAll("select")
+      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"));
+    expect(sourceSelect).toBeDefined();
+    await sourceSelect!.setValue("demo");
+    await wrapper.find("button.primary.wide").trigger("click");
+    await flushPromises();
+
+    const headers = wrapper.findAll(".lab-table-scroll th").map((th) => th.text());
+    expect(headers).toContain("开仓数量");
+    expect(wrapper.text()).toContain("做T累计收益（含浮动）");
+    expect(wrapper.text()).toContain("相对持有超额 = 配对净收益");
+    expect(wrapper.find(".lab-error").exists()).toBe(false);
   });
 });

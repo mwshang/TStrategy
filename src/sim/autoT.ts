@@ -48,8 +48,9 @@ export interface AutoTConfig {
   cash: string;
   /** VWAP deviation threshold in percent, e.g. "0.5". */
   deviation: string;
-  /** Minimum net profit in yuan per matched cycle, after all fees. */
-  minNetProfit: string;
+  /** Minimum per-share price move (yuan) required to close a leg, e.g. "0.05".
+   *  Gross = move × quantity, so a larger T quantity yields a larger profit. */
+  perShareMove: string;
   /** Maximum completed cycles in the session; 0 means unlimited. */
   maxCycles: number;
   /** Force-close an open leg after this many sampled bars; 0 means hold to end. */
@@ -93,8 +94,12 @@ export interface EquityPoint {
   time: string;
   price: string;
   avg: string;
+  /** Realized net profit from completed cycles up to this bar. */
   cumulativeNet: string;
+  /** Floating P&L of the leg open at this bar, before its exit fees. */
   openLegValue: string;
+  /** Realized net + open-leg floating P&L at this bar. */
+  cumulativeWithFloating: string;
 }
 
 export interface AutoTSummary {
@@ -117,6 +122,10 @@ export interface AutoTSummary {
   maxSharedCycles: number;
   buyHoldNet: string;
   excessNet: string;
+  /** Floating P&L of the leg still open when the series ends (0 when flat). */
+  floatingNet: string;
+  /** Realized net + floating P&L — the running cumulative T profit. */
+  cumulativeWithFloating: string;
 }
 
 export interface AutoTResult {
@@ -151,8 +160,8 @@ function validateConfig(config: AutoTConfig): void {
   if (D(config.cash).lt(0)) throw new Error("可用现金不能为负");
   const dev = num(config.deviation, "均价线偏离阈值");
   if (dev.lt(0) || dev.gt(20)) throw new Error("均价线偏离阈值须在 0 至 20 之间");
-  const minNet = num(config.minNetProfit, "单次净利门槛");
-  if (minNet.lt(0)) throw new Error("单次净利门槛不能为负");
+  const move = num(config.perShareMove, "单股涨跌幅度");
+  if (move.lt(0)) throw new Error("单股涨跌幅度不能为负");
   if (!Number.isInteger(config.maxCycles) || config.maxCycles < 0)
     throw new Error("最多做T次数须为非负整数");
   if (!Number.isInteger(config.maxHoldBars) || config.maxHoldBars < 0)
@@ -229,7 +238,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       : base;
   const openingPosition = config.tradableQuantity !== undefined ? base.plus(tradable) : base;
   const dev = num(config.deviation, "均价线偏离阈值").div(100);
-  const minNet = num(config.minNetProfit, "单次净利门槛");
+  const minMove = num(config.perShareMove, "单股涨跌幅度");
   const rules = config.rules ?? {
     change: false,
     changeThreshold: "0",
@@ -400,23 +409,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
     if (open) {
       const held = i - open.index;
-      const thresholdHit =
+      // Gate on per-share price move, not absolute yuan: gross = move × quantity,
+      // so a larger T quantity produces a larger profit at the same threshold.
+      const unitMove =
         open.type === "forward"
-          ? D(calculateRoundTrip({
-              asset: config.asset,
-              buyPrice: open.price,
-              sellPrice: p.price,
-              quantity: config.quantity,
-              fees: config.fees,
-            }).net).gte(minNet)
-          : D(estimatePlan({
-              asset: config.asset,
-              buyPrice: p.price,
-              sellPrice: open.price,
-              buyQty: config.quantity,
-              sellQty: config.quantity,
-              fees: config.fees,
-            }).exactProfit).gte(minNet);
+          ? price.minus(D(open.price))
+          : D(open.price).minus(price);
+      const thresholdHit = unitMove.gte(minMove);
 
       const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
       const atEnd = i === points.length - 1;
@@ -427,7 +426,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             ? "收盘平仓"
             : timeStop && !thresholdHit
               ? "时间止损"
-              : "达到净利门槛",
+              : "达到涨跌幅度",
         );
       }
     }
@@ -494,8 +493,15 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       avg: avgText,
       cumulativeNet: cumulativeNet.toFixed(2),
       openLegValue: openLegValue.toFixed(2),
+      cumulativeWithFloating: cumulativeNet.plus(openLegValue).toFixed(2),
     });
   }
+
+  const lastEquity = equity[equity.length - 1];
+  const floatingNet = lastEquity ? D(lastEquity.openLegValue) : D(0);
+  const cumulativeWithFloating = lastEquity
+    ? D(lastEquity.cumulativeWithFloating)
+    : cumulativeNet;
 
   if (open && !live) {
     notes.push("价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓");
@@ -541,6 +547,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       maxSharedCycles: maxShared,
       buyHoldNet,
       excessNet: totalNet.minus(buyHoldNet).toFixed(2),
+      floatingNet: floatingNet.toFixed(2),
+      cumulativeWithFloating: cumulativeWithFloating.toFixed(2),
     },
     notes,
   };
