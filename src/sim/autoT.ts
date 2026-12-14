@@ -4,7 +4,6 @@ import {
   calculateRoundTrip,
   priceInput,
   quantityInput,
-  tickSize,
   validateFees,
   type Asset,
   type FeeProfile,
@@ -24,13 +23,27 @@ export interface PricePoint {
 
 export type AutoTDirection = "both" | "forward" | "reverse";
 
+/** Selectable entry rules. Enabled rules must ALL match on the same bar. */
+export interface AutoTRules {
+  /** Single-bar close change threshold in percent, e.g. "2.5". */
+  change: boolean;
+  changeThreshold: string;
+  /** Current bar volume divided by previous bar volume, e.g. "3". */
+  volume: boolean;
+  volumeMultiple: string;
+  /** Legacy VWAP deviation rule. */
+  deviation: boolean;
+}
+
 export interface AutoTConfig {
   asset: Asset;
   fees: FeeProfile;
   /** Shares per T cycle; must be a multiple of 100. */
   quantity: string;
-  /** Opening position held through the session. Must be >= quantity. */
+  /** Core holding that is never used for T. */
   baseQuantity: string;
+  /** Shares reserved for T. When absent, baseQuantity is used (legacy). */
+  tradableQuantity?: string;
   /** Cash available for buy legs. */
   cash: string;
   /** VWAP deviation threshold in percent, e.g. "0.5". */
@@ -44,6 +57,8 @@ export interface AutoTConfig {
   /** Backtests close at the last bar; live simulation keeps the open leg. */
   forceCloseAtEnd?: boolean;
   direction: AutoTDirection;
+  /** Entry rules; absent means VWAP deviation only (backward compatible). */
+  rules?: AutoTRules;
 }
 
 export interface SimTrade {
@@ -93,6 +108,10 @@ export interface AutoTSummary {
   maxDrawdown: string;
   finalCash: string;
   finalAvailable: string;
+  /** Core holding retained after the session; never used for T. */
+  baseRetained: string;
+  /** Tradable pool at session start. */
+  tradableStart: string;
   maxSharedCycles: number;
   buyHoldNet: string;
   excessNet: string;
@@ -118,8 +137,14 @@ function validateConfig(config: AutoTConfig): void {
   validateFees(config.fees);
   const qty = quantityInput(config.quantity);
   const base = quantityInput(config.baseQuantity);
-  if (base.lt(qty))
+  if (config.tradableQuantity !== undefined) {
+    const tradable = quantityInput(config.tradableQuantity);
+    if (base.lt(0)) throw new Error("底仓数量不能为负");
+    if (tradable.lt(qty))
+      throw new Error("可做T数量不能小于单次做T数量");
+  } else if (base.lt(qty)) {
     throw new Error("底仓不能小于单次做T数量，否则没有可卖出的股票");
+  }
   num(config.cash, "可用现金");
   if (D(config.cash).lt(0)) throw new Error("可用现金不能为负");
   const dev = num(config.deviation, "均价线偏离阈值");
@@ -130,6 +155,18 @@ function validateConfig(config: AutoTConfig): void {
     throw new Error("最多做T次数须为非负整数");
   if (!Number.isInteger(config.maxHoldBars) || config.maxHoldBars < 0)
     throw new Error("最长持有分钟数须为非负整数");
+  if (config.rules) {
+    if (!config.rules.change && !config.rules.volume && !config.rules.deviation)
+      throw new Error("至少要启用一种做T规则");
+    if (config.rules.change) {
+      const pct = num(config.rules.changeThreshold, "单根涨跌幅阈值");
+      if (pct.lt(0) || pct.gt(50)) throw new Error("单根涨跌幅阈值须在 0 至 50 之间");
+    }
+    if (config.rules.volume) {
+      const times = num(config.rules.volumeMultiple, "成交量倍数");
+      if (times.lt(0)) throw new Error("成交量倍数不能为负");
+    }
+  }
 }
 
 /**
@@ -183,17 +220,29 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
   const qty = quantityInput(config.quantity);
   const base = quantityInput(config.baseQuantity);
+  // Core holding is ring-fenced; only the tradable pool is consumed by T.
+  const tradable =
+    config.tradableQuantity !== undefined
+      ? quantityInput(config.tradableQuantity)
+      : base;
+  const openingPosition = config.tradableQuantity !== undefined ? base.plus(tradable) : base;
   const dev = num(config.deviation, "均价线偏离阈值").div(100);
   const minNet = num(config.minNetProfit, "单次净利门槛");
-  const tick = tickSize(config.asset);
-  const maxShared = base.div(qty).floor().toNumber();
+  const rules = config.rules ?? {
+    change: false,
+    changeThreshold: "0",
+    volume: false,
+    volumeMultiple: "0",
+    deviation: true,
+  };
+  const maxShared = tradable.div(qty).floor().toNumber();
 
   const avgLine = averageLine(points);
   const trades: SimTrade[] = [];
   const cycles: SimCycle[] = [];
   const equity: EquityPoint[] = [];
   let cash = D(config.cash);
-  let available = base;
+  let available = tradable;
   let open: OpenLeg | null = null;
   let cycleNo = 0;
   let cumulativeNet = D(0);
@@ -268,6 +317,61 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     open = null;
   };
 
+  /** Change of the current bar vs the previous close, in percent. */
+  const barChangePct = (i: number): Decimal | null => {
+    if (i === 0) return null;
+    const prev = num(points[i - 1].price, "价格");
+    const cur = num(points[i].price, "价格");
+    if (prev.lte(0)) return null;
+    return cur.minus(prev).div(prev).mul(100);
+  };
+
+  /** Current bar volume as a multiple of the previous bar. */
+  const barVolumeTimes = (i: number): Decimal | null => {
+    if (i === 0 || !points[i].volume || !points[i - 1].volume) return null;
+    const cur = num(points[i].volume!, "成交量");
+    const prev = num(points[i - 1].volume!, "成交量");
+    const delta = cur.minus(prev);
+    if (prev.lte(0) || delta.lte(0)) return null;
+    return delta.div(prev);
+  };
+
+  /** All enabled rules must match; returns the human-readable reasons on a hit. */
+  const entrySignal = (
+    type: "forward" | "reverse",
+    i: number,
+    price: Decimal,
+    avg: Decimal,
+  ): string[] | null => {
+    const reasons: string[] = [];
+    const change = barChangePct(i);
+    const times = barVolumeTimes(i);
+    if (rules.change) {
+      if (!change) return null;
+      const move = type === "forward" ? change.neg() : change;
+      if (move.lt(num(rules.changeThreshold, "单根涨跌幅阈值"))) return null;
+      reasons.push(`${type === "forward" ? "跌幅" : "涨幅"}${change.toFixed(2)}%`);
+    }
+    if (rules.volume) {
+      if (!times) return null;
+      if (times.lt(num(rules.volumeMultiple, "成交量倍数"))) return null;
+      reasons.push(`量${times.toFixed(2)}倍`);
+    }
+    if (rules.deviation) {
+      const lower = avg.mul(D(1).minus(dev));
+      const upper = avg.mul(D(1).plus(dev));
+      if (type === "forward" ? price.gt(lower) : price.lt(upper)) return null;
+      reasons.push(type === "forward" ? "低于均价线" : "高于均价线");
+    }
+    // Volume alone has no direction; fall back to the bar's own price direction.
+    if (!rules.change && !rules.deviation && rules.volume) {
+      if (!change) return null;
+      if (type === "forward" ? change.gte(0) : change.lte(0)) return null;
+      reasons.push(type === "forward" ? "当根下跌" : "当根上涨");
+    }
+    return reasons;
+  };
+
   const live = config.forceCloseAtEnd === false;
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
@@ -315,14 +419,16 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       (config.maxCycles === 0 || cycleNo < config.maxCycles) &&
       available.gte(qty)
     ) {
-      const wantForward =
-        (config.direction === "both" || config.direction === "forward") &&
-        price.lte(avg.mul(D(1).minus(dev)));
-      const wantReverse =
-        (config.direction === "both" || config.direction === "reverse") &&
-        price.gte(avg.mul(D(1).plus(dev)));
+      const forwardReasons =
+        config.direction === "both" || config.direction === "forward"
+          ? entrySignal("forward", i, price, avg)
+          : null;
+      const reverseReasons =
+        config.direction === "both" || config.direction === "reverse"
+          ? entrySignal("reverse", i, price, avg)
+          : null;
 
-      if (wantForward) {
+      if (forwardReasons) {
         const buy = calculateFee({
           asset: config.asset, side: "buy", price: p.price, quantity: config.quantity, fees: config.fees,
         });
@@ -332,12 +438,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           open = { type: "forward", price: p.price, time: p.time, index: i, cycle: cycleNo };
           trades.push({
             index: i, time: p.time, side: "buy", price: p.price, quantity: config.quantity,
-            avg: avgText, cycle: cycleNo, reason: "低于均价线·正T买入",
+            avg: avgText, cycle: cycleNo,
+            reason: `${forwardReasons.join("·")}·正T买入`,
           });
         } else if (config.direction !== "reverse") {
           notes.push(`${p.time} 现金不足，正T买入信号未执行`);
         }
-      } else if (wantReverse) {
+      } else if (reverseReasons) {
         const sell = calculateFee({
           asset: config.asset, side: "sell", price: p.price, quantity: config.quantity, fees: config.fees,
         });
@@ -347,7 +454,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         open = { type: "reverse", price: p.price, time: p.time, index: i, cycle: cycleNo };
         trades.push({
           index: i, time: p.time, side: "sell", price: p.price, quantity: config.quantity,
-          avg: avgText, cycle: cycleNo, reason: "高于均价线·反T卖出",
+          avg: avgText, cycle: cycleNo,
+          reason: `${reverseReasons.join("·")}·反T卖出`,
         });
       }
     }
@@ -386,7 +494,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     asset: config.asset,
     buyPrice: points[0].price,
     sellPrice: points[points.length - 1].price,
-    quantity: base.toString(),
+    quantity: openingPosition.toString(),
     fees: config.fees,
   });
   const buyHoldNet = holdTrip.net;
@@ -409,6 +517,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       maxDrawdown: maxDrawdown.toFixed(2),
       finalCash: cash.toFixed(2),
       finalAvailable: available.toString(),
+      baseRetained: config.tradableQuantity !== undefined ? base.toString() : "0",
+      tradableStart: tradable.toString(),
       maxSharedCycles: maxShared,
       buyHoldNet,
       excessNet: totalNet.minus(buyHoldNet).toFixed(2),

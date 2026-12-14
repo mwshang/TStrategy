@@ -1,9 +1,15 @@
 export interface AutoTradeSettings {
   securityId: string;
   baseQuantity: string;
+  tradableQuantity: string;
   quantity: string;
   cash: string;
   direction: "both" | "forward" | "reverse";
+  ruleChange: string;
+  changeThreshold: string;
+  ruleVolume: string;
+  volumeMultiple: string;
+  ruleDeviation: string;
   deviation: string;
   minNetProfit: string;
   maxCycles: string;
@@ -20,9 +26,15 @@ export function autoTradeDefaults(firstId = "sh510300"): AutoTradeSettings {
   return {
     securityId: firstId,
     baseQuantity: "1000",
+    tradableQuantity: "500",
     quantity: "100",
     cash: "50000",
     direction: "both",
+    ruleChange: "1",
+    changeThreshold: "2.5",
+    ruleVolume: "1",
+    volumeMultiple: "3",
+    ruleDeviation: "0",
     deviation: "0.5",
     minNetProfit: "10",
     maxCycles: "0",
@@ -45,6 +57,9 @@ export function loadAutoTradeSettings(): AutoTradeSettings {
       const value = parsed[key];
       if (typeof value === "string") next[key] = value;
     }
+    for (const key of ["ruleChange", "ruleVolume", "ruleDeviation"] as const) {
+      next[key] = next[key] === "1" ? "1" : "0";
+    }
     if (["both", "forward", "reverse"].includes(next.direction))
       return next as unknown as AutoTradeSettings;
     return defaults;
@@ -64,8 +79,14 @@ export function saveAutoTradeSettings(settings: AutoTradeSettings): void {
 /** 策略参数按K线周期隔离；数据源类参数仍全局共用。 */
 export interface PeriodParams {
   baseQuantity: string;
+  tradableQuantity: string;
   quantity: string;
   direction: AutoTradeSettings["direction"];
+  ruleChange: string;
+  changeThreshold: string;
+  ruleVolume: string;
+  volumeMultiple: string;
+  ruleDeviation: string;
   deviation: string;
   minNetProfit: string;
   maxCycles: string;
@@ -79,8 +100,14 @@ export const DEFAULT_PERIOD = "5";
 export function periodParamsFrom(settings: AutoTradeSettings): PeriodParams {
   return {
     baseQuantity: settings.baseQuantity,
+    tradableQuantity: settings.tradableQuantity,
     quantity: settings.quantity,
     direction: settings.direction,
+    ruleChange: settings.ruleChange,
+    changeThreshold: settings.changeThreshold,
+    ruleVolume: settings.ruleVolume,
+    volumeMultiple: settings.volumeMultiple,
+    ruleDeviation: settings.ruleDeviation,
     deviation: settings.deviation,
     minNetProfit: settings.minNetProfit,
     maxCycles: settings.maxCycles,
@@ -93,8 +120,14 @@ export function applyPeriodParams(
   params: PeriodParams,
 ): void {
   settings.baseQuantity = params.baseQuantity;
+  settings.tradableQuantity = params.tradableQuantity;
   settings.quantity = params.quantity;
   settings.direction = params.direction;
+  settings.ruleChange = params.ruleChange;
+  settings.changeThreshold = params.changeThreshold;
+  settings.ruleVolume = params.ruleVolume;
+  settings.volumeMultiple = params.volumeMultiple;
+  settings.ruleDeviation = params.ruleDeviation;
   settings.deviation = params.deviation;
   settings.minNetProfit = params.minNetProfit;
   settings.maxCycles = params.maxCycles;

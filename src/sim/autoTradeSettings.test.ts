@@ -53,6 +53,21 @@ describe("按周期隔离的做T参数", () => {
     expect(s.deviation).toBe("0.7");
   });
 
+  it("按周期保存做T池与规则开关", () => {
+    const p = periodParamsFrom(autoTradeDefaults());
+    p.tradableQuantity = "800";
+    p.ruleChange = "0";
+    p.ruleVolume = "1";
+    p.volumeMultiple = "4";
+    savePeriodParams("15", p);
+    const saved = loadPeriodParams("15");
+    expect(saved?.tradableQuantity).toBe("800");
+    expect(saved?.ruleChange).toBe("0");
+    expect(saved?.ruleVolume).toBe("1");
+    expect(saved?.volumeMultiple).toBe("4");
+    expect(saved?.changeThreshold).toBe("2.5");
+  });
+
   it("活动周期可保存与读取，非法值回退默认", () => {
     expect(loadActivePeriod()).toBe("5");
     saveActivePeriod("60");

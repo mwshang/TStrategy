@@ -12,6 +12,7 @@ import {
   saveActivePeriod,
   loadPeriodParams,
   savePeriodParams,
+  applyPeriodParams,
   periodParamsFrom,
   type AutoTradeSettings,
 } from "./sim/autoTradeSettings";
@@ -48,6 +49,8 @@ const status = ref("选择证券与参数后运行回测");
 const error = ref("");
 const result = ref<AutoTResult | null>(null);
 const chartLoading = ref(false);
+const showRules = ref(false);
+const showDemoParams = ref(false);
 
 const securities = computed(() => props.account.securities);
 const selected = computed(
@@ -74,12 +77,20 @@ const config = computed<AutoTConfig | null>(() => {
     fees: fees.value,
     quantity: settings.quantity,
     baseQuantity: settings.baseQuantity,
+    tradableQuantity: settings.tradableQuantity,
     cash: settings.cash,
+    direction: settings.direction,
+    rules: {
+      change: settings.ruleChange === "1",
+      changeThreshold: settings.changeThreshold,
+      volume: settings.ruleVolume === "1",
+      volumeMultiple: settings.volumeMultiple,
+      deviation: settings.ruleDeviation === "1",
+    },
     deviation: settings.deviation,
     minNetProfit: settings.minNetProfit,
     maxCycles: Number(settings.maxCycles) || 0,
     maxHoldBars: Number(settings.maxHoldBars) || 0,
-    direction: settings.direction,
     forceCloseAtEnd: mode.value === "backtest",
   };
 });
@@ -102,17 +113,20 @@ const tone = (value: string | null | undefined) =>
       ? "loss"
       : "";
 
+const activeRuleLabels = computed(() => {
+  const labels: string[] = [];
+  if (settings.ruleChange === "1") labels.push("涨跌幅");
+  if (settings.ruleVolume === "1") labels.push("量倍数");
+  if (settings.ruleDeviation === "1") labels.push("均价线偏离");
+  return labels;
+});
+const rulesSummary = computed(() =>
+  activeRuleLabels.value.length ? activeRuleLabels.value.join(" + ") : "未启用",
+);
+
 // 应用活动周期已保存的参数（若有），否则沿用全局值作为该周期种子。
 const initialPeriodParams = loadPeriodParams(period.value);
-if (initialPeriodParams) {
-  settings.baseQuantity = initialPeriodParams.baseQuantity;
-  settings.quantity = initialPeriodParams.quantity;
-  settings.direction = initialPeriodParams.direction;
-  settings.deviation = initialPeriodParams.deviation;
-  settings.minNetProfit = initialPeriodParams.minNetProfit;
-  settings.maxCycles = initialPeriodParams.maxCycles;
-  settings.maxHoldBars = initialPeriodParams.maxHoldBars;
-}
+if (initialPeriodParams) applyPeriodParams(settings, initialPeriodParams);
 
 watch(
   settings,
@@ -129,15 +143,7 @@ function onPeriodChange(next: KlinePeriod) {
   period.value = next;
   saveActivePeriod(next);
   const saved = loadPeriodParams(next);
-  if (saved) {
-    settings.baseQuantity = saved.baseQuantity;
-    settings.quantity = saved.quantity;
-    settings.direction = saved.direction;
-    settings.deviation = saved.deviation;
-    settings.minNetProfit = saved.minNetProfit;
-    settings.maxCycles = saved.maxCycles;
-    settings.maxHoldBars = saved.maxHoldBars;
-  }
+  if (saved) applyPeriodParams(settings, saved);
   result.value = null;
   liveResult.value = null;
   error.value = "";
@@ -147,11 +153,16 @@ function onPeriodChange(next: KlinePeriod) {
 function useAccountPosition() {
   if (!selected.value || !position.value) return;
   const q = position.value.quantity;
-  if (new Decimal(q).gt(0)) {
-    settings.baseQuantity = q;
-    settings.cash = ledger.value.cash;
-    status.value = `已带入账本持仓 ${q} 股/份与可用现金`;
-  } else status.value = "账本中该证券无持仓，请手动填写底仓";
+  const total = new Decimal(q);
+  if (total.lte(0)) {
+    status.value = "账本中该证券无持仓，请手动填写仓位";
+    return;
+  }
+  const tradable = Decimal.min(new Decimal(settings.tradableQuantity || "0"), total);
+  settings.tradableQuantity = tradable.toFixed(0);
+  settings.baseQuantity = total.minus(tradable).toFixed(0);
+  settings.cash = ledger.value.cash;
+  status.value = `已带入账本持仓 ${q} 股/份：底仓 ${settings.baseQuantity} + 可做T ${settings.tradableQuantity}`;
 }
 
 function useQuotePrice() {
@@ -389,7 +400,7 @@ const geometry = computed(() =>
     <div class="lab-head">
       <div>
         <h2>自动做 T 模拟</h2>
-        <p>均价线偏离 + 净价差门槛策略 · 先回测验证，再实时模拟 · 不连接券商、不下真实委托</p>
+        <p>可组合信号（单根涨跌幅 / 成交量倍数 / 均价线偏离）+ 净价差门槛 · 先回测验证，再实时模拟 · 不连接券商</p>
       </div>
       <div class="segmented">
         <button :class="{ active: mode === 'backtest' }" @click="mode = 'backtest'">历史回测</button>
@@ -426,14 +437,18 @@ const geometry = computed(() =>
 
         <div class="lab-field-row">
           <label class="lab-field">
-            <span>底仓数量</span>
+            <span>底仓数量（不做T）</span>
             <input v-model="settings.baseQuantity" inputmode="numeric" />
           </label>
           <label class="lab-field">
-            <span>每次T数量</span>
-            <input v-model="settings.quantity" inputmode="numeric" />
+            <span>可做T数量</span>
+            <input v-model="settings.tradableQuantity" inputmode="numeric" />
           </label>
         </div>
+        <label class="lab-field">
+          <span>每次T数量（不超过可做T数量）</span>
+          <input v-model="settings.quantity" inputmode="numeric" />
+        </label>
 
         <label class="lab-field">
           <span>可用现金（元）</span>
@@ -449,16 +464,49 @@ const geometry = computed(() =>
           </select>
         </label>
 
-        <div class="lab-field-row">
-          <label class="lab-field">
-            <span>均价线偏离 %</span>
-            <input v-model="settings.deviation" inputmode="decimal" />
+        <button
+          class="lab-collapse-toggle"
+          :aria-expanded="showRules"
+          @click="showRules = !showRules"
+        >
+          <span class="lab-collapse-arrow">{{ showRules ? "▾" : "▸" }}</span>
+          <span>做T触发规则</span>
+          <span class="lab-collapse-tag" :class="{ off: !activeRuleLabels.length }">
+            {{ rulesSummary }}
+          </span>
+        </button>
+        <div v-show="showRules" class="lab-rules">
+          <div class="lab-rules-title">勾选的规则需同时满足</div>
+          <label class="lab-check">
+            <input type="checkbox" v-model="settings.ruleChange" true-value="1" false-value="0" />
+            <span>单根K线涨跌幅（涨+卖出 / 跌-买入）</span>
           </label>
-          <label class="lab-field">
-            <span>单次净利门槛（元）</span>
-            <input v-model="settings.minNetProfit" inputmode="decimal" />
+          <label class="lab-field lab-field-inline">
+            <span>涨跌幅阈值 %</span>
+            <input v-model="settings.changeThreshold" inputmode="decimal" :disabled="settings.ruleChange !== '1'" />
+          </label>
+          <label class="lab-check">
+            <input type="checkbox" v-model="settings.ruleVolume" true-value="1" false-value="0" />
+            <span>成交量较上一根放大</span>
+          </label>
+          <label class="lab-field lab-field-inline">
+            <span>放大倍数（默认3）</span>
+            <input v-model="settings.volumeMultiple" inputmode="decimal" :disabled="settings.ruleVolume !== '1'" />
+          </label>
+          <label class="lab-check">
+            <input type="checkbox" v-model="settings.ruleDeviation" true-value="1" false-value="0" />
+            <span>均价线偏离（原有规则）</span>
+          </label>
+          <label class="lab-field lab-field-inline">
+            <span>偏离 %</span>
+            <input v-model="settings.deviation" inputmode="decimal" :disabled="settings.ruleDeviation !== '1'" />
           </label>
         </div>
+
+        <label class="lab-field">
+          <span>单次净利门槛（元）</span>
+          <input v-model="settings.minNetProfit" inputmode="decimal" />
+        </label>
 
         <div class="lab-field-row">
           <label class="lab-field">
@@ -475,30 +523,41 @@ const geometry = computed(() =>
           <label class="lab-field">
             <span>数据来源</span>
             <select v-model="source">
-              <option value="kline">真实K线（腾讯行情，浏览器/桌面通用）</option>
+              <option value="kline">真实K线（多源自动回退）</option>
               <option value="chart">当日分时（仅1分钟，需桌面版）</option>
               <option value="demo">演示序列（可复现，非真实行情）</option>
             </select>
           </label>
-          <div class="lab-field-row">
-            <label class="lab-field">
-              <span>采样点数</span>
-              <input v-model="settings.demoCount" inputmode="numeric" />
-            </label>
-            <label class="lab-field">
-              <span>起始价</span>
-              <input v-model="settings.startPrice" inputmode="decimal" />
-            </label>
-          </div>
-          <div class="lab-field-row">
-            <label class="lab-field">
-              <span>波动率</span>
-              <input v-model="settings.volatility" inputmode="decimal" />
-            </label>
-            <label class="lab-field">
-              <span>随机种子</span>
-              <input v-model="settings.seed" inputmode="numeric" />
-            </label>
+          <button
+            class="lab-collapse-toggle"
+            :aria-expanded="showDemoParams"
+            @click="showDemoParams = !showDemoParams"
+          >
+            <span class="lab-collapse-arrow">{{ showDemoParams ? "▾" : "▸" }}</span>
+            <span>设置数据源参数</span>
+            <span class="lab-collapse-tag">仅演示序列</span>
+          </button>
+          <div v-show="showDemoParams" class="lab-source-params">
+            <div class="lab-field-row">
+              <label class="lab-field">
+                <span>采样点数</span>
+                <input v-model="settings.demoCount" inputmode="numeric" />
+              </label>
+              <label class="lab-field">
+                <span>起始价</span>
+                <input v-model="settings.startPrice" inputmode="decimal" />
+              </label>
+            </div>
+            <div class="lab-field-row">
+              <label class="lab-field">
+                <span>波动率</span>
+                <input v-model="settings.volatility" inputmode="decimal" />
+              </label>
+              <label class="lab-field">
+                <span>随机种子</span>
+                <input v-model="settings.seed" inputmode="numeric" />
+              </label>
+            </div>
           </div>
           <button class="primary wide" :disabled="running" @click="runBacktest">
             {{ running ? "回测中…" : "运行回测" }}
@@ -524,15 +583,15 @@ const geometry = computed(() =>
         <p v-if="error" class="lab-error">{{ error }}</p>
         <p class="lab-status">{{ status }}</p>
         <p class="lab-hint">
-          费用沿用「费用设置」中已确认的费率；每次做T会消耗当日可卖底仓（T+1）。演示数据仅用于验证策略逻辑，不代表真实行情或收益。
+          底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。费用沿用「费用设置」中的费率。
         </p>
       </aside>
 
       <div class="lab-main">
         <div v-if="summary" class="lab-kpis">
           <div>
-            <span>周期 / 底仓</span>
-            <strong>{{ klinePeriodLabel(period) }}<small>/ {{ fmt(settings.baseQuantity, 0) }}股</small></strong>
+            <span>周期 / 持仓</span>
+            <strong>{{ klinePeriodLabel(period) }}<small>/ 底{{ fmt(settings.baseQuantity, 0) }} + T{{ fmt(settings.tradableQuantity, 0) }}</small></strong>
           </div>
           <div>
             <span>配对净收益</span>

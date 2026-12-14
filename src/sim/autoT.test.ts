@@ -157,3 +157,117 @@ describe("边界与校验", () => {
     expect(r.trades.at(-1)?.side).toBe("sell");
   });
 });
+
+describe("底仓与做T池拆分", () => {
+  const legacy = { change: false, changeThreshold: "0", volume: false, volumeMultiple: "0", deviation: true };
+
+  it("底仓不被消耗，可卖数量来自做T池", () => {
+    const r = runAutoT(
+      cfg({
+        baseQuantity: "1000",
+        tradableQuantity: "300",
+        rules: { change: true, changeThreshold: "50", volume: false, volumeMultiple: "0", deviation: false },
+        minNetProfit: "99999",
+      }),
+      points(["10", "9", "11"]),
+    );
+    expect(r.summary.tradableStart).toBe("300");
+    expect(r.summary.baseRetained).toBe("1000");
+    expect(r.summary.finalAvailable).toBe("300");
+    expect(r.summary.maxSharedCycles).toBe(3);
+  });
+
+  it("买入持有基准按底仓加做T池计算", () => {
+    const r = runAutoT(
+      cfg({ baseQuantity: "1000", tradableQuantity: "300", rules: legacy, deviation: "20" }),
+      points(["10", "11", "12"]),
+    );
+    const trip = calculateRoundTrip({
+      asset: "stock", buyPrice: "10", sellPrice: "12", quantity: "1300", fees,
+    });
+    expect(r.summary.buyHoldNet).toBe(trip.net);
+  });
+
+  it("做T池小于单次数量时拒绝", () => {
+    expect(() =>
+      runAutoT(
+        cfg({ baseQuantity: "1000", tradableQuantity: "50", rules: legacy }),
+        points(["10", "11"]),
+      ),
+    ).toThrow(/数量/);
+  });
+});
+
+describe("可组合做T规则", () => {
+  const changeOnly = { change: true, changeThreshold: "2.5", volume: false, volumeMultiple: "0", deviation: false };
+  const volumeOnly = { change: false, changeThreshold: "0", volume: true, volumeMultiple: "3", deviation: false };
+  const both = { ...changeOnly, volume: true, volumeMultiple: "3" };
+
+  it("单根跌幅达阈值触发正T买入，涨幅达阈值触发反T卖出", () => {
+    const down = runAutoT(
+      cfg({ direction: "forward", minNetProfit: "0", maxCycles: 1, rules: changeOnly }),
+      points(["10", "9.7", "10.5"]),
+    );
+    expect(down.cycles).toHaveLength(1);
+    expect(down.cycles[0]).toMatchObject({ type: "forward", openPrice: "9.7" });
+    expect(down.trades[0].reason).toContain("跌幅");
+
+    const up = runAutoT(
+      cfg({ direction: "reverse", minNetProfit: "0", maxCycles: 1, rules: changeOnly }),
+      points(["10", "10.4", "9.6"]),
+    );
+    expect(up.cycles).toHaveLength(1);
+    expect(up.cycles[0]).toMatchObject({ type: "reverse", openPrice: "10.4" });
+    expect(up.trades[0].reason).toContain("涨幅");
+  });
+
+  it("成交量按每根增量计算，达到倍数才触发", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10", volume: "100" },
+      { time: "T1", price: "9.7", volume: "400" },
+      { time: "T2", price: "10.5", volume: "500" },
+    ];
+    const hit = runAutoT(
+      cfg({ direction: "forward", minNetProfit: "0", maxCycles: 1, rules: volumeOnly }),
+      bars,
+    );
+    expect(hit.cycles).toHaveLength(1);
+    expect(hit.trades[0].reason).toContain("当根下跌");
+
+    const thin: PricePoint[] = [
+      { time: "T0", price: "10", volume: "100" },
+      { time: "T1", price: "9.7", volume: "150" },
+      { time: "T2", price: "10.5", volume: "200" },
+    ];
+    const miss = runAutoT(
+      cfg({ direction: "forward", minNetProfit: "0", maxCycles: 1, rules: volumeOnly }),
+      thin,
+    );
+    expect(miss.cycles).toHaveLength(0);
+  });
+
+  it("同时勾选涨跌幅与成交量时，必须在同一根K线上都满足", () => {
+    const bars = (v1: string): PricePoint[] => [
+      { time: "T0", price: "10", volume: "100" },
+      { time: "T1", price: "9.7", volume: v1 },
+      { time: "T2", price: "10.5", volume: "500" },
+    ];
+    const hit = runAutoT(
+      cfg({ direction: "forward", minNetProfit: "0", maxCycles: 1, rules: both }),
+      bars("400"),
+    );
+    expect(hit.cycles).toHaveLength(1);
+    expect(hit.trades[0].reason).toContain("量3.00倍");
+
+    const miss = runAutoT(
+      cfg({ direction: "forward", minNetProfit: "0", maxCycles: 1, rules: both }),
+      bars("150"),
+    );
+    expect(miss.cycles).toHaveLength(0);
+  });
+
+  it("未启用任何规则时拒绝运行", () => {
+    const none = { change: false, changeThreshold: "0", volume: false, volumeMultiple: "0", deviation: false };
+    expect(() => runAutoT(cfg({ rules: none }), points(["10", "11"]))).toThrow(/规则/);
+  });
+});
