@@ -60,3 +60,106 @@ export function saveAutoTradeSettings(settings: AutoTradeSettings): void {
     /* Local storage may be unavailable; simulation still works in memory. */
   }
 }
+
+/** 策略参数按K线周期隔离；数据源类参数仍全局共用。 */
+export interface PeriodParams {
+  baseQuantity: string;
+  quantity: string;
+  direction: AutoTradeSettings["direction"];
+  deviation: string;
+  minNetProfit: string;
+  maxCycles: string;
+  maxHoldBars: string;
+}
+
+const PERIODS_KEY = "t-calculator.autotrade.periods.v1";
+const ACTIVE_PERIOD_KEY = "t-calculator.autotrade.period.v1";
+export const DEFAULT_PERIOD = "5";
+
+export function periodParamsFrom(settings: AutoTradeSettings): PeriodParams {
+  return {
+    baseQuantity: settings.baseQuantity,
+    quantity: settings.quantity,
+    direction: settings.direction,
+    deviation: settings.deviation,
+    minNetProfit: settings.minNetProfit,
+    maxCycles: settings.maxCycles,
+    maxHoldBars: settings.maxHoldBars,
+  };
+}
+
+export function applyPeriodParams(
+  settings: AutoTradeSettings,
+  params: PeriodParams,
+): void {
+  settings.baseQuantity = params.baseQuantity;
+  settings.quantity = params.quantity;
+  settings.direction = params.direction;
+  settings.deviation = params.deviation;
+  settings.minNetProfit = params.minNetProfit;
+  settings.maxCycles = params.maxCycles;
+  settings.maxHoldBars = params.maxHoldBars;
+}
+
+function readPeriodMap(): Record<string, PeriodParams> {
+  try {
+    const raw = localStorage.getItem(PERIODS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const result: Record<string, PeriodParams> = {};
+    const template = periodParamsFrom(autoTradeDefaults());
+    for (const [period, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object") continue;
+      const candidate = value as Record<string, unknown>;
+      const params = { ...template };
+      let valid = true;
+      for (const key of Object.keys(template) as (keyof PeriodParams)[]) {
+        const v = candidate[key];
+        if (typeof v !== "string") {
+          valid = false;
+          break;
+        }
+        params[key] = v as never;
+      }
+      if (valid && ["both", "forward", "reverse"].includes(params.direction))
+        result[period] = params;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+/** 读取某周期保存的参数；未保存过返回 null，让调用方用当前值作为种子。 */
+export function loadPeriodParams(period: string): PeriodParams | null {
+  return readPeriodMap()[period] ?? null;
+}
+
+export function savePeriodParams(period: string, params: PeriodParams): void {
+  try {
+    const map = readPeriodMap();
+    map[period] = params;
+    localStorage.setItem(PERIODS_KEY, JSON.stringify(map));
+  } catch {
+    /* 本机存储不可用时静默跳过。 */
+  }
+}
+
+export function loadActivePeriod(): string {
+  try {
+    const value = localStorage.getItem(ACTIVE_PERIOD_KEY);
+    return value && /^(1|5|15|30|60|day)$/.test(value) ? value : DEFAULT_PERIOD;
+  } catch {
+    return DEFAULT_PERIOD;
+  }
+}
+
+export function saveActivePeriod(period: string): void {
+  try {
+    if (/^(1|5|15|30|60|day)$/.test(period))
+      localStorage.setItem(ACTIVE_PERIOD_KEY, period);
+  } catch {
+    /* 本机存储不可用时静默跳过。 */
+  }
+}

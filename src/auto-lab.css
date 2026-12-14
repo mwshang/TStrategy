@@ -163,7 +163,7 @@ button.wide {
 }
 .lab-kpis {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 10px;
 }
 .lab-kpis > div {
@@ -270,7 +270,7 @@ button.wide {
   background: #f4f7fb;
   color: #6b7c90;
   font-weight: 500;
-  text-align: left;
+  text-align: center;
   padding: 7px 9px;
   border-bottom: 1px solid #e4eaf2;
   white-space: nowrap;
@@ -280,6 +280,7 @@ button.wide {
   border-bottom: 1px solid #eef2f7;
   color: #3c4d61;
   white-space: nowrap;
+  text-align: center;
 }
 .mono {
   font-family: "SF Mono", Consolas, monospace;

@@ -6,11 +6,21 @@ import type { Account, Security } from "./sim/model";
 import { shanghaiDate } from "./sim/model";
 import { replay } from "./sim/ledger";
 import {
-  autoTradeDefaults,
   loadAutoTradeSettings,
   saveAutoTradeSettings,
+  loadActivePeriod,
+  saveActivePeriod,
+  loadPeriodParams,
+  savePeriodParams,
+  periodParamsFrom,
   type AutoTradeSettings,
 } from "./sim/autoTradeSettings";
+import {
+  klinePeriodLabel,
+  KLINE_PERIODS,
+  fetchKline,
+  type KlinePeriod,
+} from "./kline";
 import {
   runAutoT,
   demoPoints,
@@ -29,8 +39,9 @@ const props = defineProps<{
 }>();
 
 const settings = reactive<AutoTradeSettings>(loadAutoTradeSettings());
+const period = ref<KlinePeriod>(loadActivePeriod() as KlinePeriod);
 const mode = ref<"backtest" | "live">("backtest");
-const source = ref<"demo" | "chart">("demo");
+const source = ref<"demo" | "kline" | "chart">("kline");
 const running = ref(false);
 const status = ref("选择证券与参数后运行回测");
 const error = ref("");
@@ -90,11 +101,47 @@ const tone = (value: string | null | undefined) =>
       ? "loss"
       : "";
 
+// 应用活动周期已保存的参数（若有），否则沿用全局值作为该周期种子。
+const initialPeriodParams = loadPeriodParams(period.value);
+if (initialPeriodParams) {
+  settings.baseQuantity = initialPeriodParams.baseQuantity;
+  settings.quantity = initialPeriodParams.quantity;
+  settings.direction = initialPeriodParams.direction;
+  settings.deviation = initialPeriodParams.deviation;
+  settings.minNetProfit = initialPeriodParams.minNetProfit;
+  settings.maxCycles = initialPeriodParams.maxCycles;
+  settings.maxHoldBars = initialPeriodParams.maxHoldBars;
+}
+
 watch(
   settings,
-  () => saveAutoTradeSettings(settings),
+  () => {
+    saveAutoTradeSettings(settings);
+    savePeriodParams(period.value, periodParamsFrom(settings));
+  },
   { deep: true },
 );
+
+function onPeriodChange(next: KlinePeriod) {
+  if (next === period.value) return;
+  savePeriodParams(period.value, periodParamsFrom(settings));
+  period.value = next;
+  saveActivePeriod(next);
+  const saved = loadPeriodParams(next);
+  if (saved) {
+    settings.baseQuantity = saved.baseQuantity;
+    settings.quantity = saved.quantity;
+    settings.direction = saved.direction;
+    settings.deviation = saved.deviation;
+    settings.minNetProfit = saved.minNetProfit;
+    settings.maxCycles = saved.maxCycles;
+    settings.maxHoldBars = saved.maxHoldBars;
+  }
+  result.value = null;
+  liveResult.value = null;
+  error.value = "";
+  status.value = `已切换到${klinePeriodLabel(next)} · 载入该周期专属参数`;
+}
 
 function useAccountPosition() {
   if (!selected.value || !position.value) return;
@@ -115,7 +162,7 @@ function useQuotePrice() {
 
 async function fetchChartPoints(): Promise<PricePoint[]> {
   if (!selected.value) throw new Error("请先选择证券");
-  if (!isTauri()) throw new Error("浏览器预览无历史分时，请用演示数据或打开桌面版");
+  if (!isTauri()) throw new Error("当日分时需桌面版行情，请改用真实K线或演示序列");
   const data = await invoke<ChartData>("fetch_chart", {
     market: selected.value.market,
     code: selected.value.code,
@@ -134,6 +181,60 @@ async function fetchChartPoints(): Promise<PricePoint[]> {
     }));
 }
 
+function fetchDemoPoints(): PricePoint[] {
+  const option = KLINE_PERIODS.find((p) => p.value === period.value);
+  const perDay = option?.barsPerDay ?? 48;
+  const requested = Number(settings.demoCount) || 240;
+  // demoPoints is capped at 240 minutes; derive a period-scaled count.
+  const count = period.value === "day" ? Math.min(requested, 60) : Math.min(requested, 240);
+  const base = demoPoints({
+    count,
+    start: settings.startPrice,
+    seed: Number(settings.seed) || 20261214,
+    volatility: settings.volatility,
+  });
+  if (period.value === "1" || period.value === "day") return base;
+  // Aggregate consecutive minute bars into OHLC-style period bars by close.
+  const step = Math.max(1, Math.round(240 / perDay));
+  const aggregate: PricePoint[] = [];
+  for (let i = 0; i < base.length; i += step) {
+    const slice = base.slice(i, i + step);
+    const last = slice[slice.length - 1];
+    const volume = slice.reduce((sum, p) => sum + Number(p.volume ?? 0), 0);
+    const amount = slice.reduce((sum, p) => sum + Number(p.amount ?? 0), 0);
+    aggregate.push({
+      time: last.time,
+      price: last.price,
+      volume: String(volume),
+      amount: amount ? amount.toFixed(2) : undefined,
+    });
+  }
+  return aggregate;
+}
+
+async function resolvePoints(): Promise<{ points: PricePoint[]; label: string }> {
+  if (source.value === "demo")
+    return { points: fetchDemoPoints(), label: `演示序列 · ${klinePeriodLabel(period.value)}聚合（非真实行情）` };
+  if (source.value === "chart") {
+    if (period.value !== "1")
+      throw new Error("当日分时仅对应1分钟周期；请切换为真实K线或把周期设为1分钟");
+    return { points: await fetchChartPoints(), label: "当日真实分时 1分钟" };
+  }
+  if (!selected.value) throw new Error("请先选择证券");
+  try {
+    const points = await fetchKline(
+      selected.value.market,
+      selected.value.code,
+      period.value,
+    );
+    return { points, label: `真实K线 · ${klinePeriodLabel(period.value)}（腾讯行情）` };
+  } catch (e) {
+    throw new Error(
+      `${klinePeriodLabel(period.value)}K线获取失败：${e instanceof Error ? e.message : String(e)}；可改用演示序列`,
+    );
+  }
+}
+
 async function runBacktest() {
   error.value = "";
   result.value = null;
@@ -144,20 +245,9 @@ async function runBacktest() {
   running.value = true;
   status.value = "正在准备价格序列…";
   try {
-    const points =
-      source.value === "chart"
-        ? await fetchChartPoints()
-        : demoPoints({
-            count: Number(settings.demoCount) || 240,
-            start: settings.startPrice,
-            seed: Number(settings.seed) || 20261214,
-            volatility: settings.volatility,
-          });
+    const { points, label } = await resolvePoints();
     result.value = runAutoT(config.value, points);
-    status.value =
-      source.value === "chart"
-        ? `回测完成 · 基于当日真实分时 ${points.length} 个采样点`
-        : `回测完成 · 基于可复现演示序列 ${points.length} 个采样点（非真实行情）`;
+    status.value = `回测完成 · ${label} · ${points.length} 个采样点`;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
     status.value = "回测未执行";
@@ -176,12 +266,7 @@ function stepLive(price?: string) {
   if (!config.value) return;
   let p = price;
   if (p === undefined) {
-    const demo = demoPoints({
-      count: Number(settings.demoCount) || 240,
-      start: settings.startPrice,
-      seed: Number(settings.seed) || 20261214,
-      volatility: settings.volatility,
-    });
+    const demo = fetchDemoPoints();
     const next = demo[liveCursor % demo.length];
     liveCursor++;
     p = next.price;
@@ -321,6 +406,15 @@ const geometry = computed(() =>
           </select>
         </label>
 
+        <label class="lab-field">
+          <span>K线周期（每周期独立参数与底仓）</span>
+          <select :value="period" @change="onPeriodChange(($event.target as HTMLSelectElement).value as KlinePeriod)">
+            <option v-for="p in KLINE_PERIODS" :key="p.value" :value="p.value">
+              {{ p.label }}
+            </option>
+          </select>
+        </label>
+
         <div class="lab-quick">
           <button @click="useAccountPosition">带入账本持仓</button>
           <button @click="useQuotePrice">带入最新价</button>
@@ -377,8 +471,9 @@ const geometry = computed(() =>
           <label class="lab-field">
             <span>数据来源</span>
             <select v-model="source">
+              <option value="kline">真实K线（腾讯行情，浏览器/桌面通用）</option>
+              <option value="chart">当日分时（仅1分钟，需桌面版）</option>
               <option value="demo">演示序列（可复现，非真实行情）</option>
-              <option value="chart">当日真实分时（需桌面版行情）</option>
             </select>
           </label>
           <div class="lab-field-row">
@@ -431,6 +526,10 @@ const geometry = computed(() =>
 
       <div class="lab-main">
         <div v-if="summary" class="lab-kpis">
+          <div>
+            <span>周期 / 底仓</span>
+            <strong>{{ klinePeriodLabel(period) }}<small>/ {{ fmt(settings.baseQuantity, 0) }}股</small></strong>
+          </div>
           <div>
             <span>配对净收益</span>
             <strong :class="tone(summary.totalNet)">{{ fmt(summary.totalNet) }}<small>元</small></strong>

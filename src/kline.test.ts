@@ -1,0 +1,104 @@
+import { describe, expect, it } from "vitest";
+import {
+  isKlinePeriod,
+  klinePeriodLabel,
+  latestSession,
+  parseMinuteKline,
+  splitByTradingDay,
+} from "./kline";
+
+const symbol = "sh600519";
+
+describe("K线周期", () => {
+  it("识别全部支持的周期", () => {
+    for (const p of ["1", "5", "15", "30", "60", "day"])
+      expect(isKlinePeriod(p)).toBe(true);
+    expect(isKlinePeriod("3")).toBe(false);
+    expect(isKlinePeriod("week")).toBe(false);
+  });
+
+  it("周期标签可读", () => {
+    expect(klinePeriodLabel("5")).toBe("5分钟");
+    expect(klinePeriodLabel("day")).toBe("日线");
+  });
+
+  it("解析真实结构的5分钟K线为收盘价序列", () => {
+    const payload = {
+      code: 0,
+      data: {
+        [symbol]: {
+          qt: {},
+          prec: "1542",
+          m5: [
+            ["202612141105", "1549.53", "1547.23", "1549.88", "1546.0", "476.0", {}, "0.38"],
+            ["202612141110", "1546.24", "1547.55", "1548.72", "1546.0", "276.0", {}, "0.22"],
+          ],
+        },
+      },
+    };
+    const points = parseMinuteKline(payload, symbol, "5");
+    expect(points).toHaveLength(2);
+    expect(points[0]).toMatchObject({ time: "12/14 11:05", price: "1547.23" });
+    expect(points[1]).toMatchObject({ time: "12/14 11:10", price: "1547.55" });
+    expect(Number(points[1].volume)).toBeGreaterThan(Number(points[0].volume));
+    expect(points[1].amount).not.toBe("0.00");
+  });
+
+  it("日线用 qfqday 字段并格式化日期", () => {
+    const payload = {
+      code: 0,
+      data: {
+        [symbol]: {
+          qfqday: [
+            ["2026-12-11", "1540", "1545", "1550", "1538", "1000"],
+            ["2026-12-14", "1545", "1548.7", "1549.89", "1533.01", "16749"],
+          ],
+        },
+      },
+    };
+    const points = parseMinuteKline(payload, symbol, "day");
+    expect(points[0]).toMatchObject({ time: "12/11", price: "1545" });
+    expect(points[1].price).toBe("1548.7");
+  });
+
+  it("多日序列按交易日分组，取最近一日且成交量每日重置", () => {
+    const payload = {
+      code: 0,
+      data: {
+        [symbol]: {
+          m5: [
+            ["202612131405", "10", "10.1", "10.2", "9.9", "100"],
+            ["202612131410", "10.1", "10.2", "10.3", "10", "200"],
+            ["202612141005", "10.5", "10.6", "10.7", "10.4", "150"],
+            ["202612141010", "10.6", "10.5", "10.8", "10.3", "250"],
+          ],
+        },
+      },
+    };
+    const all = parseMinuteKline(payload, symbol, "5");
+    const sessions = splitByTradingDay(all);
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0]).toHaveLength(2);
+    expect(sessions[1]).toHaveLength(2);
+    // Volume counter resets on the new day rather than accumulating.
+    expect(Number(sessions[1][0].volume)).toBe(150);
+    const latest = latestSession(all);
+    expect(latest[0].time).toBe("12/14 10:05");
+    expect(latest).toHaveLength(2);
+  });
+
+  it("服务异常、空数据、脏数据都会抛出可读错误", () => {
+    expect(() => parseMinuteKline({ code: -1 }, symbol, "5")).toThrow("行情服务返回异常");
+    expect(() => parseMinuteKline({ code: 0, data: {} }, symbol, "5")).toThrow("暂无K线数据");
+    expect(() =>
+      parseMinuteKline({ code: 0, data: { [symbol]: { m5: [] } } }, symbol, "5"),
+    ).toThrow("暂无K线数据");
+    expect(() =>
+      parseMinuteKline(
+        { code: 0, data: { [symbol]: { m5: [["bad", "x", "y", "z", "w", "q"]] } } },
+        symbol,
+        "5",
+      ),
+    ).toThrow("格式异常");
+  });
+});
