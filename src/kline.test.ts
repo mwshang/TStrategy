@@ -1,7 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  fetchKline,
   isKlinePeriod,
   klinePeriodLabel,
+  klineRequestUrls,
+  klineUpstreamUrl,
   latestSession,
   parseMinuteKline,
   splitByTradingDay,
@@ -100,5 +103,46 @@ describe("K线周期", () => {
         "5",
       ),
     ).toThrow("格式异常");
+  });
+
+  it("生成上游地址并按环境排列同源代理", () => {
+    expect(klineUpstreamUrl("sh", "600519", "5")).toContain("m5,,320");
+    expect(klineUpstreamUrl("sh", "600519", "day")).toContain(",day,,,320,qfq");
+    expect(klineRequestUrls("sh", "600519", "5", true)).toEqual([
+      "/api/kline?symbol=sh600519&period=5",
+      klineUpstreamUrl("sh", "600519", "5"),
+    ]);
+    expect(klineRequestUrls("sh", "600519", "5", false)[0]).toBe(
+      klineUpstreamUrl("sh", "600519", "5"),
+    );
+  });
+
+  it("某个地址失败时自动尝试下一个", async () => {
+    const payload = {
+      code: 0,
+      data: {
+        [symbol]: {
+          m5: [["202612141405", "10", "10.2", "10.3", "10.1", "100"]],
+        },
+      },
+    };
+    const calls: string[] = [];
+    const fakeFetch = vi.fn(async (url: string) => {
+      calls.push(url);
+      if (url.startsWith("/api/")) throw new TypeError("Failed to fetch");
+      return { ok: true, json: async () => payload } as Response;
+    });
+    vi.stubGlobal("fetch", fakeFetch);
+    try {
+      vi.stubEnv("DEV", true);
+      const points = await fetchKline("sh", "600519", "5");
+      expect(points).toHaveLength(1);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toContain("/api/kline");
+      expect(calls[1]).toContain("ifzq.gtimg.cn");
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
   });
 });

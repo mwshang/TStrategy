@@ -126,7 +126,31 @@ export function latestSession(points: PricePoint[]): PricePoint[] {
   return sessions[sessions.length - 1] ?? points;
 }
 
-/** Fetch real minute/daily klines. CORS is open on the Tencent endpoint. */
+/** Upstream Tencent endpoint for a symbol and period. */
+export function klineUpstreamUrl(market: string, code: string, period: KlinePeriod): string {
+  const symbol = market + code;
+  return period === "day"
+    ? `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},day,,,320,qfq`
+    : `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${symbol},m${period},,320`;
+}
+
+/**
+ * Candidate URLs in priority order. Dev builds try the same-origin Vite proxy
+ * first (browser previews can block external hosts), then the real endpoint.
+ */
+export function klineRequestUrls(
+  market: string,
+  code: string,
+  period: KlinePeriod,
+  dev: boolean,
+): string[] {
+  const symbol = market + code;
+  const proxy = `/api/kline?symbol=${encodeURIComponent(symbol)}&period=${period}`;
+  const upstream = klineUpstreamUrl(market, code, period);
+  return dev ? [proxy, upstream] : [upstream, proxy];
+}
+
+/** Fetch real minute/daily klines, with a same-origin fallback in dev mode. */
 export async function fetchKline(
   market: string,
   code: string,
@@ -134,13 +158,19 @@ export async function fetchKline(
   options: { allSessions?: boolean; signal?: AbortSignal } = {},
 ): Promise<PricePoint[]> {
   const symbol = market + code;
-  const url =
-    period === "day"
-      ? `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},day,,,320,qfq`
-      : `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${symbol},m${period},,320`;
-  const response = await fetch(url, { signal: options.signal });
-  if (!response.ok) throw new Error(`行情服务返回 HTTP ${response.status}`);
-  const payload = await response.json();
-  const points = parseMinuteKline(payload, symbol, period);
-  return options.allSessions ? points : latestSession(points);
+  const dev = Boolean(import.meta.env?.DEV);
+  let lastError: unknown;
+  for (const url of klineRequestUrls(market, code, period, dev)) {
+    try {
+      const response = await fetch(url, { signal: options.signal });
+      if (!response.ok) throw new Error(`行情服务返回 HTTP ${response.status}`);
+      const payload = await response.json();
+      const points = parseMinuteKline(payload, symbol, period);
+      return options.allSessions ? points : latestSession(points);
+    } catch (e) {
+      if (options.signal?.aborted) throw e;
+      lastError = e;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("行情获取失败");
 }

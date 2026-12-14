@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.release-tag.outputs.tag }}
+      version: ${{ steps.release-tag.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -45,7 +46,16 @@ jobs:
             exit 1
           fi
           git rev-parse --verify "refs/tags/$REQUESTED_TAG"
+          EXPECTED="${REQUESTED_TAG#v}"
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          TAURI_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [[ "$PKG_VERSION" != "$EXPECTED" || "$TAURI_VERSION" != "$EXPECTED" ]]; then
+            echo "版本号与标签不一致：tag=$EXPECTED，package.json=$PKG_VERSION，tauri.conf.json=$TAURI_VERSION" >&2
+            echo "请先把两处版本号都改为 $EXPECTED 再打 tag（安装包名由文件版本决定）" >&2
+            exit 1
+          fi
           echo "tag=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$EXPECTED" >> "$GITHUB_OUTPUT"
 
       - name: 确保版本发布存在
         shell: bash
@@ -100,7 +110,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tagName: ${{ needs.prepare.outputs.tag }}
-          releaseName: T刻 __VERSION__
+          releaseName: T刻 ${{ needs.prepare.outputs.version }}
           args: --target aarch64-apple-darwin --bundles dmg
           releaseDraft: false
           prerelease: false
@@ -139,7 +149,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tagName: ${{ needs.prepare.outputs.tag }}
-          releaseName: T刻 __VERSION__
+          releaseName: T刻 ${{ needs.prepare.outputs.version }}
           args: --bundles nsis
           releaseDraft: false
           prerelease: false
