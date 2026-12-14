@@ -47,6 +47,29 @@ export function latestSession(points: PricePoint[]): PricePoint[] {
 }
 
 /**
+ * Latest session together with a seed from the previous session's last bar.
+ * The seed lets the first bar of a session compute change/volume signals
+ * against yesterday's close/volume (e.g. 9:45 vs previous 15:00).
+ */
+export function latestSessionWithSeed(points: PricePoint[]): {
+  points: PricePoint[];
+  seed?: { price: string; volume?: string };
+} {
+  const sessions = splitByTradingDay(points).filter((s) => s.length > 1);
+  const chosen = sessions[sessions.length - 1] ?? points;
+  const previous = sessions[sessions.length - 2];
+  if (!previous?.length) return { points: chosen };
+  const last = previous[previous.length - 1];
+  const before = previous[previous.length - 2];
+  let volume: string | undefined;
+  if (before?.volume && last.volume) {
+    const inc = Number(last.volume) - Number(before.volume);
+    if (inc > 0) volume = String(inc);
+  }
+  return { points: chosen, seed: { price: last.price, volume } };
+}
+
+/**
  * Candidate URLs for one source. Dev builds try the same-origin Vite proxy
  * first (browser previews can block external hosts), then the real endpoint.
  * Packaged Tauri builds only try the upstream: there is no dev proxy there.
@@ -80,7 +103,11 @@ export async function fetchKlineWithSource(
   code: string,
   period: KlinePeriod,
   options: KlineFetchOptions = {},
-): Promise<{ points: PricePoint[]; source: KlineSource }> {
+): Promise<{
+  points: PricePoint[];
+  source: KlineSource;
+  seed?: { price: string; volume?: string };
+}> {
   const symbol = market + code;
   const dev = Boolean(import.meta.env?.DEV);
   const errors: string[] = [];
@@ -93,10 +120,9 @@ export async function fetchKlineWithSource(
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const text = await response.text();
         const points = parseKlinePayload(source, text, symbol, period);
-        return {
-          points: options.allSessions ? points : latestSession(points),
-          source,
-        };
+        if (options.allSessions) return { points, source };
+        const { points: session, seed } = latestSessionWithSeed(points);
+        return { points: session, source, seed };
       } catch (e) {
         if (options.signal?.aborted) throw e;
         errors.push(`${klineSourceLabel(source)}: ${e instanceof Error ? e.message : String(e)}`);

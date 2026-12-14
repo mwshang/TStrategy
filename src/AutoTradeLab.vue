@@ -51,6 +51,7 @@ const result = ref<AutoTResult | null>(null);
 const chartLoading = ref(false);
 const showRules = ref(false);
 const showDemoParams = ref(false);
+const seed = ref<{ price: string; volume?: string } | undefined>(undefined);
 
 const securities = computed(() => props.account.securities);
 const selected = computed(
@@ -92,6 +93,7 @@ const config = computed<AutoTConfig | null>(() => {
     maxCycles: Number(settings.maxCycles) || 0,
     maxHoldBars: Number(settings.maxHoldBars) || 0,
     forceCloseAtEnd: mode.value === "backtest",
+    seed: seed.value,
   };
 });
 
@@ -224,7 +226,12 @@ function fetchDemoPoints(): PricePoint[] {
   return aggregate;
 }
 
-async function resolvePoints(): Promise<{ points: PricePoint[]; label: string }> {
+async function resolvePoints(): Promise<{
+  points: PricePoint[];
+  label: string;
+  seed?: { price: string; volume?: string };
+}> {
+  seed.value = undefined;
   if (source.value === "demo")
     return { points: fetchDemoPoints(), label: `演示序列 · ${klinePeriodLabel(period.value)}聚合（非真实行情）` };
   if (source.value === "chart") {
@@ -234,13 +241,15 @@ async function resolvePoints(): Promise<{ points: PricePoint[]; label: string }>
   }
   if (!selected.value) throw new Error("请先选择证券");
   try {
-    const { points, source: used } = await fetchKlineWithSource(
+    const { points, source: used, seed: barSeed } = await fetchKlineWithSource(
       selected.value.market,
       selected.value.code,
       period.value,
     );
+    seed.value = barSeed;
     return {
       points,
+      seed: barSeed,
       label: `真实K线 · ${klinePeriodLabel(period.value)} · ${klineSourceLabel(used)}`,
     };
   } catch (e) {
@@ -260,8 +269,11 @@ async function runBacktest() {
   running.value = true;
   status.value = "正在准备价格序列…";
   try {
-    const { points, label } = await resolvePoints();
-    result.value = runAutoT(config.value, points);
+    const { points, label, seed: barSeed } = await resolvePoints();
+    result.value = runAutoT(
+      barSeed ? { ...config.value, seed: barSeed } : config.value,
+      points,
+    );
     status.value = `回测完成 · ${label} · ${points.length} 个采样点`;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);

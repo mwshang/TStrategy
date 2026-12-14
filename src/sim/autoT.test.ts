@@ -271,3 +271,56 @@ describe("可组合做T规则", () => {
     expect(() => runAutoT(cfg({ rules: none }), points(["10", "11"]))).toThrow(/规则/);
   });
 });
+
+describe("首根种子与成交量口径回归", () => {
+  const changeOnly = { change: true, changeThreshold: "2.5", volume: false, volumeMultiple: "0", deviation: false };
+  const volumeOnly = { change: false, changeThreshold: "0", volume: true, volumeMultiple: "3", deviation: false };
+  const both = { change: true, changeThreshold: "2.5", volume: true, volumeMultiple: "3", deviation: false };
+
+  it("成交量倍数按每根增量之比，而非增量除以累计量", () => {
+    // 累计量 100->1400->1500：第二根增量 1300 是第一根 100 的 13 倍；
+    // 旧的错误口径 1300/1400=0.93 倍永远达不到 3。
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10", volume: "100" },
+      { time: "T1", price: "10.3", volume: "1400" },
+      { time: "T2", price: "10.4", volume: "1500" },
+    ];
+    const hit = runAutoT(
+      cfg({ direction: "reverse", minNetProfit: "0", maxCycles: 1, rules: volumeOnly }),
+      bars,
+    );
+    expect(hit.cycles).toHaveLength(1);
+    expect(hit.trades[0].reason).toContain("量13.00倍");
+  });
+
+  it("首根用种子价格与种子量判定，9:45 相对前一日收盘与量能可触发", () => {
+    // 前一日收盘 4.71、前一日末根量为 9850；今日首根收 4.84(+2.76%)、量增量 57344(5.82倍)
+    const bars: PricePoint[] = [
+      { time: "09:45", price: "4.84", volume: "57344" },
+      { time: "10:00", price: "4.80", volume: "70000" },
+      { time: "10:15", price: "4.78", volume: "80000" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "reverse", minNetProfit: "0", maxCycles: 1, rules: both,
+        seed: { price: "4.71", volume: "9850" },
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.trades[0].reason).toContain("涨幅2.76%");
+    expect(r.trades[0].reason).toContain("量5.82倍");
+  });
+
+  it("无种子时首根不产生信号", () => {
+    const bars: PricePoint[] = [
+      { time: "09:45", price: "4.84", volume: "57344" },
+      { time: "10:00", price: "4.80", volume: "70000" },
+    ];
+    const r = runAutoT(
+      cfg({ direction: "reverse", minNetProfit: "0", maxCycles: 1, rules: changeOnly }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(0);
+  });
+});

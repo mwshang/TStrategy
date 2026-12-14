@@ -59,6 +59,8 @@ export interface AutoTConfig {
   direction: AutoTDirection;
   /** Entry rules; absent means VWAP deviation only (backward compatible). */
   rules?: AutoTRules;
+  /** Previous session's last bar, used as the reference for the first bar's change/volume rules. */
+  seed?: { price: string; volume?: string };
 }
 
 export interface SimTrade {
@@ -319,21 +321,38 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
   /** Change of the current bar vs the previous close, in percent. */
   const barChangePct = (i: number): Decimal | null => {
-    if (i === 0) return null;
-    const prev = num(points[i - 1].price, "价格");
     const cur = num(points[i].price, "价格");
+    // First bar of a session has no in-session predecessor; use the seeded
+    // previous-session close when available (e.g. 9:45 vs yesterday's 15:00).
+    const prevText = i === 0 ? config.seed?.price : points[i - 1]?.price;
+    if (!prevText) return null;
+    const prev = num(prevText, "价格");
     if (prev.lte(0)) return null;
     return cur.minus(prev).div(prev).mul(100);
   };
 
-  /** Current bar volume as a multiple of the previous bar. */
+  /** This bar's traded volume (increment of the cumulative series), in lots. */
+  const barVolume = (i: number): Decimal | null => {
+    if (!points[i].volume) return null;
+    const cum = num(points[i].volume!, "成交量");
+    if (i === 0) return cum;
+    if (!points[i - 1].volume) return null;
+    const inc = cum.minus(num(points[i - 1].volume!, "成交量"));
+    return inc.gt(0) ? inc : null;
+  };
+
+  /** Current bar volume divided by the previous bar volume (both increments). */
   const barVolumeTimes = (i: number): Decimal | null => {
-    if (i === 0 || !points[i].volume || !points[i - 1].volume) return null;
-    const cur = num(points[i].volume!, "成交量");
-    const prev = num(points[i - 1].volume!, "成交量");
-    const delta = cur.minus(prev);
-    if (prev.lte(0) || delta.lte(0)) return null;
-    return delta.div(prev);
+    const cur = barVolume(i);
+    if (!cur) return null;
+    // First bar compares against the previous session's last bar if seeded.
+    const prev = i === 0
+      ? config.seed?.volume
+        ? num(config.seed.volume, "上一根成交量")
+        : null
+      : barVolume(i - 1);
+    if (!prev || prev.lte(0)) return null;
+    return cur.div(prev);
   };
 
   /** All enabled rules must match; returns the human-readable reasons on a hit. */
