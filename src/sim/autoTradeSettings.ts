@@ -80,7 +80,7 @@ export function saveAutoTradeSettings(settings: AutoTradeSettings): void {
   }
 }
 
-/** 策略参数按K线周期隔离；数据源类参数仍全局共用。 */
+/** 策略参数按「证券 + K线周期」隔离；数据源类参数仍全局共用。 */
 export interface PeriodParams {
   baseQuantity: string;
   tradableQuantity: string;
@@ -98,9 +98,105 @@ export interface PeriodParams {
   maxHoldBars: string;
 }
 
-const PERIODS_KEY = "t-calculator.autotrade.periods.v1";
+const SCOPES_KEY = "t-calculator.autotrade.scopes.v1";
+const LEGACY_PERIODS_KEY = "t-calculator.autotrade.periods.v1";
 const ACTIVE_PERIOD_KEY = "t-calculator.autotrade.period.v1";
+const PERIODS = /^(1|5|15|30|60|day)$/;
 export const DEFAULT_PERIOD = "5";
+
+/** Composite storage key: one param set per security AND K-line period. */
+export function scopeKey(securityId: string, period: string): string {
+  return `${securityId}|${period}`;
+}
+
+/** Parse and validate a stored params map (keys are scope or legacy period keys). */
+function parseParamsMap(raw: string): Record<string, PeriodParams> {
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== "object") return {};
+  const result: Record<string, PeriodParams> = {};
+  const template = periodParamsFrom(autoTradeDefaults());
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!value || typeof value !== "object") continue;
+    const candidate = value as Record<string, unknown>;
+    const params = { ...template };
+    let valid = true;
+    for (const field of Object.keys(template) as (keyof PeriodParams)[]) {
+      const v = candidate[field];
+      if (typeof v !== "string") {
+        valid = false;
+        break;
+      }
+      params[field] = v as never;
+    }
+    if (valid && ["both", "forward", "reverse"].includes(params.direction))
+      result[key] = params;
+  }
+  return result;
+}
+
+/**
+ * Read the composite-key map. On first access, migrate the old period-only
+ * map using the security that was active when those params were saved.
+ */
+function readScopeMap(): Record<string, PeriodParams> {
+  try {
+    let raw = localStorage.getItem(SCOPES_KEY);
+    if (!raw) {
+      const legacy = localStorage.getItem(LEGACY_PERIODS_KEY);
+      if (!legacy) return {};
+      const securityId = loadAutoTradeSettings().securityId;
+      const old = parseParamsMap(legacy);
+      const migrated: Record<string, PeriodParams> = {};
+      for (const [period, params] of Object.entries(old)) {
+        if (PERIODS.test(period)) migrated[scopeKey(securityId, period)] = params;
+      }
+      localStorage.setItem(SCOPES_KEY, JSON.stringify(migrated));
+      raw = JSON.stringify(migrated);
+    }
+    return parseParamsMap(raw);
+  } catch {
+    return {};
+  }
+}
+
+/** 读取某证券某周期保存的参数；未保存过返回 null。 */
+export function loadScopeParams(
+  securityId: string,
+  period: string,
+): PeriodParams | null {
+  return readScopeMap()[scopeKey(securityId, period)] ?? null;
+}
+
+export function saveScopeParams(
+  securityId: string,
+  period: string,
+  params: PeriodParams,
+): void {
+  try {
+    const map = readScopeMap();
+    map[scopeKey(securityId, period)] = params;
+    localStorage.setItem(SCOPES_KEY, JSON.stringify(map));
+  } catch {
+    /* 本机存储不可用时静默跳过。 */
+  }
+}
+
+export function loadActivePeriod(): string {
+  try {
+    const value = localStorage.getItem(ACTIVE_PERIOD_KEY);
+    return value && PERIODS.test(value) ? value : DEFAULT_PERIOD;
+  } catch {
+    return DEFAULT_PERIOD;
+  }
+}
+
+export function saveActivePeriod(period: string): void {
+  try {
+    if (PERIODS.test(period)) localStorage.setItem(ACTIVE_PERIOD_KEY, period);
+  } catch {
+    /* 本机存储不可用时静默跳过。 */
+  }
+}
 
 export function periodParamsFrom(settings: AutoTradeSettings): PeriodParams {
   return {
@@ -137,67 +233,4 @@ export function applyPeriodParams(
   settings.movePercent = params.movePercent;
   settings.maxCycles = params.maxCycles;
   settings.maxHoldBars = params.maxHoldBars;
-}
-
-function readPeriodMap(): Record<string, PeriodParams> {
-  try {
-    const raw = localStorage.getItem(PERIODS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return {};
-    const result: Record<string, PeriodParams> = {};
-    const template = periodParamsFrom(autoTradeDefaults());
-    for (const [period, value] of Object.entries(parsed)) {
-      if (!value || typeof value !== "object") continue;
-      const candidate = value as Record<string, unknown>;
-      const params = { ...template };
-      let valid = true;
-      for (const key of Object.keys(template) as (keyof PeriodParams)[]) {
-        const v = candidate[key];
-        if (typeof v !== "string") {
-          valid = false;
-          break;
-        }
-        params[key] = v as never;
-      }
-      if (valid && ["both", "forward", "reverse"].includes(params.direction))
-        result[period] = params;
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
-/** 读取某周期保存的参数；未保存过返回 null，让调用方用当前值作为种子。 */
-export function loadPeriodParams(period: string): PeriodParams | null {
-  return readPeriodMap()[period] ?? null;
-}
-
-export function savePeriodParams(period: string, params: PeriodParams): void {
-  try {
-    const map = readPeriodMap();
-    map[period] = params;
-    localStorage.setItem(PERIODS_KEY, JSON.stringify(map));
-  } catch {
-    /* 本机存储不可用时静默跳过。 */
-  }
-}
-
-export function loadActivePeriod(): string {
-  try {
-    const value = localStorage.getItem(ACTIVE_PERIOD_KEY);
-    return value && /^(1|5|15|30|60|day)$/.test(value) ? value : DEFAULT_PERIOD;
-  } catch {
-    return DEFAULT_PERIOD;
-  }
-}
-
-export function saveActivePeriod(period: string): void {
-  try {
-    if (/^(1|5|15|30|60|day)$/.test(period))
-      localStorage.setItem(ACTIVE_PERIOD_KEY, period);
-  } catch {
-    /* 本机存储不可用时静默跳过。 */
-  }
 }

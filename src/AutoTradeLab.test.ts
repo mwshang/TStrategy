@@ -4,13 +4,18 @@ import AutoTradeLab from "./AutoTradeLab.vue";
 import { newAccount } from "./sim/ledger";
 import { defaults } from "./core/calculator";
 import type { Account } from "./sim/model";
+import {
+  autoTradeDefaults,
+  periodParamsFrom,
+  saveScopeParams,
+} from "./sim/autoTradeSettings";
 
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => false,
   invoke: vi.fn(),
 }));
 
-function makeAccount(): Account {
+function makeAccount(withSecond = false): Account {
   return {
     ...newAccount(),
     initialized: true,
@@ -25,6 +30,19 @@ function makeAccount(): Account {
         category: "domestic",
         settlement: "T+1",
       },
+      ...(withSecond
+        ? [
+            {
+              id: "sh600975",
+              market: "sh",
+              code: "600975",
+              name: "新五丰",
+              asset: "stock",
+              category: "domestic",
+              settlement: "T+1",
+            } as const,
+          ]
+        : []),
     ],
     profiles: defaults,
     feeConfirmed: { stock: true, etf: true },
@@ -71,6 +89,39 @@ describe("自动做T参数面板折叠", () => {
     expect(hidden(".lab-source-params")).toBe(false);
     await srcBtn!.trigger("click");
     expect(hidden(".lab-source-params")).toBe(true);
+  });
+});
+
+describe("按证券 + 周期保存输入的属性", () => {
+  const baseInput = () =>
+    wrapper
+      .findAll(".lab-field")
+      .find((f) => f.text().includes("底仓数量"))!
+      .find("input");
+  const securitySelect = () =>
+    wrapper
+      .findAll("select")
+      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "sh600975"))!;
+
+  it("切换证券时载入该证券专属参数，改动后再切回仍保留", async () => {
+    const saved = periodParamsFrom(autoTradeDefaults());
+    saved.baseQuantity = "7777";
+    saveScopeParams("sh600975", "5", saved);
+
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(true), symbol: "", quotes: {} },
+    });
+    expect((baseInput().element as HTMLInputElement).value).toBe("1000");
+
+    await securitySelect().setValue("sh600975");
+    expect((baseInput().element as HTMLInputElement).value).toBe("7777");
+
+    await baseInput().setValue("8888");
+    await securitySelect().setValue("sh600519");
+    expect((baseInput().element as HTMLInputElement).value).toBe("1000");
+    await securitySelect().setValue("sh600975");
+    expect((baseInput().element as HTMLInputElement).value).toBe("8888");
+    expect(wrapper.text()).toContain("载入该证券该周期专属参数");
   });
 });
 

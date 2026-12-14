@@ -10,10 +10,11 @@ import {
   saveAutoTradeSettings,
   loadActivePeriod,
   saveActivePeriod,
-  loadPeriodParams,
-  savePeriodParams,
+  loadScopeParams,
+  saveScopeParams,
   applyPeriodParams,
   periodParamsFrom,
+  autoTradeDefaults,
   type AutoTradeSettings,
 } from "./sim/autoTradeSettings";
 import {
@@ -130,30 +131,65 @@ const rulesSummary = computed(() =>
   activeRuleLabels.value.length ? activeRuleLabels.value.join(" + ") : "未启用",
 );
 
-// 应用活动周期已保存的参数（若有），否则沿用全局值作为该周期种子。
-const initialPeriodParams = loadPeriodParams(period.value);
-if (initialPeriodParams) applyPeriodParams(settings, initialPeriodParams);
+// 启动时按「当前证券 + 当前周期」载入专属参数；没有则用全局值作种子。
+const initialScopeParams = loadScopeParams(settings.securityId, period.value);
+if (initialScopeParams) applyPeriodParams(settings, initialScopeParams);
+
+// 切换证券/周期时会批量改写 settings，用标记避免把旧参数误存到新作用域。
+let applyingScope = false;
+const defaultParams = () => periodParamsFrom(autoTradeDefaults());
+const currentScope = () => `${settings.securityId} · ${klinePeriodLabel(period.value)}`;
 
 watch(
   settings,
   () => {
+    if (applyingScope) return;
     saveAutoTradeSettings(settings);
-    savePeriodParams(period.value, periodParamsFrom(settings));
+    saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings));
   },
   { deep: true },
 );
 
-function onPeriodChange(next: KlinePeriod) {
-  if (next === period.value) return;
-  savePeriodParams(period.value, periodParamsFrom(settings));
-  period.value = next;
-  saveActivePeriod(next);
-  const saved = loadPeriodParams(next);
-  if (saved) applyPeriodParams(settings, saved);
+function clearResults(message: string) {
   result.value = null;
   liveResult.value = null;
   error.value = "";
-  status.value = `已切换到${klinePeriodLabel(next)} · 载入该周期专属参数`;
+  status.value = message;
+}
+
+function onPeriodChange(next: KlinePeriod) {
+  if (next === period.value) return;
+  saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings));
+  applyingScope = true;
+  period.value = next;
+  saveActivePeriod(next);
+  const saved = loadScopeParams(settings.securityId, next);
+  if (saved) applyPeriodParams(settings, saved);
+  applyingScope = false;
+  saveAutoTradeSettings(settings);
+  saveScopeParams(settings.securityId, next, periodParamsFrom(settings));
+  clearResults(
+    `已切换到${currentScope()} · ${saved ? "载入该证券该周期专属参数" : "以当前参数作为该周期初始值"}`,
+  );
+}
+
+function onSecurityChange(next: string) {
+  if (next === settings.securityId) return;
+  const previous = settings.securityId;
+  // 默认/已移除的证券不必产生空存档；真实参数在输入时已持续写入。
+  if (securities.value.some((s) => s.id === previous))
+    saveScopeParams(previous, period.value, periodParamsFrom(settings));
+  applyingScope = true;
+  settings.securityId = next;
+  const saved = loadScopeParams(next, period.value);
+  // 新证券没有专属参数时用全局默认值，避免把上一只证券的仓位/阈值带过来。
+  applyPeriodParams(settings, saved ?? defaultParams());
+  applyingScope = false;
+  saveAutoTradeSettings(settings);
+  saveScopeParams(next, period.value, periodParamsFrom(settings));
+  clearResults(
+    `已切换到${currentScope()} · ${saved ? "载入该证券该周期专属参数" : "已载入默认参数"}`,
+  );
 }
 
 function useAccountPosition() {
@@ -368,7 +404,7 @@ onMounted(() => {
     securities.value.length &&
     !securities.value.some((s) => s.id === settings.securityId)
   )
-    settings.securityId = securities.value[0].id;
+    onSecurityChange(securities.value[0].id);
 });
 
 onBeforeUnmount(() => {
@@ -440,8 +476,8 @@ const geometry = computed(() =>
         <div class="section-heading"><h3>策略参数</h3></div>
 
         <label class="lab-field">
-          <span>证券</span>
-          <select v-model="settings.securityId">
+          <span>证券（每证券 + 每周期独立参数）</span>
+          <select :value="settings.securityId" @change="onSecurityChange(($event.target as HTMLSelectElement).value)">
             <option v-for="s in securities" :key="s.id" :value="s.id">
               {{ s.name }} {{ s.code }}（{{ s.asset === "stock" ? "股票" : "ETF" }}）
             </option>
@@ -449,7 +485,7 @@ const geometry = computed(() =>
         </label>
 
         <label class="lab-field">
-          <span>K线周期（每周期独立参数与底仓）</span>
+          <span>K线周期（切换时自动保存/载入专属参数）</span>
           <select :value="period" @change="onPeriodChange(($event.target as HTMLSelectElement).value as KlinePeriod)">
             <option v-for="p in KLINE_PERIODS" :key="p.value" :value="p.value">
               {{ p.label }}
@@ -613,7 +649,7 @@ const geometry = computed(() =>
         <p v-if="error" class="lab-error">{{ error }}</p>
         <p class="lab-status">{{ status }}</p>
         <p class="lab-hint">
-          底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
+          底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。下方仓位、方向、触发规则、阈值、次数等策略参数按「证券代码 + K线周期」分别保存并自动载入，切换证券或周期不会互相覆盖；新证券无存档时载入默认参数。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
         </p>
       </aside>
 
