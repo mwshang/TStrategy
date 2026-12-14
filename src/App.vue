@@ -13,6 +13,7 @@ import {
   type FeeProfile,
 } from "./core/calculator";
 import { initialState, loadState, STORAGE_KEY } from "./state";
+import { loadLastCode, saveLastCode } from "./lastCode";
 import { QuotePoller, quoteAge, validSymbol, type Quote } from "./quotes";
 
 let restored = initialState();
@@ -20,6 +21,11 @@ try {
   restored = loadState(localStorage);
 } catch {
   /* Use defaults when storage is disabled. */
+}
+const remembered = loadLastCode(localStorage);
+if (remembered) {
+  restored.market = remembered.market;
+  restored.code = remembered.code;
 }
 const state = reactive(restored);
 const quote = ref<Quote | null>(null);
@@ -188,6 +194,7 @@ function rememberType() {
 watch(
   () => [state.market, state.code],
   () => {
+    saveLastCode(localStorage, state.market, state.code);
     poller.stop();
     quote.value = null;
     notice.value = "";

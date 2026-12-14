@@ -22,6 +22,7 @@ import NoteTooltip from "./components/NoteTooltip.vue";
 import type { SecurityHit } from "./securitySearch";
 import type { HistoryTarget } from "./sim/history";
 import { QuotePoller, quoteAge, type Quote } from "./quotes";
+import { loadLastCode, saveLastCode } from "./lastCode";
 import {
   replay,
   dayPair,
@@ -562,14 +563,19 @@ function fillAvailablePosition() {
 const feeForms = reactive(
   JSON.parse(JSON.stringify(account.value.profiles)) as Account["profiles"],
 );
+const rememberedCode = loadLastCode(localStorage);
 const addForm = reactive({
-  market: "sh" as "sh" | "sz",
-  code: "",
+  market: (rememberedCode?.market ?? "sh") as "sh" | "sz",
+  code: rememberedCode?.code ?? "",
   name: "",
   asset: "etf" as Asset,
   category: "domestic" as Security["category"],
   settlement: "T+1" as Security["settlement"],
 });
+watch(
+  () => [addForm.market, addForm.code],
+  () => saveLastCode(localStorage, addForm.market, addForm.code),
+);
 const opening = reactive({
   quantity: "1000",
   price: "",
