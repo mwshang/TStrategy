@@ -17,8 +17,9 @@ import {
 } from "./sim/autoTradeSettings";
 import {
   klinePeriodLabel,
+  klineSourceLabel,
   KLINE_PERIODS,
-  fetchKline,
+  fetchKlineWithSource,
   type KlinePeriod,
 } from "./kline";
 import {
@@ -222,12 +223,15 @@ async function resolvePoints(): Promise<{ points: PricePoint[]; label: string }>
   }
   if (!selected.value) throw new Error("请先选择证券");
   try {
-    const points = await fetchKline(
+    const { points, source: used } = await fetchKlineWithSource(
       selected.value.market,
       selected.value.code,
       period.value,
     );
-    return { points, label: `真实K线 · ${klinePeriodLabel(period.value)}（腾讯行情）` };
+    return {
+      points,
+      label: `真实K线 · ${klinePeriodLabel(period.value)} · ${klineSourceLabel(used)}`,
+    };
   } catch (e) {
     throw new Error(
       `${klinePeriodLabel(period.value)}K线获取失败：${e instanceof Error ? e.message : String(e)}；可改用演示序列`,

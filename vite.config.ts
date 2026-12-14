@@ -1,5 +1,12 @@
 import { defineConfig, type Plugin } from "vitest/config";
 import vue from "@vitejs/plugin-vue";
+import {
+  isKlinePeriod,
+  klineUpstreamUrl,
+  sourceSupportsPeriod,
+  type KlinePeriod,
+  type KlineSource,
+} from "./src/klineSources";
 
 /**
  * Browser previews may be isolated from external hosts. Route kline requests
@@ -7,7 +14,7 @@ import vue from "@vitejs/plugin-vue";
  * exceptions; production Tauri builds still fetch the upstream directly.
  */
 function klineDevProxy(): Plugin {
-  const periods = new Set(["1", "5", "15", "30", "60", "day"]);
+  const sources = ["eastmoney", "sina", "tencent"];
   return {
     name: "kline-dev-proxy",
     configureServer(server) {
@@ -15,20 +22,29 @@ function klineDevProxy(): Plugin {
         const url = new URL(req.url ?? "", "http://localhost");
         const symbol = url.searchParams.get("symbol") ?? "";
         const period = url.searchParams.get("period") ?? "5";
+        const rawSource = url.searchParams.get("source") ?? "tencent";
         const send = (status: number, body: unknown) => {
           res.statusCode = status;
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           res.setHeader("Cache-Control", "no-store");
           res.end(JSON.stringify(body));
         };
-        if (!/^(sh|sz)\d{6}$/.test(symbol) || !periods.has(period)) {
-          send(400, { code: 1, msg: "无效的证券代码或周期" });
+        if (
+          !/^(sh|sz)\d{6}$/.test(symbol) ||
+          !isKlinePeriod(period) ||
+          !sources.includes(rawSource) ||
+          !sourceSupportsPeriod(rawSource as KlineSource, period as KlinePeriod)
+        ) {
+          send(400, { code: 1, msg: "无效的证券代码、周期或数据源" });
           return;
         }
-        const upstream =
-          period === "day"
-            ? `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},day,,,320,qfq`
-            : `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${symbol},m${period},,320`;
+        const source = rawSource as KlineSource;
+        const upstream = klineUpstreamUrl(
+          source,
+          symbol.slice(0, 2),
+          symbol.slice(2),
+          period as KlinePeriod,
+        );
         try {
           const response = await fetch(upstream);
           if (!response.ok) {
@@ -36,7 +52,7 @@ function klineDevProxy(): Plugin {
             return;
           }
           res.statusCode = 200;
-          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
           res.setHeader("Cache-Control", "no-store");
           res.end(await response.text());
         } catch (e) {
