@@ -206,4 +206,28 @@ describe("K线周期", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("报告完整数据范围与实际使用的最后交易日", async () => {
+    const rows = [
+      { day: "2026-12-11 10:45:00", close: "10", volume: "10000", amount: "100000" },
+      { day: "2026-12-11 11:00:00", close: "10.1", volume: "12000", amount: "121200" },
+      { day: "2026-12-14 09:45:00", close: "10.2", volume: "9000", amount: "91800" },
+      { day: "2026-12-14 10:00:00", close: "10.3", volume: "8000", amount: "82400" },
+    ];
+    const text = `var _x=(${JSON.stringify(rows)});`;
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, text: async () => text }) as Response));
+    try {
+      vi.stubEnv("DEV", false);
+      const result = await fetchKlineWithSource("sh", "600519", "5");
+      expect(result.window.totalBars).toBe(4);
+      expect(result.window.sessions).toBe(2);
+      expect(result.window.usedBars).toBe(2);
+      expect(result.window.from).toContain("12/11");
+      expect(result.window.usedFrom).toContain("12/14");
+      expect(result.window.seedTime).toContain("12/11");
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -22,6 +22,7 @@ import {
   KLINE_PERIODS,
   fetchKlineWithSource,
   type KlinePeriod,
+  type KlineWindow,
 } from "./kline";
 import {
   runAutoT,
@@ -52,6 +53,7 @@ const chartLoading = ref(false);
 const showRules = ref(false);
 const showDemoParams = ref(false);
 const seed = ref<{ price: string; volume?: string } | undefined>(undefined);
+const dataWindow = ref<KlineWindow | null>(null);
 
 const securities = computed(() => props.account.securities);
 const selected = computed(
@@ -89,7 +91,7 @@ const config = computed<AutoTConfig | null>(() => {
       deviation: settings.ruleDeviation === "1",
     },
     deviation: settings.deviation,
-    perShareMove: settings.perShareMove,
+    movePercent: settings.movePercent,
     maxCycles: Number(settings.maxCycles) || 0,
     maxHoldBars: Number(settings.maxHoldBars) || 0,
     forceCloseAtEnd: mode.value === "backtest",
@@ -232,6 +234,7 @@ async function resolvePoints(): Promise<{
   seed?: { price: string; volume?: string };
 }> {
   seed.value = undefined;
+  dataWindow.value = null;
   if (source.value === "demo")
     return { points: fetchDemoPoints(), label: `演示序列 · ${klinePeriodLabel(period.value)}聚合（非真实行情）` };
   if (source.value === "chart") {
@@ -241,12 +244,13 @@ async function resolvePoints(): Promise<{
   }
   if (!selected.value) throw new Error("请先选择证券");
   try {
-    const { points, source: used, seed: barSeed } = await fetchKlineWithSource(
+    const { points, source: used, seed: barSeed, window } = await fetchKlineWithSource(
       selected.value.market,
       selected.value.code,
       period.value,
     );
     seed.value = barSeed;
+    dataWindow.value = window;
     return {
       points,
       seed: barSeed,
@@ -518,10 +522,10 @@ const geometry = computed(() =>
         </div>
 
         <label class="lab-field">
-          <span>单股涨跌浮度（元/股）</span>
-          <input v-model="settings.perShareMove" inputmode="decimal" />
+          <span>单股涨跌浮度（%）</span>
+          <input v-model="settings.movePercent" inputmode="decimal" />
           <small class="lab-field-hint">
-            开仓后每股价差达到此值即平仓，不按总金额判断：同样 0.05 元/股，100 股毛利 5 元、1000 股毛利 50 元，数量越多盈利越大；费用会单独列出并从净收益扣除。
+            开仓后每股价差达到此百分比即平仓，不按总金额判断：默认 1.5%，100 股在 10 元股价上毛利约 15 元、1000 股约 150 元，数量越多盈利越大；费用会单独列出并从净收益扣除。
           </small>
         </label>
 
@@ -646,6 +650,19 @@ const geometry = computed(() =>
           相对持有超额 = 配对净收益 − 全程买入持有净收益（首根K线买入、末根卖出，含往返费用，按底仓+可做T总量计算）；为正说明做T跑赢了什么都不做。做T累计收益 = 已配对净收益 + 当前未平仓腿的浮动盈亏（浮动未扣退出费用，仅供观察）。
         </p>
 
+        <div v-if="dataWindow" class="lab-panel lab-window">
+          <div class="section-heading"><h3>历史数据范围</h3></div>
+          <div class="lab-window-grid">
+            <div><span>数据源返回</span><b>{{ dataWindow.totalBars }} 根 · {{ dataWindow.sessions }} 个交易日</b></div>
+            <div><span>完整区间</span><b class="mono">{{ dataWindow.from }} → {{ dataWindow.to }}</b></div>
+            <div><span>本次回测使用</span><b>{{ dataWindow.usedBars }} 根 · {{ dataWindow.usedFrom }} → {{ dataWindow.usedTo }}</b></div>
+            <div v-if="dataWindow.seedTime"><span>前收种子</span><b class="mono">{{ dataWindow.seedTime }}</b></div>
+          </div>
+          <p class="lab-footnote">
+            数据源一次取回最近约 320 根K线（覆盖多个交易日），但做T是日内策略，跨日隔夜跳空会产生虚假信号，所以引擎只取<strong>最近一个交易日</strong>回测；上一交易日末根仅作首根的涨跌幅/量比基准。想让配对更多，可切换更长周期（如日线）或调低触发阈值，而不是扩大跨日数据。
+          </p>
+        </div>
+
         <div v-if="geometry && shown" class="lab-panel lab-chart">
           <div class="section-heading">
             <h3>价格、均价线与累计收益</h3>
@@ -700,7 +717,7 @@ const geometry = computed(() =>
                 </tr>
               </tbody>
             </table>
-            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低均价线偏离阈值或单股涨跌浮度。</p>
+            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低均价线偏离阈值或单股涨跌浮度百分比。</p>
           </div>
           <p v-for="n in shown.notes" :key="n" class="lab-note">{{ n }}</p>
         </div>

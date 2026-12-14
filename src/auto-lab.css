@@ -303,6 +303,30 @@ button.wide {
   color: #9aa7b6;
   line-height: 1.6;
 }
+.lab-window-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.lab-window-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border: 1px solid #eef2f7;
+  border-radius: 6px;
+}
+.lab-window-grid span {
+  font-size: 11px;
+  color: #8795a8;
+}
+.lab-window-grid b {
+  font-size: 12px;
+  font-weight: 600;
+  color: #3c4d61;
+}
 .gain {
   color: #c6414b !important;
 }

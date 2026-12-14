@@ -16,7 +16,7 @@ const base: Omit<AutoTConfig, "direction"> = {
   baseQuantity: "1000",
   cash: "50000",
   deviation: "0.5",
-  perShareMove: "0.2",
+  movePercent: "2",
   maxCycles: 0,
   maxHoldBars: 0,
 };
@@ -42,7 +42,7 @@ describe("均价线", () => {
 describe("正T回测", () => {
   it("低开探底后冲高，买入再卖出形成一次盈利配对", () => {
     const price = points(["10", "10", "9.8", "9.9", "10.2", "10.3"]);
-    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.2" }), price);
+    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "2" }), price);
     expect(r.cycles.length).toBe(1);
     const c = r.cycles[0];
     expect(c.type).toBe("forward");
@@ -59,7 +59,7 @@ describe("正T回测", () => {
 
   it("涨跌幅度未达到时不平仓，直到收盘强制平仓", () => {
     const price = points(["10", "9.9", "9.91", "9.92", "9.93"]);
-    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "99999" }), price);
+    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "50" }), price);
     expect(r.cycles.length).toBe(1);
     expect(r.cycles[0].closeReason).toBe("收盘平仓");
     expect(Number(r.cycles[0].net)).toBeLessThan(0);
@@ -70,7 +70,7 @@ describe("正T回测", () => {
 describe("反T回测", () => {
   it("冲高后回落，先卖后买形成盈利配对并扣费", () => {
     const price = points(["10", "10.1", "10.2", "10.1", "9.95", "9.9"]);
-    const r = runAutoT(cfg({ direction: "reverse", deviation: "0.5", perShareMove: "0.2" }), price);
+    const r = runAutoT(cfg({ direction: "reverse", deviation: "0.5", movePercent: "2" }), price);
     expect(r.cycles.length).toBeGreaterThanOrEqual(1);
     const c = r.cycles[0];
     expect(c.type).toBe("reverse");
@@ -83,16 +83,16 @@ describe("反T回测", () => {
 describe("T+1 与仓位约束", () => {
   it("每完成一次配对可卖数量减少一个T仓数量", () => {
     const price = points(["10", "9.8", "10.3", "9.8", "10.3"]);
-    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.1", baseQuantity: "200" }), price);
+    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "1", baseQuantity: "200" }), price);
     expect(r.cycles.length).toBe(2);
     expect(r.summary.finalAvailable).toBe("0");
-    const r2 = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.1", baseQuantity: "400" }), price);
+    const r2 = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "1", baseQuantity: "400" }), price);
     expect(r2.summary.finalAvailable).toBe("200");
   });
 
   it("最多做T次数限制生效", () => {
     const price = points(["10", "9.8", "10.3", "9.8", "10.3", "9.8", "10.3"]);
-    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.1", maxCycles: 1 }), price);
+    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "1", maxCycles: 1 }), price);
     expect(r.cycles.length).toBe(1);
   });
 
@@ -111,7 +111,7 @@ describe("T+1 与仓位约束", () => {
 describe("绩效统计", () => {
   it("胜率、累计净利与逐笔相加一致", () => {
     const price = points(["10", "9.8", "10.3", "9.8", "10.3"]);
-    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.1" }), price);
+    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "1" }), price);
     const sum = r.cycles.reduce((s, c) => s.plus(c.net), new Decimal(0));
     expect(r.summary.totalNet).toBe(sum.toFixed(2));
     expect(r.summary.wins).toBe(r.cycles.filter((c) => Number(c.net) > 0).length);
@@ -136,7 +136,7 @@ describe("绩效统计", () => {
   });
 
   it("回测收盘平仓后浮动为零，累计收益等于已配对净收益", () => {
-    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.1" }), points(["10", "9.8", "10.3"]));
+    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "1" }), points(["10", "9.8", "10.3"]));
     expect(r.cycles.length).toBeGreaterThan(0);
     expect(r.summary.floatingNet).toBe("0.00");
     expect(r.summary.cumulativeWithFloating).toBe(r.summary.totalNet);
@@ -149,8 +149,8 @@ describe("绩效统计", () => {
 
   it("相同单股涨跌幅度下，数量越大毛利与净利越大", () => {
     const price = points(["10", "9.8", "10.2"]);
-    const small = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.1", quantity: "100" }), price);
-    const large = runAutoT(cfg({ direction: "forward", deviation: "0.5", perShareMove: "0.1", quantity: "1000", cash: "500000" }), price);
+    const small = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "1", quantity: "100" }), price);
+    const large = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "1", quantity: "1000", cash: "500000" }), price);
     expect(small.cycles).toHaveLength(1);
     expect(large.cycles).toHaveLength(1);
     expect(small.cycles[0].openPrice).toBe(large.cycles[0].openPrice);
@@ -164,7 +164,7 @@ describe("绩效统计", () => {
       cfg({
         direction: "forward",
         deviation: "0.5",
-        perShareMove: "99999",
+        movePercent: "50",
         forceCloseAtEnd: false,
       }),
       points(["10", "9.8", "10"]),
@@ -183,7 +183,7 @@ describe("边界与校验", () => {
     expect(() => runAutoT(cfg(), [])).toThrow(/空/);
     expect(() => runAutoT(cfg(), points(["9.995"]))).toThrow(/价格/);
     expect(() => runAutoT(cfg({ deviation: "50" }), points(["10", "11"]))).toThrow(/偏离/);
-    expect(() => runAutoT(cfg({ perShareMove: "-1" }), points(["10", "11"]))).toThrow(/涨跌幅度/);
+    expect(() => runAutoT(cfg({ movePercent: "-1" }), points(["10", "11"]))).toThrow(/涨跌幅度/);
   });
 
   it("演示数据落在交易时段内且价格合法", () => {
@@ -195,7 +195,7 @@ describe("边界与校验", () => {
 
   it("收盘前不会在最后一根价格开新仓", () => {
     const price = points(["10", "9.8", "10.3"]);
-    const r = runAutoT(cfg({ direction: "forward", perShareMove: "99999" }), price);
+    const r = runAutoT(cfg({ direction: "forward", movePercent: "50" }), price);
     expect(r.trades.at(-1)?.side).toBe("sell");
   });
 });
@@ -209,7 +209,7 @@ describe("底仓与做T池拆分", () => {
         baseQuantity: "1000",
         tradableQuantity: "300",
         rules: { change: true, changeThreshold: "50", volume: false, volumeMultiple: "0", deviation: false },
-        perShareMove: "99999",
+        movePercent: "50",
       }),
       points(["10", "9", "11"]),
     );
@@ -247,7 +247,7 @@ describe("可组合做T规则", () => {
 
   it("单根跌幅达阈值触发正T买入，涨幅达阈值触发反T卖出", () => {
     const down = runAutoT(
-      cfg({ direction: "forward", perShareMove: "0", maxCycles: 1, rules: changeOnly }),
+      cfg({ direction: "forward", movePercent: "0", maxCycles: 1, rules: changeOnly }),
       points(["10", "9.7", "10.5"]),
     );
     expect(down.cycles).toHaveLength(1);
@@ -255,7 +255,7 @@ describe("可组合做T规则", () => {
     expect(down.trades[0].reason).toContain("跌幅");
 
     const up = runAutoT(
-      cfg({ direction: "reverse", perShareMove: "0", maxCycles: 1, rules: changeOnly }),
+      cfg({ direction: "reverse", movePercent: "0", maxCycles: 1, rules: changeOnly }),
       points(["10", "10.4", "9.6"]),
     );
     expect(up.cycles).toHaveLength(1);
@@ -270,7 +270,7 @@ describe("可组合做T规则", () => {
       { time: "T2", price: "10.5", volume: "500" },
     ];
     const hit = runAutoT(
-      cfg({ direction: "forward", perShareMove: "0", maxCycles: 1, rules: volumeOnly }),
+      cfg({ direction: "forward", movePercent: "0", maxCycles: 1, rules: volumeOnly }),
       bars,
     );
     expect(hit.cycles).toHaveLength(1);
@@ -282,7 +282,7 @@ describe("可组合做T规则", () => {
       { time: "T2", price: "10.5", volume: "200" },
     ];
     const miss = runAutoT(
-      cfg({ direction: "forward", perShareMove: "0", maxCycles: 1, rules: volumeOnly }),
+      cfg({ direction: "forward", movePercent: "0", maxCycles: 1, rules: volumeOnly }),
       thin,
     );
     expect(miss.cycles).toHaveLength(0);
@@ -295,14 +295,14 @@ describe("可组合做T规则", () => {
       { time: "T2", price: "10.5", volume: "500" },
     ];
     const hit = runAutoT(
-      cfg({ direction: "forward", perShareMove: "0", maxCycles: 1, rules: both }),
+      cfg({ direction: "forward", movePercent: "0", maxCycles: 1, rules: both }),
       bars("400"),
     );
     expect(hit.cycles).toHaveLength(1);
     expect(hit.trades[0].reason).toContain("量3.00倍");
 
     const miss = runAutoT(
-      cfg({ direction: "forward", perShareMove: "0", maxCycles: 1, rules: both }),
+      cfg({ direction: "forward", movePercent: "0", maxCycles: 1, rules: both }),
       bars("150"),
     );
     expect(miss.cycles).toHaveLength(0);
@@ -328,7 +328,7 @@ describe("首根种子与成交量口径回归", () => {
       { time: "T2", price: "10.4", volume: "1500" },
     ];
     const hit = runAutoT(
-      cfg({ direction: "reverse", perShareMove: "0", maxCycles: 1, rules: volumeOnly }),
+      cfg({ direction: "reverse", movePercent: "0", maxCycles: 1, rules: volumeOnly }),
       bars,
     );
     expect(hit.cycles).toHaveLength(1);
@@ -344,7 +344,7 @@ describe("首根种子与成交量口径回归", () => {
     ];
     const r = runAutoT(
       cfg({
-        direction: "reverse", perShareMove: "0", maxCycles: 1, rules: both,
+        direction: "reverse", movePercent: "0", maxCycles: 1, rules: both,
         seed: { price: "4.71", volume: "9850" },
       }),
       bars,
@@ -360,7 +360,7 @@ describe("首根种子与成交量口径回归", () => {
       { time: "10:00", price: "4.80", volume: "70000" },
     ];
     const r = runAutoT(
-      cfg({ direction: "reverse", perShareMove: "0", maxCycles: 1, rules: changeOnly }),
+      cfg({ direction: "reverse", movePercent: "0", maxCycles: 1, rules: changeOnly }),
       bars,
     );
     expect(r.cycles).toHaveLength(0);

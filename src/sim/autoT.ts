@@ -48,9 +48,9 @@ export interface AutoTConfig {
   cash: string;
   /** VWAP deviation threshold in percent, e.g. "0.5". */
   deviation: string;
-  /** Minimum per-share price move (yuan) required to close a leg, e.g. "0.05".
-   *  Gross = move × quantity, so a larger T quantity yields a larger profit. */
-  perShareMove: string;
+  /** Minimum per-share price move in percent required to close a leg, e.g. "1.5".
+   *  Gross ≈ move% × price × quantity, so profit scales with quantity. */
+  movePercent: string;
   /** Maximum completed cycles in the session; 0 means unlimited. */
   maxCycles: number;
   /** Force-close an open leg after this many sampled bars; 0 means hold to end. */
@@ -160,8 +160,8 @@ function validateConfig(config: AutoTConfig): void {
   if (D(config.cash).lt(0)) throw new Error("可用现金不能为负");
   const dev = num(config.deviation, "均价线偏离阈值");
   if (dev.lt(0) || dev.gt(20)) throw new Error("均价线偏离阈值须在 0 至 20 之间");
-  const move = num(config.perShareMove, "单股涨跌幅度");
-  if (move.lt(0)) throw new Error("单股涨跌幅度不能为负");
+  const move = num(config.movePercent, "单股涨跌幅度");
+  if (move.lt(0) || move.gt(50)) throw new Error("单股涨跌幅度须在 0 至 50 之间");
   if (!Number.isInteger(config.maxCycles) || config.maxCycles < 0)
     throw new Error("最多做T次数须为非负整数");
   if (!Number.isInteger(config.maxHoldBars) || config.maxHoldBars < 0)
@@ -238,7 +238,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       : base;
   const openingPosition = config.tradableQuantity !== undefined ? base.plus(tradable) : base;
   const dev = num(config.deviation, "均价线偏离阈值").div(100);
-  const minMove = num(config.perShareMove, "单股涨跌幅度");
+  const minMove = num(config.movePercent, "单股涨跌幅度");
   const rules = config.rules ?? {
     change: false,
     changeThreshold: "0",
@@ -409,13 +409,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
     if (open) {
       const held = i - open.index;
-      // Gate on per-share price move, not absolute yuan: gross = move × quantity,
-      // so a larger T quantity produces a larger profit at the same threshold.
-      const unitMove =
+      // Gate on per-share percent move, not absolute yuan: gross ≈ move% ×
+      // price × quantity, so a larger T quantity produces a larger profit.
+      const openPrice = D(open.price);
+      const movePct =
         open.type === "forward"
-          ? price.minus(D(open.price))
-          : D(open.price).minus(price);
-      const thresholdHit = unitMove.gte(minMove);
+          ? price.minus(openPrice).div(openPrice).mul(100)
+          : openPrice.minus(price).div(openPrice).mul(100);
+      const thresholdHit = movePct.gte(minMove);
 
       const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
       const atEnd = i === points.length - 1;

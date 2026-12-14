@@ -90,6 +90,22 @@ export function klineRequestUrls(
   ];
 }
 
+export interface KlineWindow {
+  /** Number of bars returned by the upstream source. */
+  totalBars: number;
+  /** Number of trading days present in that response. */
+  sessions: number;
+  /** First and last bar of the full response. */
+  from: string;
+  to: string;
+  /** Bars actually used for the backtest (the latest trading day). */
+  usedBars: number;
+  usedFrom: string;
+  usedTo: string;
+  /** Previous session's last bar, used as the seed for bar 1. */
+  seedTime?: string;
+}
+
 export interface KlineFetchOptions {
   allSessions?: boolean;
   signal?: AbortSignal;
@@ -107,6 +123,7 @@ export async function fetchKlineWithSource(
   points: PricePoint[];
   source: KlineSource;
   seed?: { price: string; volume?: string };
+  window: KlineWindow;
 }> {
   const symbol = market + code;
   const dev = Boolean(import.meta.env?.DEV);
@@ -120,9 +137,29 @@ export async function fetchKlineWithSource(
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const text = await response.text();
         const points = parseKlinePayload(source, text, symbol, period);
-        if (options.allSessions) return { points, source };
+        const sessionGroups = splitByTradingDay(points).filter((s) => s.length > 1);
+        const previous = sessionGroups[sessionGroups.length - 2];
+        const range: KlineWindow = {
+          totalBars: points.length,
+          sessions: sessionGroups.length,
+          from: points[0]?.time ?? "—",
+          to: points[points.length - 1]?.time ?? "—",
+          usedBars: 0,
+          usedFrom: "—",
+          usedTo: "—",
+        };
+        if (options.allSessions) {
+          range.usedBars = points.length;
+          range.usedFrom = range.from;
+          range.usedTo = range.to;
+          return { points, source, window: range };
+        }
         const { points: session, seed } = latestSessionWithSeed(points);
-        return { points: session, source, seed };
+        range.usedBars = session.length;
+        range.usedFrom = session[0]?.time ?? "—";
+        range.usedTo = session[session.length - 1]?.time ?? "—";
+        range.seedTime = previous?.[previous.length - 1]?.time;
+        return { points: session, source, seed, window: range };
       } catch (e) {
         if (options.signal?.aborted) throw e;
         errors.push(`${klineSourceLabel(source)}: ${e instanceof Error ? e.message : String(e)}`);
