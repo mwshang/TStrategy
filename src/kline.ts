@@ -38,6 +38,21 @@ export function splitByTradingDay(points: PricePoint[]): PricePoint[][] {
 }
 
 /**
+ * Global indices of the last bar of every trading-day session (the final
+ * entry is always points.length - 1). Used to give the engine per-day
+ * boundaries for intraday 做T backtests.
+ */
+export function sessionEndIndices(points: PricePoint[]): number[] {
+  const ends: number[] = [];
+  let cursor = 0;
+  for (const session of splitByTradingDay(points)) {
+    cursor += session.length;
+    ends.push(cursor - 1);
+  }
+  return ends;
+}
+
+/**
  * Pick a single session for strategy backtesting. Cross-day series would
  * otherwise create fake overnight gaps in a day-trading (做T) simulation.
  */
@@ -98,10 +113,14 @@ export interface KlineWindow {
   /** First and last bar of the full response. */
   from: string;
   to: string;
-  /** Bars actually used for the backtest (the latest trading day). */
+  /** Bars actually used for the backtest. */
   usedBars: number;
   usedFrom: string;
   usedTo: string;
+  /** Number of independent intraday sessions actually backtested. */
+  usedSessions: number;
+  /** Last-bar indices of each session except the final one (engine sessionEnds). */
+  sessionEnds: number[];
   /** Previous session's last bar, used as the seed for bar 1. */
   seedTime?: string;
 }
@@ -139,6 +158,7 @@ export async function fetchKlineWithSource(
         const points = parseKlinePayload(source, text, symbol, period);
         const sessionGroups = splitByTradingDay(points).filter((s) => s.length > 1);
         const previous = sessionGroups[sessionGroups.length - 2];
+        const ends = sessionEndIndices(points);
         const range: KlineWindow = {
           totalBars: points.length,
           sessions: sessionGroups.length,
@@ -147,11 +167,18 @@ export async function fetchKlineWithSource(
           usedBars: 0,
           usedFrom: "—",
           usedTo: "—",
+          usedSessions: 1,
+          sessionEnds: [],
         };
         if (options.allSessions) {
           range.usedBars = points.length;
           range.usedFrom = range.from;
           range.usedTo = range.to;
+          // Daily bars are one bar per day: no intraday session to close out.
+          if (period !== "day" && ends.length > 1) {
+            range.usedSessions = ends.length;
+            range.sessionEnds = ends.slice(0, -1);
+          }
           return { points, source, window: range };
         }
         const { points: session, seed } = latestSessionWithSeed(points);

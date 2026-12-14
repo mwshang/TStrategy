@@ -54,6 +54,7 @@ const showRules = ref(false);
 const showDemoParams = ref(false);
 const seed = ref<{ price: string; volume?: string } | undefined>(undefined);
 const dataWindow = ref<KlineWindow | null>(null);
+const sessionEnds = ref<number[]>([]);
 
 const securities = computed(() => props.account.securities);
 const selected = computed(
@@ -96,6 +97,7 @@ const config = computed<AutoTConfig | null>(() => {
     maxHoldBars: Number(settings.maxHoldBars) || 0,
     forceCloseAtEnd: mode.value === "backtest",
     seed: seed.value,
+    sessionEnds: sessionEnds.value,
   };
 });
 
@@ -232,15 +234,17 @@ async function resolvePoints(): Promise<{
   points: PricePoint[];
   label: string;
   seed?: { price: string; volume?: string };
+  sessionEnds: number[];
 }> {
   seed.value = undefined;
   dataWindow.value = null;
+  sessionEnds.value = [];
   if (source.value === "demo")
-    return { points: fetchDemoPoints(), label: `演示序列 · ${klinePeriodLabel(period.value)}聚合（非真实行情）` };
+    return { points: fetchDemoPoints(), label: `演示序列 · ${klinePeriodLabel(period.value)}聚合（非真实行情）`, sessionEnds: [] };
   if (source.value === "chart") {
     if (period.value !== "1")
       throw new Error("当日分时仅对应1分钟周期；请切换为真实K线或把周期设为1分钟");
-    return { points: await fetchChartPoints(), label: "当日真实分时 1分钟" };
+    return { points: await fetchChartPoints(), label: "当日真实分时 1分钟", sessionEnds: [] };
   }
   if (!selected.value) throw new Error("请先选择证券");
   try {
@@ -248,12 +252,15 @@ async function resolvePoints(): Promise<{
       selected.value.market,
       selected.value.code,
       period.value,
+      { allSessions: true },
     );
     seed.value = barSeed;
     dataWindow.value = window;
+    sessionEnds.value = window.sessionEnds;
     return {
       points,
       seed: barSeed,
+      sessionEnds: window.sessionEnds,
       label: `真实K线 · ${klinePeriodLabel(period.value)} · ${klineSourceLabel(used)}`,
     };
   } catch (e) {
@@ -273,12 +280,13 @@ async function runBacktest() {
   running.value = true;
   status.value = "正在准备价格序列…";
   try {
-    const { points, label, seed: barSeed } = await resolvePoints();
+    const { points, label, seed: barSeed, sessionEnds: breaks } = await resolvePoints();
     result.value = runAutoT(
-      barSeed ? { ...config.value, seed: barSeed } : config.value,
+      { ...config.value, seed: barSeed, sessionEnds: breaks },
       points,
     );
-    status.value = `回测完成 · ${label} · ${points.length} 个采样点`;
+    const days = result.value.summary.sessions;
+    status.value = `回测完成 · ${label} · ${points.length} 个采样点 · ${days} 个交易日`;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
     status.value = "回测未执行";
@@ -376,7 +384,7 @@ watch(mode, () => {
 const shown = computed(() => (mode.value === "backtest" ? result.value : liveResult.value));
 const summary = computed(() => shown.value?.summary ?? null);
 
-function chartGeometry(equity: EquityPoint[]) {
+function chartGeometry(equity: EquityPoint[], sessionEnds: number[] = []) {
   const width = 720;
   const height = 220;
   const pad = { l: 48, r: 12, t: 12, b: 24 };
@@ -402,13 +410,14 @@ function chartGeometry(equity: EquityPoint[]) {
     netPath: path(nets, yn),
     totalPath: path(totals, yn),
     zeroY: yn(0),
+    sessionLines: sessionEnds.map((i) => x(i + 0.5)),
     pMin, pMax, nMin, nMax,
   };
 }
 
 const geometry = computed(() =>
   shown.value && shown.value.equity.length
-    ? chartGeometry(shown.value.equity)
+    ? chartGeometry(shown.value.equity, shown.value.sessionEnds)
     : null,
 );
 </script>
@@ -604,7 +613,7 @@ const geometry = computed(() =>
         <p v-if="error" class="lab-error">{{ error }}</p>
         <p class="lab-status">{{ status }}</p>
         <p class="lab-hint">
-          底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。费用沿用「费用设置」中的费率。
+          底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
         </p>
       </aside>
 
@@ -628,6 +637,7 @@ const geometry = computed(() =>
           <div>
             <span>配对次数</span>
             <strong>{{ summary.cycles }}<small>次</small></strong>
+            <em v-if="summary.sessions > 1" class="lab-kpi-sub">跨 {{ summary.sessions }} 个交易日</em>
           </div>
           <div>
             <span>胜率</span>
@@ -647,7 +657,7 @@ const geometry = computed(() =>
           </div>
         </div>
         <p class="lab-kpi-hint">
-          相对持有超额 = 配对净收益 − 全程买入持有净收益（首根K线买入、末根卖出，含往返费用，按底仓+可做T总量计算）；为正说明做T跑赢了什么都不做。做T累计收益 = 已配对净收益 + 当前未平仓腿的浮动盈亏（浮动未扣退出费用，仅供观察）。
+          相对持有超额 = 配对净收益 − 买入持有净收益（整个回测区间首根买入、末根卖出，含往返费用，按底仓+可做T总量计算）；为正说明做T跑赢了什么都不做。做T累计收益 = 已配对净收益 + 当前未平仓腿的浮动盈亏（浮动未扣退出费用，仅供观察）。
         </p>
 
         <div v-if="dataWindow" class="lab-panel lab-window">
@@ -655,11 +665,12 @@ const geometry = computed(() =>
           <div class="lab-window-grid">
             <div><span>数据源返回</span><b>{{ dataWindow.totalBars }} 根 · {{ dataWindow.sessions }} 个交易日</b></div>
             <div><span>完整区间</span><b class="mono">{{ dataWindow.from }} → {{ dataWindow.to }}</b></div>
-            <div><span>本次回测使用</span><b>{{ dataWindow.usedBars }} 根 · {{ dataWindow.usedFrom }} → {{ dataWindow.usedTo }}</b></div>
+            <div><span>本次回测使用</span><b>{{ dataWindow.usedBars }} 根 · {{ dataWindow.usedSessions }} 个交易日</b></div>
+            <div><span>回测区间</span><b class="mono">{{ dataWindow.usedFrom }} → {{ dataWindow.usedTo }}</b></div>
             <div v-if="dataWindow.seedTime"><span>前收种子</span><b class="mono">{{ dataWindow.seedTime }}</b></div>
           </div>
           <p class="lab-footnote">
-            数据源一次取回最近约 320 根K线（覆盖多个交易日），但做T是日内策略，跨日隔夜跳空会产生虚假信号，所以引擎只取<strong>最近一个交易日</strong>回测；上一交易日末根仅作首根的涨跌幅/量比基准。想让配对更多，可切换更长周期（如日线）或调低触发阈值，而不是扩大跨日数据。
+            数据源一次取回最近约 320 根K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：当日末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。
           </p>
         </div>
 
@@ -678,6 +689,11 @@ const geometry = computed(() =>
               :x1="geometry.pad.l" :x2="geometry.width - geometry.pad.r"
               :y1="geometry.zeroY" :y2="geometry.zeroY" class="lab-zero"
             />
+            <line
+              v-for="(sx, k) in geometry.sessionLines" :key="`s${k}`"
+              :x1="sx" :x2="sx" :y1="geometry.pad.t" :y2="geometry.height - geometry.pad.b"
+              class="lab-session-line"
+            />
             <path :d="geometry.pricePath" class="lab-line price" />
             <path :d="geometry.avgPath" class="lab-line avg" />
             <path :d="geometry.netPath" class="lab-line net" />
@@ -689,7 +705,7 @@ const geometry = computed(() =>
               {{ fmt(geometry.pMin, 2) }}
             </text>
           </svg>
-          <p class="lab-footnote">配对净利只统计已完成的配对；累计收益（含浮动）另加当前未平仓腿按最新价的浮动盈亏，未扣退出费用。价格与收益用不同纵轴，仅看相对走势。</p>
+          <p class="lab-footnote">配对净利只统计已完成的配对；累计收益（含浮动）另加当前未平仓腿按最新价的浮动盈亏，未扣退出费用。价格与收益用不同纵轴，仅看相对走势；灰色竖虚线为交易日分隔。</p>
         </div>
 
         <div v-if="shown" class="lab-panel lab-trades">

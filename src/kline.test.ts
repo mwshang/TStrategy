@@ -7,6 +7,7 @@ import {
   klineRequestUrls,
   latestSession,
   parseMinuteKline,
+  sessionEndIndices,
   splitByTradingDay,
 } from "./kline";
 import {
@@ -225,6 +226,42 @@ describe("K线周期", () => {
       expect(result.window.from).toContain("12/11");
       expect(result.window.usedFrom).toContain("12/14");
       expect(result.window.seedTime).toContain("12/11");
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("计算各交易日末根的全局索引", () => {
+    expect(
+      sessionEndIndices([
+        { time: "12/11 14:45", price: "10" },
+        { time: "12/11 15:00", price: "10.1" },
+        { time: "12/14 09:45", price: "10.2" },
+        { time: "12/14 10:00", price: "10.3" },
+        { time: "12/14 10:15", price: "10.4" },
+      ]),
+    ).toEqual([1, 4]);
+  });
+
+  it("allSessions 模式返回全部交易日并给出每日收盘边界", async () => {
+    const rows = [
+      { day: "2026-12-11 10:45:00", close: "10", volume: "10000", amount: "100000" },
+      { day: "2026-12-11 11:00:00", close: "10.1", volume: "12000", amount: "121200" },
+      { day: "2026-12-14 09:45:00", close: "10.2", volume: "9000", amount: "91800" },
+      { day: "2026-12-14 10:00:00", close: "10.3", volume: "8000", amount: "82400" },
+    ];
+    const text = `var _x=(${JSON.stringify(rows)});`;
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, text: async () => text }) as Response));
+    try {
+      vi.stubEnv("DEV", false);
+      const result = await fetchKlineWithSource("sh", "600519", "5", { allSessions: true });
+      expect(result.points).toHaveLength(4);
+      expect(result.window.usedBars).toBe(4);
+      expect(result.window.usedSessions).toBe(2);
+      expect(result.window.sessionEnds).toEqual([1]);
+      expect(result.window.usedFrom).toContain("12/11");
+      expect(result.window.usedTo).toContain("12/14");
     } finally {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();

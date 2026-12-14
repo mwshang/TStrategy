@@ -366,3 +366,69 @@ describe("首根种子与成交量口径回归", () => {
     expect(r.cycles).toHaveLength(0);
   });
 });
+
+describe("多日日内独立回测", () => {
+  const changeOnly = { change: true, changeThreshold: "2.5", volume: false, volumeMultiple: "0", deviation: false };
+  const volumeOnly = { change: false, changeThreshold: "0", volume: true, volumeMultiple: "3", deviation: false };
+  // 两个交易日各3根，sessionEnds 为第一日末根的全局索引。
+  const twoDays = points(["10", "9.7", "9.8", "9.5", "9.6", "9.65"]);
+  const cfg2 = (over: Partial<AutoTConfig> = {}) =>
+    cfg({ direction: "forward", rules: changeOnly, movePercent: "50", sessionEnds: [2], ...over });
+
+  it("每日末根按收盘价强制平仓，隔夜不持仓", () => {
+    const r = runAutoT(cfg2(), twoDays);
+    expect(r.summary.sessions).toBe(2);
+    expect(r.sessionEnds).toEqual([2]);
+    expect(r.cycles).toHaveLength(2);
+    expect(r.cycles[0]).toMatchObject({ openTime: "T1", closeTime: "T2", closePrice: "9.8", closeReason: "当日收盘平仓" });
+    expect(r.cycles[1]).toMatchObject({ openTime: "T3", closePrice: "9.65", closeReason: "当日收盘平仓" });
+    expect(r.cycles[0].index).toBe(1);
+    expect(r.cycles[1].index).toBe(2);
+    expect(r.summary.floatingNet).toBe("0.00");
+    expect(r.equity.at(-1)?.openLegValue).toBe("0.00");
+  });
+
+  it("不会在当日最后一根K线开新仓", () => {
+    const r = runAutoT(cfg2(), twoDays);
+    for (const t of r.trades.filter((t) => t.side === "buy")) {
+      expect([0, 1, 3, 4]).toContain(t.index);
+    }
+  });
+
+  it("T+1 做T池在次日恢复，不会因前一日耗尽而停做", () => {
+    const r = runAutoT(
+      cfg2({ baseQuantity: "1000", tradableQuantity: "100", quantity: "100" }),
+      twoDays,
+    );
+    expect(r.cycles).toHaveLength(2);
+    expect(r.summary.finalAvailable).toBe("0");
+  });
+
+  it("首根涨跌幅以昨日收盘为基准，成交量倍数按每日重置后的增量", () => {
+    const bars: PricePoint[] = [
+      { time: "12/13 14:45", price: "10", volume: "100" },
+      { time: "12/13 14:50", price: "9.9", volume: "150" },
+      { time: "12/13 15:00", price: "9.8", volume: "200" },
+      { time: "12/14 09:45", price: "9.7", volume: "300" },
+      { time: "12/14 10:00", price: "9.6", volume: "400" },
+      { time: "12/14 10:15", price: "9.5", volume: "500" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward", rules: volumeOnly, movePercent: "0", maxCycles: 1,
+        sessionEnds: [2],
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.trades[0].reason).toContain("量6.00倍");
+    expect(r.cycles[0].openTime).toBe("12/14 09:45");
+  });
+
+  it("多日累计净利等于各笔配对之和，且结果带上交易日分隔", () => {
+    const r = runAutoT(cfg2(), twoDays);
+    const sum = r.cycles.reduce((s, c) => s.plus(c.net), new Decimal(0));
+    expect(r.summary.totalNet).toBe(sum.toFixed(2));
+    expect(r.notes.some((n) => n.includes("多日日内回测"))).toBe(true);
+  });
+});

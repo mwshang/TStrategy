@@ -62,6 +62,14 @@ export interface AutoTConfig {
   rules?: AutoTRules;
   /** Previous session's last bar, used as the reference for the first bar's change/volume rules. */
   seed?: { price: string; volume?: string };
+  /**
+   * Intraday session boundaries for multi-day backtests: global indices of the
+   * LAST bar of each trading day except the final bar (which is always
+   * points.length - 1). Each day is an independent 做T session: an open leg is
+   * force-closed at that day's last close, the T+1 sellable pool resets the
+   * next day, and no signal is computed across the overnight gap.
+   */
+  sessionEnds?: number[];
 }
 
 export interface SimTrade {
@@ -126,6 +134,8 @@ export interface AutoTSummary {
   floatingNet: string;
   /** Realized net + floating P&L — the running cumulative T profit. */
   cumulativeWithFloating: string;
+  /** Number of independent intraday sessions in this run. */
+  sessions: number;
 }
 
 export interface AutoTResult {
@@ -135,6 +145,8 @@ export interface AutoTResult {
   equity: EquityPoint[];
   summary: AutoTSummary;
   notes: string[];
+  /** Indices of the last bar of each session except the final one (chart separators). */
+  sessionEnds: number[];
 }
 
 const D = (value: Decimal.Value) => new Decimal(value);
@@ -185,15 +197,21 @@ function validateConfig(config: AutoTConfig): void {
  * so the line matches the app's yellow 均价线; hand-entered series fall back to
  * a volume-weighted running mean of price.
  */
-export function averageLine(points: PricePoint[]): string[] {
+export function averageLine(points: PricePoint[], sessionStarts?: number[]): string[] {
   const useTurnover =
     points.length > 0 &&
     points.some((p) => p.amount != null && p.volume != null && num(p.volume!, "成交量").gt(0));
+  // The running-mean fallback must not leak volume weighting across days.
+  const starts = new Set(sessionStarts ?? [0]);
   let cumAmount = D(0),
     cumVolume = D(0),
     weightedPrice = D(0),
     weight = D(0);
-  return points.map((p) => {
+  return points.map((p, i) => {
+    if (i > 0 && starts.has(i)) {
+      weightedPrice = D(0);
+      weight = D(0);
+    }
     const price = num(p.price, "价格");
     if (useTurnover && p.amount != null && p.volume != null) {
       const volume = num(p.volume, "成交量");
@@ -248,7 +266,24 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   };
   const maxShared = tradable.div(qty).floor().toNumber();
 
-  const avgLine = averageLine(points);
+  // Normalise session boundaries: last bar always closes the final session.
+  const breaks = [
+    ...new Set(
+      (config.sessionEnds ?? []).filter(
+        (i) => Number.isInteger(i) && i >= 0 && i < points.length - 1,
+      ),
+    ),
+  ].sort((a, b) => a - b);
+  const sessionEndList = [...breaks, points.length - 1];
+  const sessionStartList = sessionEndList.map((end, s) => (s === 0 ? 0 : sessionEndList[s - 1] + 1));
+  const sessionOf = new Array<number>(points.length).fill(0);
+  const isSessionEnd = new Array<boolean>(points.length).fill(false);
+  for (let s = 0; s < sessionEndList.length; s++) {
+    for (let i = sessionStartList[s]; i <= sessionEndList[s]; i++) sessionOf[i] = s;
+    isSessionEnd[sessionEndList[s]] = true;
+  }
+
+  const avgLine = averageLine(points, sessionStartList);
   const trades: SimTrade[] = [];
   const cycles: SimCycle[] = [];
   const equity: EquityPoint[] = [];
@@ -328,23 +363,28 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     open = null;
   };
 
-  /** Change of the current bar vs the previous close, in percent. */
+  /** Change of the current bar vs the previous close, in percent.
+   *  A day's first bar uses the previous session's close (or config.seed for
+   *  the very first session), never an overnight gap inside a cumulative series. */
   const barChangePct = (i: number): Decimal | null => {
     const cur = num(points[i].price, "价格");
-    // First bar of a session has no in-session predecessor; use the seeded
-    // previous-session close when available (e.g. 9:45 vs yesterday's 15:00).
-    const prevText = i === 0 ? config.seed?.price : points[i - 1]?.price;
+    const s = sessionOf[i];
+    let prevText: string | undefined;
+    if (i > sessionStartList[s]) prevText = points[i - 1].price;
+    else if (s > 0) prevText = points[sessionEndList[s - 1]].price;
+    else prevText = config.seed?.price;
     if (!prevText) return null;
     const prev = num(prevText, "价格");
     if (prev.lte(0)) return null;
     return cur.minus(prev).div(prev).mul(100);
   };
 
-  /** This bar's traded volume (increment of the cumulative series), in lots. */
+  /** This bar's traded volume (increment of the day's cumulative series), in lots. */
   const barVolume = (i: number): Decimal | null => {
     if (!points[i].volume) return null;
     const cum = num(points[i].volume!, "成交量");
-    if (i === 0) return cum;
+    // Cumulative volume resets every trading day.
+    if (i === sessionStartList[sessionOf[i]]) return cum;
     if (!points[i - 1].volume) return null;
     const inc = cum.minus(num(points[i - 1].volume!, "成交量"));
     return inc.gt(0) ? inc : null;
@@ -354,12 +394,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const barVolumeTimes = (i: number): Decimal | null => {
     const cur = barVolume(i);
     if (!cur) return null;
-    // First bar compares against the previous session's last bar if seeded.
-    const prev = i === 0
-      ? config.seed?.volume
-        ? num(config.seed.volume, "上一根成交量")
-        : null
-      : barVolume(i - 1);
+    const s = sessionOf[i];
+    let prev: Decimal | null = null;
+    if (i > sessionStartList[s]) prev = barVolume(i - 1);
+    else if (s > 0) prev = barVolume(sessionEndList[s - 1]);
+    else if (config.seed?.volume) prev = num(config.seed.volume, "上一根成交量");
     if (!prev || prev.lte(0)) return null;
     return cur.div(prev);
   };
@@ -401,11 +440,15 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   };
 
   const live = config.forceCloseAtEnd === false;
+  const multiSession = sessionEndList.length > 1;
+  const closeAtDayEnd = multiSession ? "当日收盘平仓" : "收盘平仓";
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
     const price = D(p.price);
     const avg = D(avgLine[i]);
     const avgText = avgLine[i];
+    // T+1: shares bought yesterday become sellable again at the next day's open.
+    if (i === sessionStartList[sessionOf[i]]) available = tradable;
 
     if (open) {
       const held = i - open.index;
@@ -419,12 +462,12 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       const thresholdHit = movePct.gte(minMove);
 
       const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
-      const atEnd = i === points.length - 1;
-      if (thresholdHit || timeStop || (atEnd && config.forceCloseAtEnd !== false)) {
+      const atEnd = isSessionEnd[i] && !live;
+      if (thresholdHit || timeStop || atEnd) {
         closeLeg(
           p, i, avgText,
-          atEnd && !thresholdHit && config.forceCloseAtEnd !== false
-            ? "收盘平仓"
+          atEnd && !thresholdHit && !timeStop
+            ? closeAtDayEnd
             : timeStop && !thresholdHit
               ? "时间止损"
               : "达到涨跌幅度",
@@ -434,7 +477,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
     if (
       !open &&
-      (live || i < points.length - 1) &&
+      (live || !isSessionEnd[i]) &&
       (config.maxCycles === 0 || cycleNo < config.maxCycles) &&
       available.gte(qty)
     ) {
@@ -504,6 +547,10 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     ? D(lastEquity.cumulativeWithFloating)
     : cumulativeNet;
 
+  if (multiSession)
+    notes.push(
+      `多日日内回测：共 ${sessionEndList.length} 个交易日，每日末根K线按收盘价强制平掉未平仓腿，隔夜不持仓；做T池次日按 T+1 恢复。`,
+    );
   if (open && !live) {
     notes.push("价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓");
   } else if (open) {
@@ -530,6 +577,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     trades,
     cycles,
     equity,
+    sessionEnds: breaks,
     summary: {
       cycles: cycles.length,
       wins,
@@ -550,6 +598,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       excessNet: totalNet.minus(buyHoldNet).toFixed(2),
       floatingNet: floatingNet.toFixed(2),
       cumulativeWithFloating: cumulativeWithFloating.toFixed(2),
+      sessions: sessionEndList.length,
     },
     notes,
   };

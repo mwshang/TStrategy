@@ -391,6 +391,11 @@ button.wide {
   stroke-width: 1;
   stroke-dasharray: 3 3;
 }
+.lab-session-line {
+  stroke: #c9d4e4;
+  stroke-width: 1;
+  stroke-dasharray: 2 4;
+}
 .lab-axis {
   font-size: 10px;
   fill: #9aa7b6;
