@@ -53,12 +53,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release-tag.outputs.tag }}
         run: |
+          TITLE="T刻 ${RELEASE_TAG#v}"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            # 纠正草稿/未挂标签状态，避免后续 tauri-action 找不到 Release
+            gh release edit "$RELEASE_TAG" \
+              --title "$TITLE" \
+              --tag "$RELEASE_TAG" \
+              --draft=false
             echo "将安装包上传到现有版本 $RELEASE_TAG"
           else
             gh release create "$RELEASE_TAG" \
               --verify-tag \
-              --title "T刻 ${RELEASE_TAG#v}" \
+              --title "$TITLE" \
               --generate-notes
           fi
 
@@ -94,6 +100,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: T刻 __VERSION__
           args: --target aarch64-apple-darwin --bundles dmg
           releaseDraft: false
           prerelease: false
@@ -132,6 +139,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         with:
           tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: T刻 __VERSION__
           args: --bundles nsis
           releaseDraft: false
           prerelease: false
