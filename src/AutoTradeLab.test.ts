@@ -128,6 +128,30 @@ describe("自动做T参数面板折叠", () => {
   });
 });
 
+describe("左右区域宽度调整", () => {
+  const gridStyle = () => wrapper.find(".lab-grid").attributes("style") ?? "";
+
+  it("提供可拖拽分隔条，支持拖动、键盘微调与双击复位", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const handle = wrapper.find(".lab-resizer");
+    expect(handle.attributes("role")).toBe("separator");
+    expect(gridStyle()).toContain("--lab-left-width: 320px");
+
+    await handle.trigger("pointerdown", { clientX: 100, pointerId: 1 });
+    await handle.trigger("pointermove", { clientX: 180, pointerId: 1 });
+    await handle.trigger("pointerup", { pointerId: 1 });
+    expect(gridStyle()).toContain("--lab-left-width: 400px");
+
+    await handle.trigger("keydown", { key: "ArrowLeft" });
+    expect(gridStyle()).toContain("--lab-left-width: 384px");
+
+    await handle.trigger("dblclick");
+    expect(gridStyle()).toContain("--lab-left-width: 320px");
+  });
+});
+
 describe("按证券 + 周期保存输入的属性", () => {
   const baseInput = () =>
     wrapper

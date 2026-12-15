@@ -55,6 +55,17 @@ const status = ref("选择证券与参数后运行回测");
 const error = ref("");
 const result = ref<AutoTResult | null>(null);
 const chartLoading = ref(false);
+const LEFT_WIDTH_KEY = "t-calculator.autotrade.left-width.v1";
+function loadLeftWidth(): number {
+  try {
+    const n = Number(localStorage.getItem(LEFT_WIDTH_KEY));
+    return Number.isFinite(n) && n >= 260 && n <= 900 ? n : 320;
+  } catch {
+    return 320;
+  }
+}
+const gridEl = ref<HTMLElement | null>(null);
+const leftWidth = ref(loadLeftWidth());
 const showBasics = ref(false);
 const showRules = ref(false);
 const showExitRules = ref(false);
@@ -187,17 +198,69 @@ watch(() => settings.ruleTime, (on) => {
   if (on === "1" && !entryRows.value.length) entryRows.value = [{ from: "09:38", to: "-" }];
 });
 
-type RuleSwitch =
-  | "ruleChange" | "ruleVolume" | "ruleDeviation" | "ruleTime" | "ruleStagnation";
 /**
- * 规则勾选框统一由 label 的 click 驱动，input 不再监听 change：
- * 部分嵌入式预览点 <label> 只派发 click、不派发 input 的 change；
- * 而点 input 时又可能同时派发 click 和 change，两套处理器会互相抵消，
- * 表现为「点击后勾不上 / 取消不掉」。prevent 还会阻止 label 转发第二次 click。
+ * 规则勾选框用原生 v-model + input.click() 转发：
+ * 点文字时若只依赖 <label> 的默认激活，部分嵌入式预览不会派发 change，
+ * 导致 Vue 状态变了但原生勾选图标不刷新；显式 input.click() 会让浏览器
+ * 自己翻转勾选态并派发 change，视觉与状态始终一致。
+ * 点 input 本身和键盘空格走原生路径，label 处理器直接跳过，避免重复切换。
  */
-function toggleRule(key: RuleSwitch) {
-  settings[key] = settings[key] === "1" ? "0" : "1";
+function onRuleLabelClick(e: MouseEvent) {
+  if ((e.target as HTMLElement).tagName === "INPUT") return;
+  e.preventDefault();
+  const input = (e.currentTarget as HTMLLabelElement)
+    .querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!input) return;
+  input.click();
+  // 某些 webview（含 jsdom）的 input.click() 不派发 change；补一次 change 即可，
+  // v-model 按 el.checked 赋值而非翻转，重复派发不会造成二次切换。
+  input.dispatchEvent(new Event("change", { bubbles: true }));
 }
+function onRuleInputClick(e: MouseEvent) {
+  // 原生勾选态在 click 派发前已翻转；补发 change 保证各环境都同步到 v-model。
+  // 浏览器随后自带的 change 是幂等的，不会二次切换。
+  (e.currentTarget as HTMLInputElement).dispatchEvent(new Event("change", { bubbles: true }));
+}
+function clampLeftWidth(px: number) {
+  const available = gridEl.value?.clientWidth ?? 0;
+  // 预览窄屏ClientWidth 为 0 时给一个宽松上限；宽屏时给右侧留足空间。
+  const max = available > 700 ? Math.max(280, available - 380) : 900;
+  return Math.round(Math.min(Math.max(px, 260), max));
+}
+function persistLeftWidth() {
+  try {
+    localStorage.setItem(LEFT_WIDTH_KEY, String(leftWidth.value));
+  } catch {
+    /* 本机存储不可用时静默跳过 */
+  }
+}
+function startResize(e: PointerEvent) {
+  const handle = e.currentTarget as HTMLElement;
+  handle.setPointerCapture?.(e.pointerId);
+  const startX = e.clientX;
+  const startWidth = leftWidth.value;
+  const move = (ev: PointerEvent) => {
+    leftWidth.value = clampLeftWidth(startWidth + ev.clientX - startX);
+  };
+  const end = () => {
+    handle.removeEventListener("pointermove", move);
+    handle.removeEventListener("pointerup", end);
+    handle.removeEventListener("pointercancel", end);
+    persistLeftWidth();
+  };
+  handle.addEventListener("pointermove", move);
+  handle.addEventListener("pointerup", end);
+  handle.addEventListener("pointercancel", end);
+}
+function nudgeLeftWidth(delta: number) {
+  leftWidth.value = clampLeftWidth(leftWidth.value + delta);
+  persistLeftWidth();
+}
+function resetLeftWidth() {
+  leftWidth.value = 320;
+  persistLeftWidth();
+}
+
 function addWindow(kind: "entry" | "exit") {
   const rows = kind === "entry" ? entryRows.value : exitRows.value;
   rows.push({ from: kind === "entry" ? "09:38" : "14:45", to: "-" });
@@ -581,7 +644,7 @@ const geometry = computed(() =>
       </div>
     </div>
 
-    <div class="lab-grid">
+    <div ref="gridEl" class="lab-grid" :style="{ '--lab-left-width': leftWidth + 'px' }">
       <aside class="lab-panel lab-config">
         <div class="section-heading"><h3>策略参数</h3></div>
 
@@ -680,32 +743,32 @@ const geometry = computed(() =>
         </button>
         <div v-show="showRules" class="lab-rules">
           <div class="lab-rules-title">勾选的规则需同时满足</div>
-          <label class="lab-check" @click.prevent="toggleRule('ruleChange')">
-            <input type="checkbox" :checked="settings.ruleChange === '1'" />
+          <label class="lab-check" @click="onRuleLabelClick">
+            <input type="checkbox" v-model="settings.ruleChange" true-value="1" false-value="0" @click="onRuleInputClick" />
             <span>单根K线涨跌幅（涨+卖出 / 跌-买入）</span>
           </label>
           <label class="lab-field lab-field-inline">
             <span>涨跌幅阈值 %</span>
             <input v-model="settings.changeThreshold" inputmode="decimal" :disabled="settings.ruleChange !== '1'" />
           </label>
-          <label class="lab-check" @click.prevent="toggleRule('ruleVolume')">
-            <input type="checkbox" :checked="settings.ruleVolume === '1'" />
+          <label class="lab-check" @click="onRuleLabelClick">
+            <input type="checkbox" v-model="settings.ruleVolume" true-value="1" false-value="0" @click="onRuleInputClick" />
             <span>成交量较上一根放大</span>
           </label>
           <label class="lab-field lab-field-inline">
             <span>放大倍数（默认3）</span>
             <input v-model="settings.volumeMultiple" inputmode="decimal" :disabled="settings.ruleVolume !== '1'" />
           </label>
-          <label class="lab-check" @click.prevent="toggleRule('ruleDeviation')">
-            <input type="checkbox" :checked="settings.ruleDeviation === '1'" />
+          <label class="lab-check" @click="onRuleLabelClick">
+            <input type="checkbox" v-model="settings.ruleDeviation" true-value="1" false-value="0" @click="onRuleInputClick" />
             <span>均价线偏离（原有规则）</span>
           </label>
           <label class="lab-field lab-field-inline">
             <span>偏离 %</span>
             <input v-model="settings.deviation" inputmode="decimal" :disabled="settings.ruleDeviation !== '1'" />
           </label>
-          <label class="lab-check" @click.prevent="toggleRule('ruleTime')">
-            <input type="checkbox" :checked="settings.ruleTime === '1'" />
+          <label class="lab-check" @click="onRuleLabelClick">
+            <input type="checkbox" v-model="settings.ruleTime" true-value="1" false-value="0" @click="onRuleInputClick" />
             <span>开仓时间段（可添加多个；结束留空或 - 表示到收盘）</span>
           </label>
           <div v-show="settings.ruleTime === '1'" class="lab-window-rows">
@@ -743,8 +806,8 @@ const geometry = computed(() =>
             <button class="lab-add-row" @click="addWindow('exit')">+ 添加平仓时间</button>
           </div>
           <p class="lab-window-hint">未平仓腿进入该时段时按当前K线收盘价强制平仓；已有涨跌幅度触价优先。</p>
-          <label class="lab-check" @click.prevent="toggleRule('ruleStagnation')">
-            <input type="checkbox" :checked="settings.ruleStagnation === '1'" />
+          <label class="lab-check" @click="onRuleLabelClick">
+            <input type="checkbox" v-model="settings.ruleStagnation" true-value="1" false-value="0" @click="onRuleInputClick" />
             <span>盈利回落平仓：开仓后盘中出现过优于开仓价的价格，连续 X 根未达单股浮度即平仓</span>
           </label>
           <div class="lab-field-row">
@@ -826,6 +889,22 @@ const geometry = computed(() =>
           底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。下方仓位、方向、触发规则、时间段、平仓规则、阈值、次数等策略参数按「证券代码 + K线周期」分别保存并自动载入，切换证券或周期不会互相覆盖；新证券无存档时载入默认参数。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
         </p>
       </aside>
+
+      <div
+        class="lab-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整左右区域宽度"
+        :aria-valuenow="leftWidth"
+        tabindex="0"
+        title="拖动调整左右宽度；双击恢复默认 320px"
+        @pointerdown="startResize"
+        @keydown.left.prevent="nudgeLeftWidth(-16)"
+        @keydown.right.prevent="nudgeLeftWidth(16)"
+        @dblclick="resetLeftWidth"
+      >
+        <span></span>
+      </div>
 
       <div class="lab-main">
         <div v-if="summary" class="lab-kpis">

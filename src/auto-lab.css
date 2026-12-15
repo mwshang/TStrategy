@@ -26,9 +26,36 @@
 
 .lab-grid {
   display: grid;
-  grid-template-columns: 320px minmax(0, 1fr);
+  grid-template-columns: var(--lab-left-width, 320px) 8px minmax(0, 1fr);
   gap: 12px;
   align-items: start;
+}
+.lab-resizer {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  min-height: 120px;
+  border-radius: 6px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.lab-resizer span {
+  width: 2px;
+  height: 40px;
+  border-radius: 2px;
+  background: #cbd6e4;
+  transition: background 0.15s, height 0.15s;
+}
+.lab-resizer:hover span,
+.lab-resizer:focus-visible span {
+  height: 64px;
+  background: #3268cf;
+}
+.lab-resizer:focus-visible {
+  box-shadow: 0 0 0 2px #eaf1ff;
 }
 
 .lab-panel {
@@ -550,6 +577,9 @@ button.wide {
 @media (max-width: 1100px) {
   .lab-grid {
     grid-template-columns: 1fr;
+  }
+  .lab-resizer {
+    display: none;
   }
   .lab-kpis {
     grid-template-columns: repeat(3, minmax(0, 1fr));
