@@ -144,4 +144,24 @@ describe("回测结果展示", () => {
     expect(wrapper.text()).toContain("相对持有超额 = 配对净收益");
     expect(wrapper.find(".lab-error").exists()).toBe(false);
   });
+
+  it("回测后显示逐根K线信号诊断与生效参数", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const sourceSelect = wrapper
+      .findAll("select")
+      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"));
+    await sourceSelect!.setValue("demo");
+    await wrapper.find("button.primary.wide").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".lab-signals").exists()).toBe(true);
+    expect(wrapper.find(".lab-signal-params").text()).toContain("生效参数");
+    const headers = wrapper.findAll(".lab-signal-table th").map((th) => th.text());
+    expect(headers).toContain("涨跌幅");
+    expect(headers).toContain("量倍数");
+    expect(headers).toContain("规则判定");
+    expect(wrapper.findAll(".lab-signal-table tbody tr").length).toBeGreaterThan(0);
+  });
 });

@@ -134,6 +134,41 @@
 .lab-collapse-toggle:hover {
   background: #eef4fd;
 }
+.lab-collapse-toggle.compact {
+  width: auto;
+  min-height: 26px;
+  padding: 0 12px;
+  font-size: 11px;
+}
+.lab-signal-params {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: #3c5878;
+  background: #f4f8ff;
+  border: 1px solid #dce8fb;
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+.lab-signal-table td small {
+  display: block;
+  font-size: 10px;
+  color: #9aa7b6;
+}
+.lab-signal-table .lab-signal-detail {
+  text-align: left;
+  white-space: normal;
+  min-width: 210px;
+  font-size: 11px;
+  color: #5b6b7c;
+}
+.lab-signal-table tr.hit {
+  background: #fff5f5;
+}
+.lab-signal-blocked {
+  color: #9aa7b6;
+  font-size: 11px;
+}
 .lab-collapse-arrow {
   font-size: 10px;
   color: #8795a8;

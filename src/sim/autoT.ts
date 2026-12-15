@@ -110,6 +110,25 @@ export interface EquityPoint {
   cumulativeWithFloating: string;
 }
 
+/** Per-bar entry-rule diagnosis, used to explain why a signal did/didn't fire. */
+export interface BarDiagnostic {
+  index: number;
+  time: string;
+  price: string;
+  avg: string;
+  changePct: string | null;
+  changeBase: string;
+  volumeTimes: string | null;
+  volumeBase: string;
+  deviationPct: string;
+  /** Readable check of every enabled rule, e.g. "涨跌幅 2.06%≥2% ✓ · 量倍数 2.48≥2 ✓". */
+  detail: string;
+  /** "正T买入" / "反T卖出" / "" */
+  action: string;
+  closed: string | null;
+  blocked: string | null;
+}
+
 export interface AutoTSummary {
   cycles: number;
   wins: number;
@@ -147,6 +166,8 @@ export interface AutoTResult {
   notes: string[];
   /** Indices of the last bar of each session except the final one (chart separators). */
   sessionEnds: number[];
+  /** One diagnosis row per bar, in the same order as points. */
+  diagnostics: BarDiagnostic[];
 }
 
 const D = (value: Decimal.Value) => new Decimal(value);
@@ -442,6 +463,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const live = config.forceCloseAtEnd === false;
   const multiSession = sessionEndList.length > 1;
   const closeAtDayEnd = multiSession ? "当日收盘平仓" : "收盘平仓";
+  const diagnostics: BarDiagnostic[] = [];
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
     const price = D(p.price);
@@ -449,6 +471,39 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const avgText = avgLine[i];
     // T+1: shares bought yesterday become sellable again at the next day's open.
     if (i === sessionStartList[sessionOf[i]]) available = tradable;
+
+    const s = sessionOf[i];
+    const dayStart = i === sessionStartList[s];
+    const change = barChangePct(i);
+    const times = barVolumeTimes(i);
+    const changeBase = !change
+      ? "无基准"
+      : dayStart
+        ? s > 0 ? "昨收" : "前收种子"
+        : "上一根";
+    const volumeBase = !times
+      ? "无基准"
+      : dayStart
+        ? s > 0 ? "昨日末根" : "前收种子"
+        : "上一根";
+    const deviationPct = avg.gt(0) ? price.minus(avg).div(avg).mul(100) : D(0);
+    const detailParts: string[] = [];
+    if (rules.change) {
+      const need = num(rules.changeThreshold, "单根涨跌幅阈值");
+      const pass = change !== null && change.abs().gte(need);
+      detailParts.push(`涨跌幅 ${change ? `${change.abs().toFixed(2)}%` : "无"}/${need}% ${pass ? "✓" : "✗"}`);
+    }
+    if (rules.volume) {
+      const need = num(rules.volumeMultiple, "成交量倍数");
+      const pass = times !== null && times.gte(need);
+      detailParts.push(`量倍数 ${times ? times.toFixed(2) : "无"}/${need} ${pass ? "✓" : "✗"}`);
+    }
+    if (rules.deviation)
+      detailParts.push(`均价线偏离 ${deviationPct.toFixed(2)}%/${dev}%`);
+    if (!detailParts.length) detailParts.push("未启用规则");
+    let action = "";
+    let closed: string | null = null;
+    let blocked: string | null = null;
 
     if (open) {
       const held = i - open.index;
@@ -464,63 +519,92 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
       const atEnd = isSessionEnd[i] && !live;
       if (thresholdHit || timeStop || atEnd) {
-        closeLeg(
-          p, i, avgText,
+        const reason =
           atEnd && !thresholdHit && !timeStop
             ? closeAtDayEnd
             : timeStop && !thresholdHit
               ? "时间止损"
-              : "达到涨跌幅度",
-        );
+              : "达到涨跌幅度";
+        closeLeg(p, i, avgText, reason);
+        closed = reason;
       }
     }
 
-    if (
+    const canOpen =
       !open &&
       (live || !isSessionEnd[i]) &&
       (config.maxCycles === 0 || cycleNo < config.maxCycles) &&
-      available.gte(qty)
-    ) {
-      const forwardReasons =
-        config.direction === "both" || config.direction === "forward"
-          ? entrySignal("forward", i, price, avg)
-          : null;
-      const reverseReasons =
-        config.direction === "both" || config.direction === "reverse"
-          ? entrySignal("reverse", i, price, avg)
-          : null;
+      available.gte(qty);
+    const forwardReasons =
+      canOpen && (config.direction === "both" || config.direction === "forward")
+        ? entrySignal("forward", i, price, avg)
+        : null;
+    const reverseReasons =
+      canOpen && (config.direction === "both" || config.direction === "reverse")
+        ? entrySignal("reverse", i, price, avg)
+        : null;
 
-      if (forwardReasons) {
-        const buy = calculateFee({
-          asset: config.asset, side: "buy", price: p.price, quantity: config.quantity, fees: config.fees,
-        });
-        if (cash.gte(D(buy.cash))) {
-          cash = cash.minus(D(buy.cash));
-          cycleNo++;
-          open = { type: "forward", price: p.price, time: p.time, index: i, cycle: cycleNo };
-          trades.push({
-            index: i, time: p.time, side: "buy", price: p.price, quantity: config.quantity,
-            avg: avgText, cycle: cycleNo,
-            reason: `${forwardReasons.join("·")}·正T买入`,
-          });
-        } else if (config.direction !== "reverse") {
-          notes.push(`${p.time} 现金不足，正T买入信号未执行`);
-        }
-      } else if (reverseReasons) {
-        const sell = calculateFee({
-          asset: config.asset, side: "sell", price: p.price, quantity: config.quantity, fees: config.fees,
-        });
-        cash = cash.plus(D(sell.cash));
-        available = available.minus(qty);
+    if (forwardReasons) {
+      const buy = calculateFee({
+        asset: config.asset, side: "buy", price: p.price, quantity: config.quantity, fees: config.fees,
+      });
+      if (cash.gte(D(buy.cash))) {
+        cash = cash.minus(D(buy.cash));
         cycleNo++;
-        open = { type: "reverse", price: p.price, time: p.time, index: i, cycle: cycleNo };
+        open = { type: "forward", price: p.price, time: p.time, index: i, cycle: cycleNo };
+        action = "正T买入";
         trades.push({
-          index: i, time: p.time, side: "sell", price: p.price, quantity: config.quantity,
+          index: i, time: p.time, side: "buy", price: p.price, quantity: config.quantity,
           avg: avgText, cycle: cycleNo,
-          reason: `${reverseReasons.join("·")}·反T卖出`,
+          reason: `${forwardReasons.join("·")}·正T买入`,
         });
+      } else if (config.direction !== "reverse") {
+        notes.push(`${p.time} 现金不足，正T买入信号未执行`);
       }
+    } else if (reverseReasons) {
+      const sell = calculateFee({
+        asset: config.asset, side: "sell", price: p.price, quantity: config.quantity, fees: config.fees,
+      });
+      cash = cash.plus(D(sell.cash));
+      available = available.minus(qty);
+      cycleNo++;
+      open = { type: "reverse", price: p.price, time: p.time, index: i, cycle: cycleNo };
+      action = "反T卖出";
+      trades.push({
+        index: i, time: p.time, side: "sell", price: p.price, quantity: config.quantity,
+        avg: avgText, cycle: cycleNo,
+        reason: `${reverseReasons.join("·")}·反T卖出`,
+      });
     }
+
+    if (!action) {
+      blocked = open
+        ? "已有未平仓腿"
+        : !live && isSessionEnd[i]
+          ? "当日末根禁止开仓"
+          : config.maxCycles !== 0 && cycleNo >= config.maxCycles
+            ? "已达最多次数"
+            : available.lt(qty)
+              ? "可做T数量不足（T+1）"
+              : !forwardReasons && !reverseReasons
+                ? "规则未同时满足"
+                : "现金不足";
+    }
+    diagnostics.push({
+      index: i,
+      time: p.time,
+      price: p.price,
+      avg: avgText,
+      changePct: change ? change.toFixed(2) : null,
+      changeBase,
+      volumeTimes: times ? times.toFixed(2) : null,
+      volumeBase,
+      deviationPct: deviationPct.toFixed(2),
+      detail: detailParts.join(" · "),
+      action,
+      closed,
+      blocked,
+    });
 
     let openLegValue = D(0);
     if (open) {
@@ -578,6 +662,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     cycles,
     equity,
     sessionEnds: breaks,
+    diagnostics,
     summary: {
       cycles: cycles.length,
       wins,

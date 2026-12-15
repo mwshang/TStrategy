@@ -53,6 +53,7 @@ const result = ref<AutoTResult | null>(null);
 const chartLoading = ref(false);
 const showRules = ref(false);
 const showDemoParams = ref(false);
+const showSignals = ref(true);
 const seed = ref<{ price: string; volume?: string } | undefined>(undefined);
 const dataWindow = ref<KlineWindow | null>(null);
 const sessionEnds = ref<number[]>([]);
@@ -420,6 +421,23 @@ watch(mode, () => {
 const shown = computed(() => (mode.value === "backtest" ? result.value : liveResult.value));
 const summary = computed(() => shown.value?.summary ?? null);
 
+/** Bars of the most recent trading session, with per-rule pass/fail detail. */
+const signalRows = computed(() => {
+  const r = shown.value;
+  if (!r?.diagnostics?.length) return [];
+  const ends = r.sessionEnds;
+  const start = ends.length ? ends[ends.length - 1] + 1 : 0;
+  return r.diagnostics.slice(start);
+});
+const effectiveParams = computed(() => {
+  const s = settings;
+  const on: string[] = [];
+  if (s.ruleChange === "1") on.push(`涨跌幅 ${s.changeThreshold}%`);
+  if (s.ruleVolume === "1") on.push(`量倍数 ${s.volumeMultiple}倍`);
+  if (s.ruleDeviation === "1") on.push(`均价线偏离 ${s.deviation}%`);
+  return `${currentScope()} · ${s.direction === "both" ? "双向" : s.direction === "forward" ? "仅正T" : "仅反T"} · 规则[${on.join(" + ") || "无"}] · 平仓浮度 ${s.movePercent}% · 最多${s.maxCycles === "0" ? "不限" : s.maxCycles + "次"} · 每次T ${s.quantity} / 可做T ${s.tradableQuantity}`;
+});
+
 function chartGeometry(equity: EquityPoint[], sessionEnds: number[] = []) {
   const width = 720;
   const height = 220;
@@ -707,6 +725,44 @@ const geometry = computed(() =>
           </div>
           <p class="lab-footnote">
             数据源一次取回最近约 320 根K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：当日末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。
+          </p>
+        </div>
+
+        <div v-if="signalRows.length" class="lab-panel lab-signals">
+          <div class="section-heading">
+            <h3>K线信号诊断（最近交易日）</h3>
+            <button class="lab-collapse-toggle compact" :aria-expanded="showSignals" @click="showSignals = !showSignals">
+              {{ showSignals ? "收起" : "展开" }}
+            </button>
+          </div>
+          <p class="lab-signal-params">生效参数：{{ effectiveParams }}</p>
+          <div v-show="showSignals" class="lab-table-scroll">
+            <table class="lab-signal-table">
+              <thead>
+                <tr>
+                  <th>时间</th><th>收盘</th><th>均价线</th><th>涨跌幅</th><th>量倍数</th>
+                  <th>规则判定</th><th>结果</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="d in signalRows" :key="d.index" :class="{ hit: !!d.action }">
+                  <td class="mono">{{ d.time }}</td>
+                  <td class="mono">{{ d.price }}</td>
+                  <td class="mono">{{ fmt(d.avg, 3) }}</td>
+                  <td class="mono">{{ d.changePct === null ? "—" : d.changePct + "%" }}<small>{{ d.changeBase }}</small></td>
+                  <td class="mono">{{ d.volumeTimes === null ? "—" : d.volumeTimes + "×" }}<small>{{ d.volumeBase }}</small></td>
+                  <td class="lab-signal-detail">{{ d.detail }}</td>
+                  <td>
+                    <b v-if="d.action" class="gain">{{ d.action }}</b>
+                    <span v-else-if="d.closed">{{ d.closed }}</span>
+                    <span v-else class="lab-signal-blocked">{{ d.blocked }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="lab-footnote">
+            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较；勾选多条规则时须在同一根上同时满足。涨跌幅与量倍数只决定<strong>开仓</strong>，单股涨跌浮度决定<strong>平仓</strong>。当日末根不允许开新仓。
           </p>
         </div>
 

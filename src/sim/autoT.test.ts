@@ -431,4 +431,31 @@ describe("多日日内独立回测", () => {
     expect(r.summary.totalNet).toBe(sum.toFixed(2));
     expect(r.notes.some((n) => n.includes("多日日内回测"))).toBe(true);
   });
+
+  it("逐根返回规则判定，命中根标注开仓动作与昨收/昨日末根基准", () => {
+    const bars: PricePoint[] = [
+      { time: "12/13 14:50", price: "10", volume: "100" },
+      { time: "12/13 15:00", price: "10", volume: "180" },
+      { time: "12/14 09:45", price: "9.7", volume: "400" },
+      { time: "12/14 10:00", price: "9.8", volume: "450" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "both",
+        rules: { change: true, changeThreshold: "2", volume: true, volumeMultiple: "2", deviation: false },
+        movePercent: "50",
+        sessionEnds: [1],
+      }),
+      bars,
+    );
+    expect(r.diagnostics).toHaveLength(bars.length);
+    const hit = r.diagnostics[2];
+    expect(hit.action).toBe("正T买入");
+    expect(hit.changePct).toBe("-3.00");
+    expect(hit.changeBase).toBe("昨收");
+    expect(hit.volumeBase).toBe("昨日末根");
+    expect(hit.detail).toContain("✓");
+    expect(r.diagnostics[1].blocked).toBe("当日末根禁止开仓");
+    expect(r.diagnostics[3].closed).toBe("当日收盘平仓");
+  });
 });
