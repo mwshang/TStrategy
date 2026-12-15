@@ -4,6 +4,7 @@ import {
   calculateRoundTrip,
   priceInput,
   quantityInput,
+  tickSize,
   validateFees,
   type Asset,
   type FeeProfile,
@@ -19,6 +20,9 @@ export interface PricePoint {
   volume?: string;
   /** Cumulative turnover in yuan. When present with volume, builds the VWAP line. */
   amount?: string | null;
+  /** Highest / lowest price traded inside this bar (real K-line data). */
+  high?: string;
+  low?: string;
 }
 
 export type AutoTDirection = "both" | "forward" | "reverse";
@@ -33,6 +37,10 @@ export interface AutoTRules {
   volumeMultiple: string;
   /** Legacy VWAP deviation rule. */
   deviation: boolean;
+  /** Only open a T leg inside this intraday time window (HH:MM, inclusive). */
+  time?: boolean;
+  timeFrom?: string;
+  timeTo?: string;
 }
 
 export interface AutoTConfig {
@@ -70,6 +78,25 @@ export interface AutoTConfig {
    * next day, and no signal is computed across the overnight gap.
    */
   sessionEnds?: number[];
+  /**
+   * True when the most recent session is still in progress (its last bar is
+   * not the 15:00 close). The final bar then behaves like a live quote: an
+   * open leg is NOT force-closed, and opening on that bar is allowed.
+   */
+  lastSessionOpen?: boolean;
+  /**
+   * Multiple entry windows, encoded "HH:MM~HH:MM;HH:MM~-". A missing or "-"
+   * end means until the session close (15:00). Empty means no restriction.
+   */
+  entryWindows?: string;
+  /** Scheduled close windows, same encoding. Empty (default) means none. */
+  exitWindows?: string;
+  /**
+   * Profit-protection exit: from the Nth bar after opening, once an intrabar
+   * price better than the open price has appeared, close when X consecutive
+   * bars fail to reach the movePercent target.
+   */
+  stagnation?: { enabled: boolean; startBar: number; bars: number };
 }
 
 export interface SimTrade {
@@ -123,6 +150,11 @@ export interface BarDiagnostic {
   deviationPct: string;
   /** Readable check of every enabled rule, e.g. "涨跌幅 2.06%≥2% ✓ · 量倍数 2.48≥2 ✓". */
   detail: string;
+  /** Intrabar exit check while a leg is open, e.g. "盘中最高 4.81/目标 4.80 ✓". */
+  exitDetail: string | null;
+  /** Bar high/low when supplied by the data source. */
+  high: string | null;
+  low: string | null;
   /** "正T买入" / "反T卖出" / "" */
   action: string;
   closed: string | null;
@@ -177,6 +209,101 @@ const num = (value: string | number | Decimal, label: string) => {
   return d;
 };
 
+/** Parse an "HH:MM" clock into minutes since midnight. */
+function clockMinutes(text: string | undefined, fallback: string, label: string): number {
+  const raw = (text ?? "").trim() || fallback;
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(raw);
+  if (!m) throw new Error(`${label}须为 HH:MM 格式`);
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+const formatClock = (minutes: number) =>
+  `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+
+/** Extract the time of day from "MM/DD HH:MM", "HH:MM:SS" or "HH:MM". */
+function barClock(time: string): number | null {
+  const m = /(?:^|\s)(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(time);
+  if (!m) return null;
+  const h = Number(m[1]), min = Number(m[2]);
+  if (h > 23 || min > 59) return null;
+  return h * 60 + min;
+}
+function inEntryWindow(time: string, from: number, to: number): boolean {
+  const t = barClock(time);
+  // Daily bars (and synthetic "T1" style times) carry no time of day: skip.
+  return t === null || (t >= from && t <= to);
+}
+
+/** A-share session close, used when a window's end is empty or "-". */
+export const SESSION_END_MIN = 15 * 60;
+export interface TimeWindowText {
+  from: string;
+  /** "" or "-" means until the session close. */
+  to: string;
+}
+
+/** Windows are stored as a flat string so the scoped settings map stays string-only. */
+export function parseTimeWindows(text: string): TimeWindowText[] {
+  return (text ?? "")
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const [from, to] = part.split("~");
+      return { from: (from ?? "").trim(), to: (to ?? "").trim() };
+    });
+}
+export function encodeTimeWindows(rows: TimeWindowText[]): string {
+  return rows
+    .map((r) => `${r.from.trim()}~${r.to.trim() || "-"}`)
+    .join(";");
+}
+export function timeWindowLabel(w: TimeWindowText): string {
+  const to = !w.to || w.to === "-" ? "15:00" : w.to;
+  return `${w.from || "09:30"}–${to}`;
+}
+
+export type WindowRange = [number, number];
+function windowRange(w: TimeWindowText, label: string): WindowRange {
+  const from = clockMinutes(w.from, "09:30", `${label}起始时间`);
+  const to =
+    !w.to || w.to === "-"
+      ? SESSION_END_MIN
+      : clockMinutes(w.to, "15:00", `${label}结束时间`);
+  if (from > to) throw new Error(`${label}起始时间不能晚于结束时间`);
+  return [from, to];
+}
+export function timeWindowRanges(text: string, label: string): WindowRange[] {
+  return parseTimeWindows(text).map((w) => windowRange(w, label));
+}
+function inWindows(time: string, ranges: WindowRange[], noClockFallback: boolean): boolean {
+  if (!ranges.length) return false;
+  const t = barClock(time);
+  return t === null ? noClockFallback : ranges.some(([f, to]) => t >= f && t <= to);
+}
+
+/**
+ * Price of the standing exit order for an open leg: open price ± the required
+ * move percent, rounded to an attainable tick. For a long (正T) leg we round
+ * UP so the target really satisfies the threshold; for a short (反T) leg we
+ * round DOWN. This is the fill price used when a bar's high/low touches the
+ * target even though its close does not.
+ */
+function exitTargetPrice(
+  openPrice: Decimal,
+  movePercent: Decimal,
+  type: "forward" | "reverse",
+  asset: Asset,
+): Decimal {
+  const factor = movePercent.div(100);
+  const raw =
+    type === "forward"
+      ? openPrice.mul(D(1).plus(factor))
+      : openPrice.mul(D(1).minus(factor));
+  const tick = D(tickSize(asset));
+  const units = raw.div(tick);
+  return (type === "forward" ? units.ceil() : units.floor()).mul(tick);
+}
+
 function validateConfig(config: AutoTConfig): void {
   validateFees(config.fees);
   const qty = quantityInput(config.quantity);
@@ -210,6 +337,19 @@ function validateConfig(config: AutoTConfig): void {
       const times = num(config.rules.volumeMultiple, "成交量倍数");
       if (times.lt(0)) throw new Error("成交量倍数不能为负");
     }
+    if (config.rules.time) {
+      const from = clockMinutes(config.rules.timeFrom, "09:30", "开仓起始时间");
+      const to = clockMinutes(config.rules.timeTo, "15:00", "开仓结束时间");
+      if (from > to) throw new Error("开仓起始时间不能晚于结束时间");
+    }
+  }
+  timeWindowRanges(config.entryWindows ?? "", "开仓时间段");
+  timeWindowRanges(config.exitWindows ?? "", "平仓时间段");
+  if (config.stagnation?.enabled) {
+    if (!Number.isInteger(config.stagnation.startBar) || config.stagnation.startBar < 1)
+      throw new Error("盈利回落起始根数须为不小于1的整数");
+    if (!Number.isInteger(config.stagnation.bars) || config.stagnation.bars < 1)
+      throw new Error("盈利回落连续根数须为不小于1的整数");
   }
 }
 
@@ -285,6 +425,18 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     volumeMultiple: "0",
     deviation: true,
   };
+  const timeFrom = rules.time ? clockMinutes(rules.timeFrom, "09:30", "开仓起始时间") : 0;
+  const timeTo = rules.time ? clockMinutes(rules.timeTo, "15:00", "开仓结束时间") : 0;
+  // New multi-window entry settings take precedence; the legacy single window
+  // remains the fallback for older saved scopes.
+  const windowTexts = parseTimeWindows(config.entryWindows ?? "");
+  const entryRanges: WindowRange[] = rules.time
+    ? windowTexts.length
+      ? timeWindowRanges(config.entryWindows ?? "", "开仓时间段")
+      : [[timeFrom, timeTo]]
+    : [];
+  const exitRanges = timeWindowRanges(config.exitWindows ?? "", "平仓时间段");
+  const stagnation = config.stagnation?.enabled ? config.stagnation : null;
   const maxShared = tradable.div(qty).floor().toNumber();
 
   // Normalise session boundaries: last bar always closes the final session.
@@ -303,6 +455,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     for (let i = sessionStartList[s]; i <= sessionEndList[s]; i++) sessionOf[i] = s;
     isSessionEnd[sessionEndList[s]] = true;
   }
+  // A still-running session has no closing bar yet; don't force-close there.
+  if (config.lastSessionOpen) isSessionEnd[points.length - 1] = false;
 
   const avgLine = averageLine(points, sessionStartList);
   const trades: SimTrade[] = [];
@@ -312,14 +466,23 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   let available = tradable;
   let open: OpenLeg | null = null;
   let cycleNo = 0;
+  // Profit-protection exit state, reset on every new leg and every close.
+  let favorableSeen = false;
+  let stagnationCount = 0;
   let cumulativeNet = D(0);
   let peak = D(0),
     maxDrawdown = D(0);
 
-  const closeLeg = (p: PricePoint, index: number, avg: string, closeReason: string) => {
+  const closeLeg = (
+    p: PricePoint,
+    index: number,
+    avg: string,
+    closeReason: string,
+    exitPrice?: string,
+  ) => {
     if (!open) return;
     const leg = open;
-    const price = p.price;
+    const price = exitPrice ?? p.price;
     let gross: Decimal, fees: Decimal, net: Decimal, buyPrice: string, sellPrice: string;
     if (leg.type === "forward") {
       buyPrice = leg.price;
@@ -382,6 +545,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     peak = Decimal.max(peak, cumulativeNet);
     maxDrawdown = Decimal.max(maxDrawdown, peak.minus(cumulativeNet));
     open = null;
+    favorableSeen = false;
+    stagnationCount = 0;
   };
 
   /** Change of the current bar vs the previous close, in percent.
@@ -432,6 +597,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     avg: Decimal,
   ): string[] | null => {
     const reasons: string[] = [];
+    // Time windows are direction-independent, so they gate every enabled rule set.
+    if (entryRanges.length && !inWindows(points[i].time, entryRanges, true)) return null;
     const change = barChangePct(i);
     const times = barVolumeTimes(i);
     if (rules.change) {
@@ -500,32 +667,85 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     }
     if (rules.deviation)
       detailParts.push(`均价线偏离 ${deviationPct.toFixed(2)}%/${dev}%`);
+    if (entryRanges.length)
+      detailParts.push(
+        `开仓时段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join(",") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`} ${inWindows(p.time, entryRanges, true) ? "✓" : "✗"}`,
+      );
     if (!detailParts.length) detailParts.push("未启用规则");
     let action = "";
     let closed: string | null = null;
     let blocked: string | null = null;
+    let exitDetail: string | null = null;
 
     if (open) {
       const held = i - open.index;
       // Gate on per-share percent move, not absolute yuan: gross ≈ move% ×
       // price × quantity, so a larger T quantity produces a larger profit.
+      // Real K-lines carry high/low: a standing exit order can fill intrabar
+      // even when the bar's close never reached the target.
       const openPrice = D(open.price);
-      const movePct =
-        open.type === "forward"
-          ? price.minus(openPrice).div(openPrice).mul(100)
-          : openPrice.minus(price).div(openPrice).mul(100);
-      const thresholdHit = movePct.gte(minMove);
+      const extremeText = open.type === "forward" ? p.high : p.low;
+      const hasRange = extremeText != null && extremeText !== "";
+      const extreme = hasRange ? D(extremeText!) : price;
+      const movePct = (at: Decimal) =>
+        open!.type === "forward"
+          ? at.minus(openPrice).div(openPrice).mul(100)
+          : openPrice.minus(at).div(openPrice).mul(100);
+      const closeHit = movePct(price).gte(minMove);
+      const intrabarHit = hasRange && !closeHit && movePct(extreme).gte(minMove);
+      const thresholdHit = closeHit || intrabarHit;
+      const target = exitTargetPrice(openPrice, minMove, open.type, config.asset);
+      const exitParts: string[] = [];
+      if (hasRange)
+        exitParts.push(`盘中${open.type === "forward" ? "最高" : "最低"} ${extreme.toFixed(
+          config.asset === "stock" ? 2 : 3,
+        )}/目标 ${target.toFixed(config.asset === "stock" ? 2 : 3)} ${movePct(extreme).gte(minMove) ? "✓" : "✗"}`);
 
+      // Profit-protection rule: from the Nth bar after the open, once an
+      // intrabar price better than the open price has appeared, count bars
+      // that fail to reach the movePercent target; close on X consecutive ones.
+      let stagnationHit = false;
+      if (stagnation && held >= stagnation.startBar) {
+        const inProfit =
+          open!.type === "forward" ? extreme.gt(openPrice) : extreme.lt(openPrice);
+        if (inProfit) favorableSeen = true;
+        const reached = movePct(extreme).gte(minMove) || movePct(price).gte(minMove);
+        stagnationCount = favorableSeen && !reached ? stagnationCount + 1 : 0;
+        stagnationHit = favorableSeen && stagnationCount >= stagnation.bars && !thresholdHit;
+        exitParts.push(
+          `盈利回落 ${stagnationCount}/${stagnation.bars}${favorableSeen ? "" : "（未出现盈利价）"}`,
+        );
+      }
+      exitDetail = exitParts.length ? exitParts.join(" · ") : null;
+      if (exitDetail) detailParts.push(exitDetail);
+
+      // Fill at the standing target price, clamped inside the bar's range so
+      // the simulated fill is actually attainable. A close-based hit keeps
+      // the original close-price exit.
+      let exitPrice = p.price;
+      if (intrabarHit) {
+        const filled = open.type === "forward" ? Decimal.min(target, extreme) : Decimal.max(target, extreme);
+        exitPrice = filled.toFixed(config.asset === "stock" ? 2 : 3);
+      }
+
+      const exitWindowHit = inWindows(p.time, exitRanges, false) && !thresholdHit;
       const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
       const atEnd = isSessionEnd[i] && !live;
-      if (thresholdHit || timeStop || atEnd) {
-        const reason =
-          atEnd && !thresholdHit && !timeStop
-            ? closeAtDayEnd
-            : timeStop && !thresholdHit
+      const reason = thresholdHit
+        ? intrabarHit
+          ? "达到涨跌幅度（盘中触价）"
+          : "达到涨跌幅度"
+        : exitWindowHit
+          ? "到达平仓时间"
+          : stagnationHit
+            ? `盈利回落平仓（连续${stagnation!.bars}根未达浮度）`
+            : timeStop
               ? "时间止损"
-              : "达到涨跌幅度";
-        closeLeg(p, i, avgText, reason);
+              : atEnd
+                ? closeAtDayEnd
+                : null;
+      if (reason) {
+        closeLeg(p, i, avgText, reason, exitPrice);
         closed = reason;
       }
     }
@@ -587,7 +807,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             : available.lt(qty)
               ? "可做T数量不足（T+1）"
               : !forwardReasons && !reverseReasons
-                ? "规则未同时满足"
+                ? entryRanges.length && !inWindows(p.time, entryRanges, true)
+                  ? "不在开仓时间段"
+                  : "规则未同时满足"
                 : "现金不足";
     }
     diagnostics.push({
@@ -601,6 +823,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       volumeBase,
       deviationPct: deviationPct.toFixed(2),
       detail: detailParts.join(" · "),
+      exitDetail,
+      high: p.high ?? null,
+      low: p.low ?? null,
       action,
       closed,
       blocked,
@@ -633,10 +858,32 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
   if (multiSession)
     notes.push(
-      `多日日内回测：共 ${sessionEndList.length} 个交易日，每日末根K线按收盘价强制平掉未平仓腿，隔夜不持仓；做T池次日按 T+1 恢复。`,
+      `多日日内回测：共 ${sessionEndList.length} 个交易日，每个已收盘交易日末根K线按收盘价强制平掉未平仓腿，隔夜不持仓；做T池次日按 T+1 恢复。`,
+    );
+  if (config.lastSessionOpen)
+    notes.push("最新交易日尚未收盘：最后一根K线不是收盘价，当日不强制平仓，允许在该根继续开仓。");
+  if (points.some((p) => p.high != null || p.low != null))
+    notes.push(
+      "K线含最高/最低价：未平仓腿在K线内触及单股涨跌浮度时按目标价（开仓价±阈值，取整到最小价位）成交平仓；收盘价已达标时仍按收盘价平仓。开仓当根不做盘中触价判定，避免用开仓前的高低价。",
+    );
+  if (entryRanges.length)
+    notes.push(
+      `开仓时间段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join("、") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`}（含端点），只有时段内的K线允许开仓；结束为空或 - 表示到收盘。`,
+    );
+  if (exitRanges.length)
+    notes.push(
+      `平仓时间段 ${parseTimeWindows(config.exitWindows!).map(timeWindowLabel).join("、")}（含端点）：未平仓腿在该时段内按当前K线收盘价强制平仓。`,
+    );
+  if (stagnation)
+    notes.push(
+      `盈利回落平仓：开仓后从第 ${stagnation.startBar} 根起，盘中出现过优于开仓价的价格后，连续 ${stagnation.bars} 根K线未达单股浮动条件即按收盘价平仓。`,
     );
   if (open && !live) {
-    notes.push("价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓");
+    notes.push(
+      config.lastSessionOpen
+        ? "当前交易日尚未收盘：最后一根K线不是收盘价，未平仓腿继续持有，其浮动盈亏已计入做T累计收益"
+        : "价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓",
+    );
   } else if (open) {
     notes.push("当前仍有未平仓腿，实时模拟继续等待下一次报价平仓");
   }

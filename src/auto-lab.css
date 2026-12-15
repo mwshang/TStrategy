@@ -101,6 +101,7 @@
   display: flex;
   gap: 10px;
 }
+.lab-basics,
 .lab-rules {
   display: flex;
   flex-direction: column;
@@ -114,6 +115,65 @@
   font-size: 12px;
   font-weight: 600;
   color: #3c5878;
+}
+.lab-exit-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #dce5f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.lab-window-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lab-window-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lab-window-row input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid #d6e0ed;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #3c4d61;
+}
+.lab-window-row input:focus {
+  outline: none;
+  border-color: #3268cf;
+}
+.lab-window-row > span {
+  font-size: 12px;
+  color: #8795a8;
+}
+.lab-window-row button,
+.lab-add-row {
+  padding: 4px 9px;
+  font-size: 11px;
+  border: 1px solid #d6e0ed;
+  border-radius: 6px;
+  background: #fff;
+  color: #5b6b7c;
+  cursor: pointer;
+}
+.lab-add-row {
+  align-self: flex-start;
+  color: #3268cf;
+  border-color: #b9cdf0;
+  background: #f2f7ff;
+}
+.lab-window-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #8795a8;
 }
 .lab-collapse-toggle {
   display: flex;

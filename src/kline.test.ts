@@ -5,6 +5,7 @@ import {
   isKlinePeriod,
   klinePeriodLabel,
   klineRequestUrls,
+  lastSessionComplete,
   latestSession,
   parseMinuteKline,
   sessionEndIndices,
@@ -47,8 +48,8 @@ describe("K线周期", () => {
     };
     const points = parseMinuteKline(payload, symbol, "5");
     expect(points).toHaveLength(2);
-    expect(points[0]).toMatchObject({ time: "12/14 11:05", price: "1547.23" });
-    expect(points[1]).toMatchObject({ time: "12/14 11:10", price: "1547.55" });
+    expect(points[0]).toMatchObject({ time: "12/14 11:05", price: "1547.23", high: "1549.88", low: "1546" });
+    expect(points[1]).toMatchObject({ time: "12/14 11:10", price: "1547.55", high: "1548.72", low: "1546" });
     expect(Number(points[1].volume)).toBeGreaterThan(Number(points[0].volume));
     expect(points[1].amount).not.toBe("0.00");
   });
@@ -130,7 +131,7 @@ describe("K线周期", () => {
     });
     const points = parseKlinePayload("eastmoney", text, symbol, "15");
     expect(points).toHaveLength(2);
-    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", volume: "100", amount: "102000.00" });
+    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", high: "10.3", low: "10.1", volume: "100", amount: "102000.00" });
     expect(points[1]).toMatchObject({ price: "10.4", volume: "300", amount: "310000.00" });
   });
 
@@ -141,7 +142,7 @@ describe("K线周期", () => {
       '"low":"10.1","close":"10.2","volume":"10000","amount":"102000"}]);';
     const points = parseKlinePayload("sina", text, symbol, "15");
     expect(points).toHaveLength(1);
-    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", volume: "100", amount: "102000.00" });
+    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", high: "10.3", low: "10.1", volume: "100", amount: "102000.00" });
   });
 
   it("生成各源上游地址并按环境排列同源代理", () => {
@@ -262,9 +263,27 @@ describe("K线周期", () => {
       expect(result.window.sessionEnds).toEqual([1]);
       expect(result.window.usedFrom).toContain("12/11");
       expect(result.window.usedTo).toContain("12/14");
+      expect(result.window.lastSessionComplete).toBe(false);
     } finally {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("当日已收盘（末根15:00）才算完整交易日，盘中数据视为未收盘", () => {
+    const intraday = [
+      { time: "12/14 09:45", price: "10" },
+      { time: "12/14 10:00", price: "10.1" },
+      { time: "12/14 10:15", price: "10.2" },
+    ];
+    expect(lastSessionComplete(intraday, "15")).toBe(false);
+    expect(lastSessionComplete([{ time: "12/14", price: "10" }], "day")).toBe(true);
+    const times = [
+      "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30",
+      "13:15", "13:30", "13:45", "14:00", "14:15", "14:30", "14:45", "15:00",
+    ];
+    const full = times.map((t) => ({ time: `12/14 ${t}`, price: "10" }));
+    expect(full).toHaveLength(16);
+    expect(lastSessionComplete(full, "15")).toBe(true);
   });
 });

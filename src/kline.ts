@@ -1,5 +1,6 @@
 import type { PricePoint } from "./sim/autoT";
 import {
+  KLINE_PERIODS,
   KLINE_SOURCES,
   klineSourceLabel,
   klineUpstreamUrl,
@@ -50,6 +51,24 @@ export function sessionEndIndices(points: PricePoint[]): number[] {
     ends.push(cursor - 1);
   }
   return ends;
+}
+
+/**
+ * Whether the latest trading day has been fully traded through the close.
+ * An in-progress session (e.g. data fetched at 10:45) must not be treated as
+ * a closing bar, otherwise an open 做T leg gets force-closed too early.
+ */
+export function lastSessionComplete(points: PricePoint[], period: KlinePeriod): boolean {
+  if (period === "day" || !points.length) return true;
+  const ends = sessionEndIndices(points);
+  const start = ends.length > 1 ? ends[ends.length - 2] + 1 : 0;
+  const bars = points.slice(start);
+  const hhmm = (bars[bars.length - 1]?.time ?? "").slice(-5);
+  // A-share closing auction runs 14:57–15:00; bars at 15:00 (or the last
+  // minute bars) mean the session has ended.
+  if (hhmm >= "14:55" && hhmm <= "15:00") return true;
+  const expected = KLINE_PERIODS.find((p) => p.value === period)?.barsPerDay ?? 0;
+  return expected > 0 && bars.length >= expected;
 }
 
 /**
@@ -123,6 +142,8 @@ export interface KlineWindow {
   sessionEnds: number[];
   /** Previous session's last bar, used as the seed for bar 1. */
   seedTime?: string;
+  /** False when the latest session is still trading (no 15:00 close yet). */
+  lastSessionComplete: boolean;
 }
 
 export interface KlineFetchOptions {
@@ -169,6 +190,7 @@ export async function fetchKlineWithSource(
           usedTo: "—",
           usedSessions: 1,
           sessionEnds: [],
+          lastSessionComplete: lastSessionComplete(points, period),
         };
         if (options.allSessions) {
           range.usedBars = points.length;

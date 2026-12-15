@@ -11,6 +11,18 @@ export interface AutoTradeSettings {
   volumeMultiple: string;
   ruleDeviation: string;
   deviation: string;
+  /** Legacy single entry window (HH:MM, inclusive). */
+  ruleTime: string;
+  timeFrom: string;
+  timeTo: string;
+  /** Multiple entry windows, "HH:MM~HH:MM;..." ("~-" means to session close). */
+  entryWindows: string;
+  /** Scheduled force-close windows, same encoding; empty by default. */
+  exitWindows: string;
+  /** Profit-protection exit rule. */
+  ruleStagnation: string;
+  stagnationStartBar: string;
+  stagnationBars: string;
   /** Per-share price move in percent required to close a T leg, e.g. "1.5". */
   movePercent: string;
   maxCycles: string;
@@ -37,6 +49,14 @@ export function autoTradeDefaults(firstId = "sh510300"): AutoTradeSettings {
     volumeMultiple: "3",
     ruleDeviation: "0",
     deviation: "0.5",
+    ruleTime: "0",
+    timeFrom: "09:38",
+    timeTo: "15:00",
+    entryWindows: "",
+    exitWindows: "",
+    ruleStagnation: "0",
+    stagnationStartBar: "1",
+    stagnationBars: "3",
     movePercent: "1.5",
     maxCycles: "0",
     maxHoldBars: "0",
@@ -61,7 +81,7 @@ export function loadAutoTradeSettings(): AutoTradeSettings {
     // Legacy absolute thresholds (minNetProfit / perShareMove in yuan) cannot be
     // converted to a percent without a reference price, so the 1.5% default
     // stays in place when no movePercent has been saved yet.
-    for (const key of ["ruleChange", "ruleVolume", "ruleDeviation"] as const) {
+    for (const key of ["ruleChange", "ruleVolume", "ruleDeviation", "ruleTime", "ruleStagnation"] as const) {
       next[key] = next[key] === "1" ? "1" : "0";
     }
     if (["both", "forward", "reverse"].includes(next.direction))
@@ -92,6 +112,18 @@ export interface PeriodParams {
   volumeMultiple: string;
   ruleDeviation: string;
   deviation: string;
+  /** Legacy single entry window (HH:MM, inclusive). */
+  ruleTime: string;
+  timeFrom: string;
+  timeTo: string;
+  /** Multiple entry windows, "HH:MM~HH:MM;..." ("~-" means to session close). */
+  entryWindows: string;
+  /** Scheduled force-close windows, same encoding; empty by default. */
+  exitWindows: string;
+  /** Profit-protection exit rule. */
+  ruleStagnation: string;
+  stagnationStartBar: string;
+  stagnationBars: string;
   /** Per-share price move in percent required to close a T leg, e.g. "1.5". */
   movePercent: string;
   maxCycles: string;
@@ -109,6 +141,12 @@ export function scopeKey(securityId: string, period: string): string {
   return `${securityId}|${period}`;
 }
 
+/** Fields added after the first scoped-param format; old saves keep defaults. */
+const OPTIONAL_FIELDS = new Set<keyof PeriodParams>([
+  "ruleTime", "timeFrom", "timeTo",
+  "entryWindows", "exitWindows", "ruleStagnation", "stagnationStartBar", "stagnationBars",
+]);
+
 /** Parse and validate a stored params map (keys are scope or legacy period keys). */
 function parseParamsMap(raw: string): Record<string, PeriodParams> {
   const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -123,6 +161,7 @@ function parseParamsMap(raw: string): Record<string, PeriodParams> {
     for (const field of Object.keys(template) as (keyof PeriodParams)[]) {
       const v = candidate[field];
       if (typeof v !== "string") {
+        if (OPTIONAL_FIELDS.has(field)) continue;
         valid = false;
         break;
       }
@@ -210,6 +249,14 @@ export function periodParamsFrom(settings: AutoTradeSettings): PeriodParams {
     volumeMultiple: settings.volumeMultiple,
     ruleDeviation: settings.ruleDeviation,
     deviation: settings.deviation,
+    ruleTime: settings.ruleTime,
+    timeFrom: settings.timeFrom,
+    timeTo: settings.timeTo,
+    entryWindows: settings.entryWindows,
+    exitWindows: settings.exitWindows,
+    ruleStagnation: settings.ruleStagnation,
+    stagnationStartBar: settings.stagnationStartBar,
+    stagnationBars: settings.stagnationBars,
     movePercent: settings.movePercent,
     maxCycles: settings.maxCycles,
     maxHoldBars: settings.maxHoldBars,
@@ -230,6 +277,14 @@ export function applyPeriodParams(
   settings.volumeMultiple = params.volumeMultiple;
   settings.ruleDeviation = params.ruleDeviation;
   settings.deviation = params.deviation;
+  settings.ruleTime = params.ruleTime;
+  settings.timeFrom = params.timeFrom;
+  settings.timeTo = params.timeTo;
+  settings.entryWindows = params.entryWindows;
+  settings.exitWindows = params.exitWindows;
+  settings.ruleStagnation = params.ruleStagnation;
+  settings.stagnationStartBar = params.stagnationStartBar;
+  settings.stagnationBars = params.stagnationBars;
   settings.movePercent = params.movePercent;
   settings.maxCycles = params.maxCycles;
   settings.maxHoldBars = params.maxHoldBars;

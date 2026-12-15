@@ -28,10 +28,14 @@ import {
 import {
   runAutoT,
   demoPoints,
+  parseTimeWindows,
+  encodeTimeWindows,
+  timeWindowLabel,
   type AutoTConfig,
   type AutoTResult,
   type PricePoint,
   type EquityPoint,
+  type TimeWindowText,
 } from "./sim/autoT";
 import type { ChartData } from "./sim/chart";
 import type { Quote } from "./quotes";
@@ -51,7 +55,9 @@ const status = ref("选择证券与参数后运行回测");
 const error = ref("");
 const result = ref<AutoTResult | null>(null);
 const chartLoading = ref(false);
+const showBasics = ref(false);
 const showRules = ref(false);
+const showExitRules = ref(false);
 const showDemoParams = ref(false);
 const showSignals = ref(true);
 const seed = ref<{ price: string; volume?: string } | undefined>(undefined);
@@ -92,6 +98,9 @@ const config = computed<AutoTConfig | null>(() => {
       volume: settings.ruleVolume === "1",
       volumeMultiple: settings.volumeMultiple,
       deviation: settings.ruleDeviation === "1",
+      time: settings.ruleTime === "1",
+      timeFrom: settings.timeFrom,
+      timeTo: settings.timeTo,
     },
     deviation: settings.deviation,
     movePercent: settings.movePercent,
@@ -100,6 +109,14 @@ const config = computed<AutoTConfig | null>(() => {
     forceCloseAtEnd: mode.value === "backtest",
     seed: seed.value,
     sessionEnds: sessionEnds.value,
+    lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
+    entryWindows: settings.entryWindows,
+    exitWindows: settings.exitWindows,
+    stagnation: {
+      enabled: settings.ruleStagnation === "1",
+      startBar: Number(settings.stagnationStartBar) || 1,
+      bars: Number(settings.stagnationBars) || 3,
+    },
   };
 });
 
@@ -126,10 +143,21 @@ const activeRuleLabels = computed(() => {
   if (settings.ruleChange === "1") labels.push("涨跌幅");
   if (settings.ruleVolume === "1") labels.push("量倍数");
   if (settings.ruleDeviation === "1") labels.push("均价线偏离");
+  if (settings.ruleTime === "1")
+    labels.push(`时间段 ${entryWindowLabels.value.join(",") || `${settings.timeFrom}–${settings.timeTo}`}`);
   return labels;
 });
 const rulesSummary = computed(() =>
   activeRuleLabels.value.length ? activeRuleLabels.value.join(" + ") : "未启用",
+);
+const directionLabel = computed(() =>
+  settings.direction === "both" ? "双向" : settings.direction === "forward" ? "仅正T" : "仅反T",
+);
+const basicsSummary = computed(
+  () => `${klinePeriodLabel(period.value)} · ${directionLabel.value} · 浮度 ${settings.movePercent}%`,
+);
+const sourceLabel = computed(() =>
+  source.value === "demo" ? "演示序列" : source.value === "chart" ? "当日分时" : "真实K线",
 );
 
 // 启动时按「当前证券 + 当前周期」载入专属参数；没有则用全局值作种子。
@@ -140,6 +168,53 @@ if (initialScopeParams) applyPeriodParams(settings, initialScopeParams);
 let applyingScope = false;
 const defaultParams = () => periodParamsFrom(autoTradeDefaults());
 const currentScope = () => `${settings.securityId} · ${klinePeriodLabel(period.value)}`;
+
+/** Editable rows for the two window lists; persisted as flat strings in settings. */
+const entryRows = ref<TimeWindowText[]>([]);
+const exitRows = ref<TimeWindowText[]>([]);
+const asRows = (text: string): TimeWindowText[] =>
+  parseTimeWindows(text).map((w) => ({ from: w.from, to: w.to }));
+function syncWindowRows() {
+  entryRows.value = asRows(settings.entryWindows);
+  if (settings.ruleTime === "1" && !entryRows.value.length)
+    entryRows.value = [{ from: "09:38", to: "-" }];
+  exitRows.value = asRows(settings.exitWindows);
+}
+syncWindowRows();
+watch(entryRows, (rows) => { settings.entryWindows = encodeTimeWindows(rows); }, { deep: true });
+watch(exitRows, (rows) => { settings.exitWindows = encodeTimeWindows(rows); }, { deep: true });
+watch(() => settings.ruleTime, (on) => {
+  if (on === "1" && !entryRows.value.length) entryRows.value = [{ from: "09:38", to: "-" }];
+});
+
+type RuleSwitch =
+  | "ruleChange" | "ruleVolume" | "ruleDeviation" | "ruleTime" | "ruleStagnation";
+/**
+ * 规则勾选框统一由 label 的 click 驱动，input 不再监听 change：
+ * 部分嵌入式预览点 <label> 只派发 click、不派发 input 的 change；
+ * 而点 input 时又可能同时派发 click 和 change，两套处理器会互相抵消，
+ * 表现为「点击后勾不上 / 取消不掉」。prevent 还会阻止 label 转发第二次 click。
+ */
+function toggleRule(key: RuleSwitch) {
+  settings[key] = settings[key] === "1" ? "0" : "1";
+}
+function addWindow(kind: "entry" | "exit") {
+  const rows = kind === "entry" ? entryRows.value : exitRows.value;
+  rows.push({ from: kind === "entry" ? "09:38" : "14:45", to: "-" });
+}
+function removeWindow(kind: "entry" | "exit", index: number) {
+  const rows = kind === "entry" ? entryRows.value : exitRows.value;
+  rows.splice(index, 1);
+}
+const entryWindowLabels = computed(() => entryRows.value.map(timeWindowLabel));
+const exitWindowLabels = computed(() => exitRows.value.map(timeWindowLabel));
+const exitRulesSummary = computed(() => {
+  const parts: string[] = [];
+  if (exitWindowLabels.value.length) parts.push(`平仓时间 ${exitWindowLabels.value.join(",")}`);
+  if (settings.ruleStagnation === "1")
+    parts.push(`盈利回落 第${settings.stagnationStartBar}根起/${settings.stagnationBars}根`);
+  return parts.join(" + ") || "无";
+});
 
 watch(
   settings,
@@ -166,6 +241,7 @@ function onPeriodChange(next: KlinePeriod) {
   saveActivePeriod(next);
   const saved = loadScopeParams(settings.securityId, next);
   if (saved) applyPeriodParams(settings, saved);
+  syncWindowRows();
   applyingScope = false;
   saveAutoTradeSettings(settings);
   saveScopeParams(settings.securityId, next, periodParamsFrom(settings));
@@ -185,6 +261,7 @@ function onSecurityChange(next: string) {
   const saved = loadScopeParams(next, period.value);
   // 新证券没有专属参数时用全局默认值，避免把上一只证券的仓位/阈值带过来。
   applyPeriodParams(settings, saved ?? defaultParams());
+  syncWindowRows();
   applyingScope = false;
   saveAutoTradeSettings(settings);
   saveScopeParams(next, period.value, periodParamsFrom(settings));
@@ -257,9 +334,12 @@ function fetchDemoPoints(): PricePoint[] {
     const last = slice[slice.length - 1];
     const volume = slice.reduce((sum, p) => sum + Number(p.volume ?? 0), 0);
     const amount = slice.reduce((sum, p) => sum + Number(p.amount ?? 0), 0);
+    const prices = slice.map((p) => Number(p.price));
     aggregate.push({
       time: last.time,
       price: last.price,
+      high: Decimal.max(...prices).toFixed(2),
+      low: Decimal.min(...prices).toFixed(2),
       volume: String(volume),
       amount: amount ? amount.toFixed(2) : undefined,
     });
@@ -319,11 +399,18 @@ async function runBacktest() {
   try {
     const { points, label, seed: barSeed, sessionEnds: breaks } = await resolvePoints();
     result.value = runAutoT(
-      { ...config.value, seed: barSeed, sessionEnds: breaks },
+      {
+        ...config.value,
+        seed: barSeed,
+        sessionEnds: breaks,
+        lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
+      },
       points,
     );
     const days = result.value.summary.sessions;
-    status.value = `回测完成 · ${label} · ${points.length} 个采样点 · ${days} 个交易日`;
+    status.value =
+      `回测完成 · ${label} · ${points.length} 个采样点 · ${days} 个交易日` +
+      (dataWindow.value && !dataWindow.value.lastSessionComplete ? " · 当日未收盘，未平仓腿继续持有" : "");
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
     status.value = "回测未执行";
@@ -435,6 +522,11 @@ const effectiveParams = computed(() => {
   if (s.ruleChange === "1") on.push(`涨跌幅 ${s.changeThreshold}%`);
   if (s.ruleVolume === "1") on.push(`量倍数 ${s.volumeMultiple}倍`);
   if (s.ruleDeviation === "1") on.push(`均价线偏离 ${s.deviation}%`);
+  if (s.ruleTime === "1")
+    on.push(`时间段 ${entryWindowLabels.value.join(",") || `${s.timeFrom}–${s.timeTo}`}`);
+  if (exitWindowLabels.value.length) on.push(`平仓时间[${exitWindowLabels.value.join(",")}]`);
+  if (s.ruleStagnation === "1")
+    on.push(`盈利回落(第${s.stagnationStartBar}根起/连续${s.stagnationBars}根)`);
   return `${currentScope()} · ${s.direction === "both" ? "双向" : s.direction === "forward" ? "仅正T" : "仅反T"} · 规则[${on.join(" + ") || "无"}] · 平仓浮度 ${s.movePercent}% · 最多${s.maxCycles === "0" ? "不限" : s.maxCycles + "次"} · 每次T ${s.quantity} / 可做T ${s.tradableQuantity}`;
 });
 
@@ -502,48 +594,78 @@ const geometry = computed(() =>
           </select>
         </label>
 
-        <label class="lab-field">
-          <span>K线周期（切换时自动保存/载入专属参数）</span>
-          <select :value="period" @change="onPeriodChange(($event.target as HTMLSelectElement).value as KlinePeriod)">
-            <option v-for="p in KLINE_PERIODS" :key="p.value" :value="p.value">
-              {{ p.label }}
-            </option>
-          </select>
-        </label>
-
-        <div class="lab-quick">
-          <button @click="useAccountPosition">带入账本持仓</button>
-          <button @click="useQuotePrice">带入最新价</button>
-        </div>
-
-        <div class="lab-field-row">
+        <button
+          class="lab-collapse-toggle"
+          :aria-expanded="showBasics"
+          @click="showBasics = !showBasics"
+        >
+          <span class="lab-collapse-arrow">{{ showBasics ? "▾" : "▸" }}</span>
+          <span>交易基础设置</span>
+          <span class="lab-collapse-tag">{{ basicsSummary }}</span>
+        </button>
+        <div v-show="showBasics" class="lab-basics">
           <label class="lab-field">
-            <span>底仓数量（不做T）</span>
-            <input v-model="settings.baseQuantity" inputmode="numeric" />
+            <span>K线周期（切换时自动保存/载入专属参数）</span>
+            <select :value="period" @change="onPeriodChange(($event.target as HTMLSelectElement).value as KlinePeriod)">
+              <option v-for="p in KLINE_PERIODS" :key="p.value" :value="p.value">
+                {{ p.label }}
+              </option>
+            </select>
           </label>
+
+          <div class="lab-quick">
+            <button @click="useAccountPosition">带入账本持仓</button>
+            <button @click="useQuotePrice">带入最新价</button>
+          </div>
+
+          <div class="lab-field-row">
+            <label class="lab-field">
+              <span>底仓数量（不做T）</span>
+              <input v-model="settings.baseQuantity" inputmode="numeric" />
+            </label>
+            <label class="lab-field">
+              <span>可做T数量</span>
+              <input v-model="settings.tradableQuantity" inputmode="numeric" />
+            </label>
+          </div>
           <label class="lab-field">
-            <span>可做T数量</span>
-            <input v-model="settings.tradableQuantity" inputmode="numeric" />
+            <span>每次T数量（不超过可做T数量）</span>
+            <input v-model="settings.quantity" inputmode="numeric" />
           </label>
+
+          <label class="lab-field">
+            <span>可用现金（元）</span>
+            <input v-model="settings.cash" inputmode="decimal" />
+          </label>
+
+          <label class="lab-field">
+            <span>做T方向</span>
+            <select v-model="settings.direction">
+              <option value="both">双向（正T + 反T）</option>
+              <option value="forward">仅正T（先买后卖）</option>
+              <option value="reverse">仅反T（先卖后买）</option>
+            </select>
+          </label>
+
+          <label class="lab-field">
+            <span>单股涨跌浮度（%）</span>
+            <input v-model="settings.movePercent" inputmode="decimal" />
+            <small class="lab-field-hint">
+              开仓后每股价差达到此百分比即平仓，不按总金额判断：默认 1.5%，100 股在 10 元股价上毛利约 15 元、1000 股约 150 元，数量越多盈利越大；费用会单独列出并从净收益扣除。真实K线会按该K线的最高/最低价判定，盘中触及目标价即成交，不要求收盘价达标。
+            </small>
+          </label>
+
+          <div class="lab-field-row">
+            <label class="lab-field">
+              <span>最多次数（0不限）</span>
+              <input v-model="settings.maxCycles" inputmode="numeric" />
+            </label>
+            <label class="lab-field">
+              <span>时间止损（分钟）</span>
+              <input v-model="settings.maxHoldBars" inputmode="numeric" />
+            </label>
+          </div>
         </div>
-        <label class="lab-field">
-          <span>每次T数量（不超过可做T数量）</span>
-          <input v-model="settings.quantity" inputmode="numeric" />
-        </label>
-
-        <label class="lab-field">
-          <span>可用现金（元）</span>
-          <input v-model="settings.cash" inputmode="decimal" />
-        </label>
-
-        <label class="lab-field">
-          <span>做T方向</span>
-          <select v-model="settings.direction">
-            <option value="both">双向（正T + 反T）</option>
-            <option value="forward">仅正T（先买后卖）</option>
-            <option value="reverse">仅反T（先卖后买）</option>
-          </select>
-        </label>
 
         <button
           class="lab-collapse-toggle"
@@ -558,70 +680,104 @@ const geometry = computed(() =>
         </button>
         <div v-show="showRules" class="lab-rules">
           <div class="lab-rules-title">勾选的规则需同时满足</div>
-          <label class="lab-check">
-            <input type="checkbox" v-model="settings.ruleChange" true-value="1" false-value="0" />
+          <label class="lab-check" @click.prevent="toggleRule('ruleChange')">
+            <input type="checkbox" :checked="settings.ruleChange === '1'" />
             <span>单根K线涨跌幅（涨+卖出 / 跌-买入）</span>
           </label>
           <label class="lab-field lab-field-inline">
             <span>涨跌幅阈值 %</span>
             <input v-model="settings.changeThreshold" inputmode="decimal" :disabled="settings.ruleChange !== '1'" />
           </label>
-          <label class="lab-check">
-            <input type="checkbox" v-model="settings.ruleVolume" true-value="1" false-value="0" />
+          <label class="lab-check" @click.prevent="toggleRule('ruleVolume')">
+            <input type="checkbox" :checked="settings.ruleVolume === '1'" />
             <span>成交量较上一根放大</span>
           </label>
           <label class="lab-field lab-field-inline">
             <span>放大倍数（默认3）</span>
             <input v-model="settings.volumeMultiple" inputmode="decimal" :disabled="settings.ruleVolume !== '1'" />
           </label>
-          <label class="lab-check">
-            <input type="checkbox" v-model="settings.ruleDeviation" true-value="1" false-value="0" />
+          <label class="lab-check" @click.prevent="toggleRule('ruleDeviation')">
+            <input type="checkbox" :checked="settings.ruleDeviation === '1'" />
             <span>均价线偏离（原有规则）</span>
           </label>
           <label class="lab-field lab-field-inline">
             <span>偏离 %</span>
             <input v-model="settings.deviation" inputmode="decimal" :disabled="settings.ruleDeviation !== '1'" />
           </label>
+          <label class="lab-check" @click.prevent="toggleRule('ruleTime')">
+            <input type="checkbox" :checked="settings.ruleTime === '1'" />
+            <span>开仓时间段（可添加多个；结束留空或 - 表示到收盘）</span>
+          </label>
+          <div v-show="settings.ruleTime === '1'" class="lab-window-rows">
+            <div v-for="(row, i) in entryRows" :key="`e${i}`" class="lab-window-row">
+              <input v-model="row.from" inputmode="text" placeholder="09:38" />
+              <span>→</span>
+              <input v-model="row.to" inputmode="text" placeholder="15:00 或 -" />
+              <button @click="removeWindow('entry', i)">删除</button>
+            </div>
+            <button class="lab-add-row" @click="addWindow('entry')">+ 添加开仓时间段</button>
+            <p class="lab-window-hint">勾选框控制该规则是否启用；时间段按「证券 + K线周期」独立保存，切换证券会载入该证券自己的时间段。</p>
+          </div>
         </div>
 
-        <label class="lab-field">
-          <span>单股涨跌浮度（%）</span>
-          <input v-model="settings.movePercent" inputmode="decimal" />
-          <small class="lab-field-hint">
-            开仓后每股价差达到此百分比即平仓，不按总金额判断：默认 1.5%，100 股在 10 元股价上毛利约 15 元、1000 股约 150 元，数量越多盈利越大；费用会单独列出并从净收益扣除。
-          </small>
-        </label>
-
-        <div class="lab-field-row">
-          <label class="lab-field">
-            <span>最多次数（0不限）</span>
-            <input v-model="settings.maxCycles" inputmode="numeric" />
+        <button
+          class="lab-collapse-toggle"
+          :aria-expanded="showExitRules"
+          @click="showExitRules = !showExitRules"
+        >
+          <span class="lab-collapse-arrow">{{ showExitRules ? "▾" : "▸" }}</span>
+          <span>平仓规则与平仓时间</span>
+          <span class="lab-collapse-tag" :class="{ off: !exitWindowLabels.length && settings.ruleStagnation !== '1' }">
+            {{ exitRulesSummary }}
+          </span>
+        </button>
+        <div v-show="showExitRules" class="lab-exit-rules">
+          <div class="lab-rules-title">平仓时间（默认不添加；结束留空或 - 表示到收盘）</div>
+          <div class="lab-window-rows">
+            <div v-for="(row, i) in exitRows" :key="`x${i}`" class="lab-window-row">
+              <input v-model="row.from" inputmode="text" placeholder="14:45" />
+              <span>→</span>
+              <input v-model="row.to" inputmode="text" placeholder="15:00 或 -" />
+              <button @click="removeWindow('exit', i)">删除</button>
+            </div>
+            <button class="lab-add-row" @click="addWindow('exit')">+ 添加平仓时间</button>
+          </div>
+          <p class="lab-window-hint">未平仓腿进入该时段时按当前K线收盘价强制平仓；已有涨跌幅度触价优先。</p>
+          <label class="lab-check" @click.prevent="toggleRule('ruleStagnation')">
+            <input type="checkbox" :checked="settings.ruleStagnation === '1'" />
+            <span>盈利回落平仓：开仓后盘中出现过优于开仓价的价格，连续 X 根未达单股浮度即平仓</span>
           </label>
-          <label class="lab-field">
-            <span>时间止损（分钟）</span>
-            <input v-model="settings.maxHoldBars" inputmode="numeric" />
-          </label>
+          <div class="lab-field-row">
+            <label class="lab-field lab-field-inline">
+              <span>从第 N 根开始（默认1）</span>
+              <input v-model="settings.stagnationStartBar" inputmode="numeric" :disabled="settings.ruleStagnation !== '1'" />
+            </label>
+            <label class="lab-field lab-field-inline">
+              <span>连续 X 根（默认3）</span>
+              <input v-model="settings.stagnationBars" inputmode="numeric" :disabled="settings.ruleStagnation !== '1'" />
+            </label>
+          </div>
         </div>
 
         <template v-if="mode === 'backtest'">
-          <label class="lab-field">
-            <span>数据来源</span>
-            <select v-model="source">
-              <option value="kline">真实K线（多源自动回退）</option>
-              <option value="chart">当日分时（仅1分钟，需桌面版）</option>
-              <option value="demo">演示序列（可复现，非真实行情）</option>
-            </select>
-          </label>
           <button
             class="lab-collapse-toggle"
             :aria-expanded="showDemoParams"
             @click="showDemoParams = !showDemoParams"
           >
             <span class="lab-collapse-arrow">{{ showDemoParams ? "▾" : "▸" }}</span>
-            <span>设置数据源参数</span>
-            <span class="lab-collapse-tag">仅演示序列</span>
+            <span>设置数据源</span>
+            <span class="lab-collapse-tag">{{ sourceLabel }}</span>
           </button>
           <div v-show="showDemoParams" class="lab-source-params">
+            <label class="lab-field">
+              <span>数据来源</span>
+              <select v-model="source">
+                <option value="kline">真实K线（多源自动回退）</option>
+                <option value="chart">当日分时（仅1分钟，需桌面版）</option>
+                <option value="demo">演示序列（可复现，非真实行情）</option>
+              </select>
+            </label>
             <div class="lab-field-row">
               <label class="lab-field">
                 <span>采样点数</span>
@@ -667,7 +823,7 @@ const geometry = computed(() =>
         <p v-if="error" class="lab-error">{{ error }}</p>
         <p class="lab-status">{{ status }}</p>
         <p class="lab-hint">
-          底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。下方仓位、方向、触发规则、阈值、次数等策略参数按「证券代码 + K线周期」分别保存并自动载入，切换证券或周期不会互相覆盖；新证券无存档时载入默认参数。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
+          底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。下方仓位、方向、触发规则、时间段、平仓规则、阈值、次数等策略参数按「证券代码 + K线周期」分别保存并自动载入，切换证券或周期不会互相覆盖；新证券无存档时载入默认参数。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
         </p>
       </aside>
 
@@ -724,7 +880,7 @@ const geometry = computed(() =>
             <div v-if="dataWindow.seedTime"><span>前收种子</span><b class="mono">{{ dataWindow.seedTime }}</b></div>
           </div>
           <p class="lab-footnote">
-            数据源一次取回最近约 320 根K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：当日末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。
+            数据源一次取回最近约 320 根K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：已收盘交易日的末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。<strong v-if="!dataWindow.lastSessionComplete">最新交易日尚未收盘（末根 {{ dataWindow.usedTo }}），该日不强制平仓，未平仓腿按最新价计入浮动盈亏。</strong>
           </p>
         </div>
 
@@ -740,14 +896,15 @@ const geometry = computed(() =>
             <table class="lab-signal-table">
               <thead>
                 <tr>
-                  <th>时间</th><th>收盘</th><th>均价线</th><th>涨跌幅</th><th>量倍数</th>
+                  <th>时间</th><th>收盘</th><th>最高/最低</th><th>均价线</th><th>涨跌幅</th><th>量倍数</th>
                   <th>规则判定</th><th>结果</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="d in signalRows" :key="d.index" :class="{ hit: !!d.action }">
+                <tr v-for="d in signalRows" :key="d.index" :class="{ hit: !!d.action || !!d.closed }">
                   <td class="mono">{{ d.time }}</td>
                   <td class="mono">{{ d.price }}</td>
+                  <td class="mono">{{ d.high ?? "—" }} / {{ d.low ?? "—" }}</td>
                   <td class="mono">{{ fmt(d.avg, 3) }}</td>
                   <td class="mono">{{ d.changePct === null ? "—" : d.changePct + "%" }}<small>{{ d.changeBase }}</small></td>
                   <td class="mono">{{ d.volumeTimes === null ? "—" : d.volumeTimes + "×" }}<small>{{ d.volumeBase }}</small></td>
@@ -762,7 +919,7 @@ const geometry = computed(() =>
             </table>
           </div>
           <p class="lab-footnote">
-            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较；勾选多条规则时须在同一根上同时满足。涨跌幅与量倍数只决定<strong>开仓</strong>，单股涨跌浮度决定<strong>平仓</strong>。当日末根不允许开新仓。
+            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较；勾选多条规则时须在同一根上同时满足。涨跌幅与量倍数只决定<strong>开仓</strong>，单股涨跌浮度决定<strong>平仓</strong>：真实K线带最高/最低价，K线内触及目标价即按目标价平仓（「盘中最高/目标 ✓」），不必等收盘价达标；开仓当根不做盘中判定。已收盘交易日的末根不允许开新仓；当日未收盘时不强制平仓；启用「开仓时间段」后还需落在任一时段内（结束为空或 - 即到收盘）。平仓时间到点按收盘价强平；「盈利回落平仓」在盘中出现过盈利价后连续 X 根未达浮度时平仓，两者都不影响涨跌幅度触价优先。
           </p>
         </div>
 

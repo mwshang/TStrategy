@@ -3,6 +3,7 @@ import {
   applyPeriodParams,
   autoTradeDefaults,
   loadActivePeriod,
+  loadAutoTradeSettings,
   loadScopeParams,
   periodParamsFrom,
   saveActivePeriod,
@@ -113,5 +114,71 @@ describe("按证券 + 周期隔离的做T参数", () => {
     fresh.deviation = "0.4";
     saveScopeParams("sh600975", "5", fresh);
     expect(loadScopeParams("sh600975", "5")?.deviation).toBe("0.4");
+  });
+
+  it("开仓时间段参数按作用域保存，旧存档缺字段时用默认值补齐", () => {
+    const p = periodParamsFrom(autoTradeDefaults());
+    expect(p.ruleTime).toBe("0");
+    expect(p.timeFrom).toBe("09:38");
+    expect(p.timeTo).toBe("15:00");
+    p.ruleTime = "1";
+    p.timeFrom = "09:45";
+    p.timeTo = "14:30";
+    saveScopeParams("sh600975", "15", p);
+    const saved = loadScopeParams("sh600975", "15");
+    expect(saved?.ruleTime).toBe("1");
+    expect(saved?.timeFrom).toBe("09:45");
+    expect(saved?.timeTo).toBe("14:30");
+
+    // 旧版存档没有这三个字段，仍应可读并补上默认值。
+    const old = JSON.parse(
+      localStorage.getItem("t-calculator.autotrade.scopes.v1") ?? "{}",
+    );
+    delete old["sh600975|15"].ruleTime;
+    delete old["sh600975|15"].timeFrom;
+    delete old["sh600975|15"].timeTo;
+    localStorage.setItem("t-calculator.autotrade.scopes.v1", JSON.stringify(old));
+    const migrated = loadScopeParams("sh600975", "15");
+    expect(migrated?.deviation).toBe(p.deviation);
+    expect(migrated?.ruleTime).toBe("0");
+    expect(migrated?.timeFrom).toBe("09:38");
+    expect(migrated?.timeTo).toBe("15:00");
+    expect(migrated?.entryWindows).toBe("");
+    expect(migrated?.exitWindows).toBe("");
+    expect(migrated?.ruleStagnation).toBe("0");
+    expect(migrated?.stagnationStartBar).toBe("1");
+    expect(migrated?.stagnationBars).toBe("3");
+  });
+
+  it("多时间段与盈利回落参数按作用域保存", () => {
+    const p = periodParamsFrom(autoTradeDefaults());
+    p.entryWindows = "09:38~-;13:30~14:00";
+    p.exitWindows = "14:45~-";
+    p.ruleStagnation = "1";
+    p.stagnationStartBar = "2";
+    p.stagnationBars = "4";
+    saveScopeParams("sh600975", "15", p);
+    const saved = loadScopeParams("sh600975", "15");
+    expect(saved?.entryWindows).toBe("09:38~-;13:30~14:00");
+    expect(saved?.exitWindows).toBe("14:45~-");
+    expect(saved?.ruleStagnation).toBe("1");
+    expect(saved?.stagnationStartBar).toBe("2");
+    expect(saved?.stagnationBars).toBe("4");
+    expect(loadScopeParams("sh600975", "5")?.exitWindows).toBeUndefined();
+
+    const s = autoTradeDefaults();
+    applyPeriodParams(s, saved!);
+    expect(s.exitWindows).toBe("14:45~-");
+    expect(s.stagnationBars).toBe("4");
+  });
+
+  it("全局设置的 ruleStagnation 归一化且新字段有默认值", () => {
+    expect(autoTradeDefaults().exitWindows).toBe("");
+    expect(autoTradeDefaults().stagnationBars).toBe("3");
+    localStorage.setItem(
+      "t-calculator.autotrade.v1",
+      JSON.stringify({ ...autoTradeDefaults(), ruleStagnation: "yes" }),
+    );
+    expect(loadAutoTradeSettings().ruleStagnation).toBe("0");
   });
 });

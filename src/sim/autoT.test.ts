@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import Decimal from "decimal.js";
-import { averageLine, demoPoints, runAutoT, type AutoTConfig, type PricePoint } from "./autoT";
+import { averageLine, demoPoints, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type PricePoint } from "./autoT";
 import { calculateRoundTrip, type FeeProfile } from "../core/calculator";
 
 const fees: FeeProfile = {
@@ -367,6 +367,252 @@ describe("首根种子与成交量口径回归", () => {
   });
 });
 
+describe("开仓时间段规则", () => {
+  const bars: PricePoint[] = [
+    { time: "12/14 09:35", price: "10" },
+    { time: "12/14 09:38", price: "9.7" },
+    { time: "12/14 09:45", price: "9.6" },
+    { time: "12/14 15:00", price: "9.8" },
+  ];
+  const timed = (timeFrom: string, timeTo: string) => ({
+    change: true,
+    changeThreshold: "2",
+    volume: false,
+    volumeMultiple: "0",
+    deviation: false,
+    time: true,
+    timeFrom,
+    timeTo,
+  });
+
+  it("起始与结束端点都包含，时段内的跌幅信号可开仓", () => {
+    const r = runAutoT(
+      cfg({ direction: "forward", rules: timed("09:38", "09:38"), movePercent: "50" }),
+      bars,
+    );
+    expect(r.trades[0].time).toBe("12/14 09:38");
+    expect(r.cycles).toHaveLength(1);
+    expect(r.diagnostics[1].action).toBe("正T买入");
+    expect(r.diagnostics[1].detail).toContain("时段 09:38–09:38 ✓");
+    expect(r.notes.some((n) => n.includes("开仓时间段 09:38–09:38"))).toBe(true);
+  });
+
+  it("时段外不触发开仓，诊断显示具体拦截原因", () => {
+    const r = runAutoT(
+      cfg({ direction: "forward", rules: timed("09:40", "15:00"), movePercent: "50" }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(0);
+    expect(r.diagnostics[1].blocked).toBe("不在开仓时间段");
+    expect(r.diagnostics[1].detail).toContain("时段 09:40–15:00 ✗");
+  });
+
+  it("时间格式与先后顺序会被校验", () => {
+    expect(() =>
+      runAutoT(cfg({ rules: timed("9:38", "15:00") }), bars),
+    ).toThrow(/HH:MM/);
+    expect(() =>
+      runAutoT(cfg({ rules: timed("15:00", "09:38") }), bars),
+    ).toThrow(/不能晚于/);
+  });
+});
+
+describe("盘中最高/最低价触发平仓", () => {
+  const forward = () => cfg({ direction: "forward", deviation: "0.5", movePercent: "2" });
+
+  it("收盘价未达标但K线最高价达标时按目标价平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8", high: "9.85", low: "9.75" },
+      { time: "T2", price: "9.85", high: "10.1", low: "9.82" },
+    ];
+    const r = runAutoT(forward(), bars);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0]).toMatchObject({
+      openPrice: "9.8",
+      closeTime: "T2",
+      closePrice: "10.00",
+      closeReason: "达到涨跌幅度（盘中触价）",
+    });
+    expect(Number(r.cycles[0].gross)).toBeGreaterThan(0);
+    expect(r.diagnostics[2].exitDetail).toContain("盘中最高 10.10/目标 10.00 ✓");
+    expect(r.diagnostics[2].high).toBe("10.1");
+    expect(r.notes.some((n) => n.includes("K线内触及"))).toBe(true);
+  });
+
+  it("无最高/最低价时仍按收盘价判定", () => {
+    const r = runAutoT(forward(), points(["10", "9.8", "9.85"]));
+    expect(r.cycles[0].closePrice).toBe("9.85");
+    expect(r.cycles[0].closeReason).toBe("收盘平仓");
+  });
+
+  it("开仓当根的最高/最低价不用于触价判定（避免前视偏差）", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8", high: "10.5", low: "9.7" },
+      { time: "T2", price: "9.85", high: "9.9", low: "9.82" },
+    ];
+    const r = runAutoT(forward(), bars);
+    expect(r.cycles[0].closeTime).toBe("T2");
+    expect(r.cycles[0].closeReason).toBe("收盘平仓");
+  });
+
+  it("反T用K线最低价判定并按目标价回补", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "10.2", high: "10.25", low: "10.1" },
+      { time: "T2", price: "10.15", high: "10.18", low: "9.9" },
+    ];
+    const r = runAutoT(cfg({ direction: "reverse", deviation: "0.5", movePercent: "2" }), bars);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0]).toMatchObject({
+      type: "reverse",
+      closePrice: "9.99",
+      closeReason: "达到涨跌幅度（盘中触价）",
+    });
+    expect(r.diagnostics[2].exitDetail).toContain("盘中最低 9.90/目标 9.99 ✓");
+  });
+
+  it("收盘价已达标时仍按收盘价平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8" },
+      { time: "T2", price: "10.3", high: "10.5", low: "9.8" },
+    ];
+    const r = runAutoT(forward(), bars);
+    expect(r.cycles[0].closePrice).toBe("10.3");
+    expect(r.cycles[0].closeReason).toBe("达到涨跌幅度");
+  });
+});
+
+describe("多开仓/平仓时间段与盈利回落平仓", () => {
+  const changeRules = {
+    change: true,
+    changeThreshold: "0.1",
+    volume: false,
+    volumeMultiple: "0",
+    deviation: false,
+    time: true,
+    timeFrom: "00:00",
+    timeTo: "23:59",
+  };
+
+  it("时间段字符串可往返解析，空或 - 的结束时间显示为收盘", () => {
+    const rows = parseTimeWindows("09:38~-;13:30~14:00");
+    expect(rows).toEqual([
+      { from: "09:38", to: "-" },
+      { from: "13:30", to: "14:00" },
+    ]);
+    expect(encodeTimeWindows(rows)).toBe("09:38~-;13:30~14:00");
+    expect(timeWindowLabel(rows[0])).toBe("09:38–15:00");
+    expect(timeWindowLabel({ from: "13:30", to: "" })).toBe("13:30–15:00");
+  });
+
+  it("可添加多个开仓时间段，任一时段内均可开仓", () => {
+    const bars: PricePoint[] = [
+      { time: "12/15 09:35", price: "10" },
+      { time: "12/15 09:40", price: "9.9" },
+      { time: "12/15 10:15", price: "9.8" },
+      { time: "12/15 13:35", price: "9.7" },
+      { time: "12/15 14:00", price: "9.6" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: changeRules,
+        entryWindows: "09:38~10:00;13:30~-",
+        movePercent: "50",
+        maxHoldBars: 1,
+      }),
+      bars,
+    );
+    expect(r.diagnostics[0].blocked).toBe("不在开仓时间段");
+    expect(r.diagnostics[0].detail).toContain("开仓时段 09:38–10:00,13:30–15:00 ✗");
+    expect(r.diagnostics[1].action).toBe("正T买入");
+    expect(r.diagnostics[2].closed).toBe("时间止损");
+    expect(r.diagnostics[3].action).toBe("正T买入");
+    expect(r.notes.some((n) => n.includes("09:38–10:00、13:30–15:00"))).toBe(true);
+  });
+
+  it("平仓时间默认不添加；添加后到点按收盘价强平", () => {
+    const bars: PricePoint[] = [
+      { time: "12/15 09:35", price: "10" },
+      { time: "12/15 09:45", price: "9.9" },
+      { time: "12/15 10:00", price: "9.88" },
+      { time: "12/15 10:15", price: "9.87" },
+      { time: "12/15 15:00", price: "9.86" },
+    ];
+    const base = cfg({ direction: "forward", rules: changeRules, movePercent: "50" });
+    const without = runAutoT(base, bars);
+    expect(without.notes.some((n) => n.includes("平仓时间段"))).toBe(false);
+    expect(without.cycles[0].closeReason).toBe("收盘平仓");
+
+    const withExit = runAutoT({ ...base, exitWindows: "10:15~10:30" }, bars);
+    expect(withExit.cycles[0].closeTime).toBe("12/15 10:15");
+    expect(withExit.cycles[0].closePrice).toBe("9.87");
+    expect(withExit.cycles[0].closeReason).toBe("到达平仓时间");
+  });
+
+  it("盈利回落：盘中出现盈利价后连续 X 根未达浮度即平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8" },
+      { time: "T2", price: "9.81", high: "9.85", low: "9.78" },
+      { time: "T3", price: "9.82", high: "9.86", low: "9.79" },
+      { time: "T4", price: "9.83", high: "9.87", low: "9.80" },
+      { time: "T5", price: "9.84", high: "9.88", low: "9.80" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        deviation: "0.5",
+        movePercent: "2",
+        stagnation: { enabled: true, startBar: 1, bars: 3 },
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0]).toMatchObject({
+      closeTime: "T4",
+      closePrice: "9.83",
+      closeReason: "盈利回落平仓（连续3根未达浮度）",
+    });
+    expect(r.diagnostics[4].exitDetail).toContain("盈利回落 3/3");
+    expect(r.notes.some((n) => n.includes("盈利回落平仓"))).toBe(true);
+  });
+
+  it("未出现盈利价或起始根数未到时不触发盈利回落", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8" },
+      { time: "T2", price: "9.78", high: "9.79", low: "9.75" },
+      { time: "T3", price: "9.77", high: "9.78", low: "9.74" },
+      { time: "T4", price: "9.76", high: "9.77", low: "9.73" },
+      { time: "T5", price: "9.75", high: "9.76", low: "9.72" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        deviation: "0.5",
+        movePercent: "50",
+        stagnation: { enabled: true, startBar: 1, bars: 3 },
+      }),
+      bars,
+    );
+    expect(r.cycles[0].closeReason).toBe("收盘平仓");
+    expect(r.diagnostics[3].exitDetail).toContain("未出现盈利价");
+  });
+
+  it("时间段格式与盈利回落参数会被校验", () => {
+    expect(() => runAutoT(cfg({ entryWindows: "bad~10:00" }), points(["10", "11"])))
+      .toThrow(/开仓时间段/);
+    expect(() => runAutoT(cfg({ exitWindows: "14:00~13:00" }), points(["10", "11"])))
+      .toThrow(/起始时间不能晚于结束时间/);
+    expect(() => runAutoT(cfg({ stagnation: { enabled: true, startBar: 0, bars: 3 } }), points(["10", "11"])))
+      .toThrow(/起始根数/);
+  });
+});
+
 describe("多日日内独立回测", () => {
   const changeOnly = { change: true, changeThreshold: "2.5", volume: false, volumeMultiple: "0", deviation: false };
   const volumeOnly = { change: false, changeThreshold: "0", volume: true, volumeMultiple: "3", deviation: false };
@@ -430,6 +676,22 @@ describe("多日日内独立回测", () => {
     const sum = r.cycles.reduce((s, c) => s.plus(c.net), new Decimal(0));
     expect(r.summary.totalNet).toBe(sum.toFixed(2));
     expect(r.notes.some((n) => n.includes("多日日内回测"))).toBe(true);
+  });
+
+  it("当日未收盘时不强制平仓，未平仓腿按最新价计入浮动", () => {
+    const running = runAutoT(cfg2({ lastSessionOpen: true }), twoDays);
+    const closed = runAutoT(cfg2(), twoDays);
+    expect(closed.cycles).toHaveLength(2);
+    expect(closed.summary.floatingNet).toBe("0.00");
+    expect(running.cycles).toHaveLength(1);
+    expect(running.cycles[0].closeReason).toBe("当日收盘平仓");
+    expect(new Decimal(running.summary.floatingNet).gt(0)).toBe(true);
+    expect(running.summary.cumulativeWithFloating).toBe(
+      new Decimal(running.summary.totalNet).plus(running.summary.floatingNet).toFixed(2),
+    );
+    expect(running.diagnostics[5].closed).toBeNull();
+    expect(running.diagnostics[5].blocked).toBe("已有未平仓腿");
+    expect(running.notes.some((n) => n.includes("尚未收盘"))).toBe(true);
   });
 
   it("逐根返回规则判定，命中根标注开仓动作与昨收/昨日末根基准", () => {

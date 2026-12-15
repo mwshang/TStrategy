@@ -134,6 +134,8 @@ function barsToPoints(
   for (const bar of bars) {
     const time = bar[0];
     const close = numeric(bar[2]);
+    const high = numeric(bar[3]);
+    const low = numeric(bar[4]);
     const volume = numeric(bar[5]);
     if (!time || !close || !volume) continue;
     const day = time.includes("-") ? time.slice(0, 10) : time.slice(0, 8);
@@ -149,6 +151,8 @@ function barsToPoints(
     points.push({
       time: formatBarTime(time, period),
       price: close,
+      high: high ?? undefined,
+      low: low ?? undefined,
       volume: String(Number(cumVolume.toFixed(2))),
       amount: cumAmount.toFixed(2),
     });

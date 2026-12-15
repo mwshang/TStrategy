@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { manualAccount } from "./record";
+import { loadAccount } from "./repository";
 import {
   configurableColumnLabels,
   defaultView,
@@ -464,4 +465,26 @@ it("默认按添加顺序和最新交易时间排序，旧数据补回遗漏证�
     third,
     first,
   ]);
+});
+
+describe("600975 加入自选", () => {
+  it("加载本地账户时幂等地补齐新五丰证券与自选列表", async () => {
+    localStorage.clear();
+    const first = await loadAccount();
+    expect(first.account.securities.some((s) => s.id === "sh600975")).toBe(true);
+    const pinned = first.account.securities.find((s) => s.id === "sh600975");
+    expect(pinned).toMatchObject({ code: "600975", name: "新五丰", asset: "stock", settlement: "T+1" });
+    const upgraded = upgradeWorkspace(first.account);
+    expect(upgraded.workspace!.watchlist).toContain("sh600975");
+
+    // 已保存且已包含该证券的账户不会被重复添加。
+    localStorage.setItem(
+      "t-calculator.simulation.v2",
+      JSON.stringify({ revision: 3, payload: JSON.stringify(upgraded) }),
+    );
+    const second = await loadAccount();
+    expect(second.account.securities.filter((s) => s.id === "sh600975")).toHaveLength(1);
+    expect(second.account.workspace!.watchlist.filter((id) => id === "sh600975")).toHaveLength(1);
+    expect(() => validateWorkspace(second.account)).not.toThrow();
+  });
 });
