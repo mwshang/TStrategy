@@ -27,7 +27,51 @@ export interface PricePoint {
 
 export type AutoTDirection = "both" | "forward" | "reverse";
 
-/** Selectable entry rules. Enabled rules must ALL match on the same bar. */
+export type AutoRuleKind = "change" | "volume" | "deviation" | "time";
+
+/** One independent rule with its own parameters. */
+export interface AutoRuleDef {
+  kind: AutoRuleKind;
+  /** Percent for change/deviation, multiple for volume. */
+  threshold?: string;
+  /** Encoded windows for the time rule ("HH:MM~HH:MM;..."). */
+  windows?: string;
+}
+
+/** One custom rule group. Groups are OR'ed; rules inside a group use `logic`.
+ * `rules` is the current format; the three booleans are legacy compatibility. */
+export interface AutoTRuleGroup {
+  logic: "and" | "or";
+  rules?: AutoRuleDef[];
+  change?: boolean;
+  volume?: boolean;
+  deviation?: boolean;
+  time?: boolean;
+}
+
+/** Independent exit rule kinds, each carrying its own parameters. */
+export type AutoExitRuleKind = "move" | "exitTime" | "stagnation" | "stop" | "hold";
+
+export interface AutoExitRuleDef {
+  kind: AutoExitRuleKind;
+  /** Percent for move (take-profit) / stop (adverse stop). */
+  threshold?: string;
+  /** Encoded close windows for exitTime. */
+  windows?: string;
+  /** First bar (after the open) at which stagnation starts counting. */
+  startBar?: number;
+  /** Consecutive bars for stagnation, or held bars for hold. */
+  bars?: number;
+}
+
+/** Exit rule group. Groups are OR'ed; rules inside use `logic`. */
+export interface AutoExitRuleGroup {
+  logic: "and" | "or";
+  rules: AutoExitRuleDef[];
+}
+
+/** Selectable entry rules. Enabled signal rules are combined by `logic`,
+ * or by custom `groups` when provided (any group hit opens a leg). */
 export interface AutoTRules {
   /** Single-bar close change threshold in percent, e.g. "2.5". */
   change: boolean;
@@ -37,6 +81,17 @@ export interface AutoTRules {
   volumeMultiple: string;
   /** Legacy VWAP deviation rule. */
   deviation: boolean;
+  /** "and" (default) requires every enabled rule; "or" accepts any one.
+   * Used only when `groups` is absent or has no usable rule. */
+  logic?: "and" | "or";
+  /** Arbitrary rule groups: each group picks rules and its own AND/OR logic;
+   * a leg opens when any group matches. Time windows and lateBars stay global. */
+  groups?: AutoTRuleGroup[];
+  /** Adverse-move stop-loss in percent, e.g. "1". */
+  stop?: boolean;
+  stopPercent?: string;
+  /** Do not open during the last N bars of a session; 0 means off. */
+  lateBars?: number;
   /** Only open a T leg inside this intraday time window (HH:MM, inclusive). */
   time?: boolean;
   timeFrom?: string;
@@ -97,6 +152,13 @@ export interface AutoTConfig {
    * bars fail to reach the movePercent target.
    */
   stagnation?: { enabled: boolean; startBar: number; bars: number };
+  /**
+   * Independent exit rule groups. When present and non-empty they replace all
+   * legacy exit conditions: any group hit closes the leg, each group uses its
+   * own AND/OR logic, and every rule carries its own threshold/windows/bars.
+   * The session-end force-close remains a global hard condition.
+   */
+  exitGroups?: AutoExitRuleGroup[];
 }
 
 export interface SimTrade {
@@ -293,15 +355,22 @@ function exitTargetPrice(
   movePercent: Decimal,
   type: "forward" | "reverse",
   asset: Asset,
+  adverse = false,
 ): Decimal {
   const factor = movePercent.div(100);
-  const raw =
-    type === "forward"
+  const raw = adverse
+    ? type === "forward"
+      ? openPrice.mul(D(1).minus(factor))
+      : openPrice.mul(D(1).plus(factor))
+    : type === "forward"
       ? openPrice.mul(D(1).plus(factor))
       : openPrice.mul(D(1).minus(factor));
   const tick = D(tickSize(asset));
   const units = raw.div(tick);
-  return (type === "forward" ? units.ceil() : units.floor()).mul(tick);
+  // Profit targets round toward a harder-to-hit price; stops round toward a
+  // worse fill, so the simulation never assumes a favourable tick.
+  const roundUp = adverse ? type === "reverse" : type === "forward";
+  return (roundUp ? units.ceil() : units.floor()).mul(tick);
 }
 
 function validateConfig(config: AutoTConfig): void {
@@ -327,8 +396,42 @@ function validateConfig(config: AutoTConfig): void {
   if (!Number.isInteger(config.maxHoldBars) || config.maxHoldBars < 0)
     throw new Error("最长持有分钟数须为非负整数");
   if (config.rules) {
-    if (!config.rules.change && !config.rules.volume && !config.rules.deviation)
+    const groups = config.rules.groups;
+    const hasRuleDefs = !!groups?.some((group) => group?.rules?.length);
+    if (
+      !hasRuleDefs &&
+      !config.rules.change && !config.rules.volume && !config.rules.deviation && !config.rules.time
+    )
       throw new Error("至少要启用一种做T规则");
+    if (config.rules.logic && config.rules.logic !== "and" && config.rules.logic !== "or")
+      throw new Error("规则组合只能是 且(and) 或 或(or)");
+    if (groups) {
+      if (!Array.isArray(groups) || groups.length > 8)
+        throw new Error("规则组最多 8 组");
+      groups.forEach((group, index) => {
+        if (!group || (group.logic !== "and" && group.logic !== "or"))
+          throw new Error(`规则组${index + 1}的组合只能是 且 或 或`);
+        if (group.rules?.length) {
+          if (group.rules.length > 8) throw new Error(`规则组${index + 1}最多 8 条规则`);
+          group.rules.forEach((rule, ruleIndex) => {
+            const label = `规则组${index + 1}规则${ruleIndex + 1}`;
+            if (!rule || !["change", "volume", "deviation", "time"].includes(rule.kind))
+              throw new Error(`${label}类型无效`);
+            if (rule.kind === "time") {
+              timeWindowRanges(rule.windows ?? "", `${label}开仓时间`);
+            } else {
+              const value = num(rule.threshold ?? "", `${label}参数`);
+              if (value.lt(0)) throw new Error(`${label}参数不能为负`);
+              if (rule.kind === "change" && value.gt(50))
+                throw new Error(`${label}涨跌幅须在 0 至 50 之间`);
+              if (rule.kind === "deviation" && value.gt(20))
+                throw new Error(`${label}偏离须在 0 至 20 之间`);
+            }
+          });
+        } else if (!group.change && !group.volume && !group.deviation && !group.time)
+          throw new Error(`规则组${index + 1}至少要选择一条规则`);
+      });
+    }
     if (config.rules.change) {
       const pct = num(config.rules.changeThreshold, "单根涨跌幅阈值");
       if (pct.lt(0) || pct.gt(50)) throw new Error("单根涨跌幅阈值须在 0 至 50 之间");
@@ -337,11 +440,52 @@ function validateConfig(config: AutoTConfig): void {
       const times = num(config.rules.volumeMultiple, "成交量倍数");
       if (times.lt(0)) throw new Error("成交量倍数不能为负");
     }
+    if (config.rules.stop) {
+      const pct = num(config.rules.stopPercent ?? "0", "逆向止损浮度");
+      if (pct.lte(0) || pct.gt(50)) throw new Error("逆向止损浮度须在 0 至 50 之间");
+    }
+    if (
+      config.rules.lateBars !== undefined &&
+      (!Number.isInteger(config.rules.lateBars) || config.rules.lateBars < 0)
+    )
+      throw new Error("尾盘禁开根数须为非负整数");
     if (config.rules.time) {
       const from = clockMinutes(config.rules.timeFrom, "09:30", "开仓起始时间");
       const to = clockMinutes(config.rules.timeTo, "15:00", "开仓结束时间");
       if (from > to) throw new Error("开仓起始时间不能晚于结束时间");
     }
+  }
+  if (config.exitGroups) {
+    if (!Array.isArray(config.exitGroups) || config.exitGroups.length > 8)
+      throw new Error("平仓规则组最多 8 组");
+    config.exitGroups.forEach((group, index) => {
+      const label = `平仓规则组${index + 1}`;
+      if (!group || (group.logic !== "and" && group.logic !== "or"))
+        throw new Error(`${label}的组合只能是 且 或 或`);
+      if (!Array.isArray(group.rules) || !group.rules.length || group.rules.length > 8)
+        throw new Error(`${label}须有 1 至 8 条规则`);
+      group.rules.forEach((rule, ruleIndex) => {
+        const name = `${label}规则${ruleIndex + 1}`;
+        if (!rule || !["move", "exitTime", "stagnation", "stop", "hold"].includes(rule.kind))
+          throw new Error(`${name}类型无效`);
+        if (rule.kind === "move" || rule.kind === "stop") {
+          const value = num(rule.threshold ?? "", `${name}浮度`);
+          if (value.lt(0) || value.gt(50)) throw new Error(`${name}浮度须在 0 至 50 之间`);
+          if (rule.kind === "stop" && value.lte(0)) throw new Error(`${name}止损浮度须大于 0`);
+        } else if (rule.kind === "exitTime") {
+          timeWindowRanges(rule.windows ?? "", `${name}平仓时间`);
+        } else {
+          const bars = rule.bars ?? 1;
+          if (!Number.isInteger(bars) || bars < 1)
+            throw new Error(`${name}根数须为不小于1的整数`);
+          if (rule.kind === "stagnation") {
+            const startBar = rule.startBar ?? 1;
+            if (!Number.isInteger(startBar) || startBar < 1)
+              throw new Error(`${name}起始根数须为不小于1的整数`);
+          }
+        }
+      });
+    });
   }
   timeWindowRanges(config.entryWindows ?? "", "开仓时间段");
   timeWindowRanges(config.exitWindows ?? "", "平仓时间段");
@@ -437,6 +581,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     : [];
   const exitRanges = timeWindowRanges(config.exitWindows ?? "", "平仓时间段");
   const stagnation = config.stagnation?.enabled ? config.stagnation : null;
+  const stopEnabled = Boolean(rules.stop);
+  const stopPct = stopEnabled ? num(rules.stopPercent ?? "0", "逆向止损浮度") : D(0);
+  const lateBars = rules.lateBars ?? 0;
   const maxShared = tradable.div(qty).floor().toNumber();
 
   // Normalise session boundaries: last bar always closes the final session.
@@ -589,43 +736,195 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     return cur.div(prev);
   };
 
-  /** All enabled rules must match; returns the human-readable reasons on a hit. */
+  /** Each group evaluates its own rule instances; groups are OR'ed. Time is a
+   * regular rule with its own windows, unless legacy global windows are used. */
   const entrySignal = (
     type: "forward" | "reverse",
     i: number,
     price: Decimal,
     avg: Decimal,
   ): string[] | null => {
-    const reasons: string[] = [];
-    // Time windows are direction-independent, so they gate every enabled rule set.
-    if (entryRanges.length && !inWindows(points[i].time, entryRanges, true)) return null;
+    // Legacy global windows gate every mode; rule definitions carry their own.
+    if (!compiledGroups.length && entryRanges.length && !inWindows(points[i].time, entryRanges, true))
+      return null;
     const change = barChangePct(i);
     const times = barVolumeTimes(i);
+    const allChecks: { key: "change" | "volume" | "deviation"; ok: boolean; reason: string }[] = [];
     if (rules.change) {
-      if (!change) return null;
-      const move = type === "forward" ? change.neg() : change;
-      if (move.lt(num(rules.changeThreshold, "单根涨跌幅阈值"))) return null;
-      reasons.push(`${type === "forward" ? "跌幅" : "涨幅"}${change.toFixed(2)}%`);
+      const move = change ? (type === "forward" ? change.neg() : change) : null;
+      const ok = move !== null && move.gte(num(rules.changeThreshold, "单根涨跌幅阈值"));
+      allChecks.push({
+        key: "change",
+        ok,
+        reason: `${type === "forward" ? "跌幅" : "涨幅"}${change ? change.abs().toFixed(2) : "无"}%`,
+      });
     }
     if (rules.volume) {
-      if (!times) return null;
-      if (times.lt(num(rules.volumeMultiple, "成交量倍数"))) return null;
-      reasons.push(`量${times.toFixed(2)}倍`);
+      const ok = times !== null && times.gte(num(rules.volumeMultiple, "成交量倍数"));
+      allChecks.push({ key: "volume", ok, reason: `量${times ? times.toFixed(2) : "无"}倍` });
     }
     if (rules.deviation) {
       const lower = avg.mul(D(1).minus(dev));
       const upper = avg.mul(D(1).plus(dev));
-      if (type === "forward" ? price.gt(lower) : price.lt(upper)) return null;
-      reasons.push(type === "forward" ? "低于均价线" : "高于均价线");
+      const ok = type === "forward" ? price.lte(lower) : price.gte(upper);
+      allChecks.push({
+        key: "deviation",
+        ok,
+        reason: type === "forward" ? "低于均价线" : "高于均价线",
+      });
     }
-    // Volume alone has no direction; fall back to the bar's own price direction.
-    if (!rules.change && !rules.deviation && rules.volume) {
-      if (!change) return null;
-      if (type === "forward" ? change.gte(0) : change.lte(0)) return null;
-      reasons.push(type === "forward" ? "当根下跌" : "当根上涨");
+    // Legacy-switch checks are not the signal source when independent rule
+    // groups exist; they were kept only for the old path below. Do NOT bail out
+    // here: the UI disables all legacy switches once groups are used.
+    if (!compiledGroups.length && !allChecks.length) return null;
+
+    const volumeDirectionOk =
+      !!change && (type === "forward" ? change.lt(0) : change.gt(0));
+    const evaluate = (
+      checks: typeof allChecks,
+      logic: "and" | "or",
+    ): string[] | null => {
+      if (!checks.length) return null;
+      const passed = checks.filter((c) => c.ok);
+      if (logic === "and" ? passed.length !== checks.length : passed.length === 0) return null;
+      // Volume alone has no direction: require the bar itself to move the right
+      // way so an OR signal cannot buy a rising bar or sell a falling one.
+      if (passed.length === 1 && passed[0].key === "volume") {
+        if (!volumeDirectionOk) return null;
+        passed[0].reason += type === "forward" ? "·当根下跌" : "·当根上涨";
+      }
+      return (logic === "and" ? checks : passed).map((c) => c.reason);
+    };
+
+    if (compiledGroups.length) {
+      const labels: Record<AutoRuleKind, string> = {
+        change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
+      };
+      for (const group of compiledGroups) {
+        const checks = group.rules.map((rule) => {
+          if (rule.kind === "change") {
+            const move = change ? (type === "forward" ? change.neg() : change) : null;
+            return {
+              kind: rule.kind,
+              ok: move !== null && move.gte(rule.threshold!),
+              reason: `${rule.threshold!.toFixed(2)}%`,
+            };
+          }
+          if (rule.kind === "volume")
+            return {
+              kind: rule.kind,
+              ok: times !== null && times.gte(rule.threshold!),
+              reason: `量${rule.threshold!.toFixed(2)}倍`,
+            };
+          if (rule.kind === "deviation") {
+            const factor = rule.threshold!.div(100);
+            const lower = avg.mul(D(1).minus(factor));
+            const upper = avg.mul(D(1).plus(factor));
+            return {
+              kind: rule.kind,
+              ok: type === "forward" ? price.lte(lower) : price.gte(upper),
+              reason: `${rule.threshold!.toFixed(2)}%`,
+            };
+          }
+          return {
+            kind: rule.kind,
+            ok: inWindows(points[i].time, rule.ranges, true),
+            reason: "开仓时段",
+          };
+        });
+        const passed = checks.filter((c) => c.ok);
+        if (group.logic === "and" ? passed.length !== checks.length : !passed.length) continue;
+        const directional = checks.some((c) => c.kind === "change" || c.kind === "deviation");
+        const passedVolumeOrTime = passed.filter((c) => c.kind === "volume" || c.kind === "time");
+        if (!directional && passedVolumeOrTime.length === passed.length) {
+          if (!volumeDirectionOk) continue;
+          passed[passed.length - 1].reason += type === "forward" ? "·当根下跌" : "·当根上涨";
+        }
+        const name = group.rules
+          .map((rule) => `${labels[rule.kind]}${rule.threshold ? ` ${rule.threshold}` : ""}`)
+          .join(group.logic === "and" ? "且" : "或");
+        return [`组[${name}]`, ...(group.logic === "and" ? checks : passed).map((c) => c.reason)];
+      }
+      return null;
     }
-    return reasons;
+
+    const usableGroups = (rules.groups ?? []).filter((group) =>
+      (group.change && rules.change) ||
+      (group.volume && rules.volume) ||
+      (group.deviation && rules.deviation),
+    );
+    if (usableGroups.length) {
+      const labels: Record<string, string> = {
+        change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离",
+      };
+      for (const group of usableGroups) {
+        const checks = allChecks.filter(
+          (c) =>
+            (c.key === "change" && group.change) ||
+            (c.key === "volume" && group.volume) ||
+            (c.key === "deviation" && group.deviation),
+        );
+        const reasons = evaluate(checks, group.logic);
+        if (reasons) {
+          const name = Object.entries(labels)
+            .filter(([key]) =>
+              (key === "change" && group.change) ||
+              (key === "volume" && group.volume) ||
+              (key === "deviation" && group.deviation),
+            )
+            .map(([, label]) => label)
+            .join(group.logic === "and" ? "且" : "或");
+          return [`组[${name}]`, ...reasons];
+        }
+      }
+      return null;
+    }
+    // Once custom groups exist they take precedence; if none of them has a
+    // usable rule (e.g. every selected rule was switched off globally), do not
+    // silently fall back to the single-group logic.
+    if (rules.groups?.length) return null;
+    return evaluate(allChecks, (rules.logic ?? "and") === "or" ? "or" : "and");
   };
+
+  /** Rule definitions compiled once with their own thresholds/windows. */
+  const compiledGroups = (rules.groups ?? [])
+    .filter((group) => group?.rules?.length)
+    .map((group) => ({
+      logic: group.logic,
+      rules: group.rules!.map((rule, index) => ({
+        kind: rule.kind,
+        threshold:
+          rule.kind === "time" ? null : num(rule.threshold ?? "", `规则组参数${index + 1}`),
+        windows: rule.windows ?? "",
+        ranges:
+          rule.kind === "time"
+            ? timeWindowRanges(rule.windows ?? "", `规则组开仓时间${index + 1}`)
+            : [],
+      })),
+    }));
+
+  /** Exit rule definitions compiled once with their own parameters. */
+  const compiledExitGroups = (config.exitGroups ?? [])
+    .filter((group) => group?.rules?.length)
+    .map((group, gi) => ({
+      logic: group.logic,
+      rules: group.rules.map((rule, ri) => ({
+        kind: rule.kind,
+        threshold:
+          rule.kind === "move" || rule.kind === "stop"
+            ? num(rule.threshold ?? "", `平仓规则组${gi + 1}规则${ri + 1}浮度`)
+            : null,
+        windows: rule.windows ?? "",
+        ranges:
+          rule.kind === "exitTime"
+            ? timeWindowRanges(rule.windows ?? "", `平仓规则组${gi + 1}规则${ri + 1}平仓时间`)
+            : [],
+        startBar: rule.kind === "stagnation" ? (rule.startBar ?? 1) : 0,
+        bars: rule.kind === "stagnation" || rule.kind === "hold" ? (rule.bars ?? 1) : 0,
+      })),
+    }));
+  /** Per-rule stagnation state, reset whenever a new leg opens. */
+  const exitStates = new Map<object, { seen: boolean; count: number }>();
 
   const live = config.forceCloseAtEnd === false;
   const multiSession = sessionEndList.length > 1;
@@ -655,18 +954,97 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         : "上一根";
     const deviationPct = avg.gt(0) ? price.minus(avg).div(avg).mul(100) : D(0);
     const detailParts: string[] = [];
-    if (rules.change) {
-      const need = num(rules.changeThreshold, "单根涨跌幅阈值");
-      const pass = change !== null && change.abs().gte(need);
-      detailParts.push(`涨跌幅 ${change ? `${change.abs().toFixed(2)}%` : "无"}/${need}% ${pass ? "✓" : "✗"}`);
+    /** Neutral rule values all pass, but no allowed direction has a signal. */
+    let directionMiss = false;
+    if (compiledGroups.length) {
+      const labels: Record<AutoRuleKind, string> = {
+        change: "涨跌", volume: "量", deviation: "偏离", time: "时间",
+      };
+      const groupDetails = compiledGroups.map((group) => {
+        const checks = group.rules.map((rule) => {
+          let ok: boolean;
+          let text: string;
+          if (rule.kind === "change") {
+            ok = change !== null && change.abs().gte(rule.threshold!);
+            // Keep the sign so the log shows whether the bar rose or fell.
+            text = `${labels.change}${change ? `${change.gt(0) ? "+" : ""}${change.toFixed(2)}` : "无"}%/${rule.threshold}%`;
+          } else if (rule.kind === "volume") {
+            ok = times !== null && times.gte(rule.threshold!);
+            text = `${labels.volume}${times ? times.toFixed(2) : "无"}/${rule.threshold}倍`;
+          } else if (rule.kind === "deviation") {
+            ok = deviationPct.abs().gte(rule.threshold!);
+            text = `${labels.deviation}${deviationPct.toFixed(2)}%/${rule.threshold}%`;
+          } else {
+            ok = inWindows(p.time, rule.ranges, true);
+            text = `${labels.time}${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
+          }
+          return `${text}${ok ? "✓" : "✗"}`;
+        });
+        const ok = group.logic === "and"
+          ? checks.every((c) => c.endsWith("✓"))
+          : checks.some((c) => c.endsWith("✓"));
+        return { text: `${checks.join(group.logic === "and" ? "且" : "或")}=>${ok ? "✓" : "✗"}`, ok };
+      });
+      detailParts.push(`规则组 ${groupDetails.map((g) => g.text).join(" | ")} 任一组命中`);
+      // The log's ✓ above is a direction-free value check; the real signal is
+      // directional (change rule needs a falling bar for 正T, rising for 反T).
+      const allowed = (["forward", "reverse"] as const).filter(
+        (type) => config.direction === "both" || config.direction === type,
+      );
+      const hits = allowed.filter((type) => !!entrySignal(type, i, price, avg));
+      const dirText = config.direction === "both" ? "双向" : config.direction === "forward" ? "仅正T" : "仅反T";
+      detailParts.push(
+        `方向[${dirText}] ${allowed.map((type) => `${type === "forward" ? "正T" : "反T"}${hits.includes(type) ? "✓" : "✗"}`).join("/") || "无"} · 涨跌规则带方向：正T需当根下跌、反T需当根上涨`,
+      );
+      directionMiss = groupDetails.some((g) => g.ok) && !hits.length;
+    } else {
+      if (rules.change) {
+        const need = num(rules.changeThreshold, "单根涨跌幅阈值");
+        const pass = change !== null && change.abs().gte(need);
+        detailParts.push(`涨跌幅 ${change ? `${change.abs().toFixed(2)}%` : "无"}/${need}% ${pass ? "✓" : "✗"}`);
+      }
+      if (rules.volume) {
+        const need = num(rules.volumeMultiple, "成交量倍数");
+        const pass = times !== null && times.gte(need);
+        detailParts.push(`量倍数 ${times ? times.toFixed(2) : "无"}/${need} ${pass ? "✓" : "✗"}`);
+      }
+      if (rules.deviation)
+        detailParts.push(`均价线偏离 ${deviationPct.toFixed(2)}%/${dev.mul(100).toFixed(2)}%`);
+      const neutral: Record<"change" | "volume" | "deviation", boolean> = {
+        change: change !== null && change.abs().gte(num(rules.changeThreshold, "单根涨跌幅阈值")),
+        volume: times !== null && times.gte(num(rules.volumeMultiple, "成交量倍数")),
+        deviation: deviationPct.abs().gte(dev.mul(100)),
+      };
+      const describeGroup = (group: AutoTRuleGroup) => {
+        const keys: ("change" | "volume" | "deviation")[] = [];
+        if (group.change && rules.change) keys.push("change");
+        if (group.volume && rules.volume) keys.push("volume");
+        if (group.deviation && rules.deviation) keys.push("deviation");
+        const names: Record<string, string> = { change: "涨跌幅", volume: "量倍数", deviation: "偏离" };
+        const text = keys.map((key) => `${names[key]}${neutral[key] ? "✓" : "✗"}`).join(group.logic === "and" ? "且" : "或");
+        const ok = keys.length
+          ? group.logic === "and"
+            ? keys.every((key) => neutral[key])
+            : keys.some((key) => neutral[key])
+          : false;
+        return `${text}=>${ok ? "✓" : "✗"}`;
+      };
+      const usableForDetail = (rules.groups ?? []).filter(
+        (group) => (group.change && rules.change) || (group.volume && rules.volume) || (group.deviation && rules.deviation),
+      );
+      detailParts.push(
+        usableForDetail.length
+          ? `规则组 ${usableForDetail.map(describeGroup).join(" | ")} 任一组命中`
+          : rules.groups?.length
+            ? "规则组无可用规则"
+            : `组合 ${(rules.logic ?? "and") === "and" ? "且" : "或"}`,
+      );
     }
-    if (rules.volume) {
-      const need = num(rules.volumeMultiple, "成交量倍数");
-      const pass = times !== null && times.gte(need);
-      detailParts.push(`量倍数 ${times ? times.toFixed(2) : "无"}/${need} ${pass ? "✓" : "✗"}`);
-    }
-    if (rules.deviation)
-      detailParts.push(`均价线偏离 ${deviationPct.toFixed(2)}%/${dev}%`);
+    const lateBlocked = !live && lateBars > 0 && sessionEndList[s] - i < lateBars;
+    if (lateBars > 0 && !live)
+      detailParts.push(
+        `尾盘禁开 剩${sessionEndList[s] - i + 1}根/${lateBars}根 ${lateBlocked ? "✗" : "✓"}`,
+      );
     if (entryRanges.length)
       detailParts.push(
         `开仓时段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join(",") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`} ${inWindows(p.time, entryRanges, true) ? "✓" : "✗"}`,
@@ -701,6 +1079,22 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           config.asset === "stock" ? 2 : 3,
         )}/目标 ${target.toFixed(config.asset === "stock" ? 2 : 3)} ${movePct(extreme).gte(minMove) ? "✓" : "✗"}`);
 
+      // Adverse stop: check the bar's opposite extreme so a stop cannot be
+      // hidden by a favourable close. Both touch and fill round against us.
+      const adverseText = open.type === "forward" ? p.low : p.high;
+      const hasAdverse = adverseText != null && adverseText !== "";
+      const adverse = hasAdverse ? D(adverseText!) : price;
+      const stopTarget = stopEnabled
+        ? exitTargetPrice(openPrice, stopPct, open.type, config.asset, true)
+        : null;
+      const stopHit = stopEnabled && movePct(adverse).lte(stopPct.neg());
+      if (stopEnabled && stopTarget)
+        exitParts.push(
+          `止损${open.type === "forward" ? "最低" : "最高"} ${adverse.toFixed(
+            config.asset === "stock" ? 2 : 3,
+          )}/目标 ${stopTarget.toFixed(config.asset === "stock" ? 2 : 3)} ${stopHit ? "✓" : "✗"}`,
+        );
+
       // Profit-protection rule: from the Nth bar after the open, once an
       // intrabar price better than the open price has appeared, count bars
       // that fail to reach the movePercent target; close on X consecutive ones.
@@ -711,10 +1105,84 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         if (inProfit) favorableSeen = true;
         const reached = movePct(extreme).gte(minMove) || movePct(price).gte(minMove);
         stagnationCount = favorableSeen && !reached ? stagnationCount + 1 : 0;
-        stagnationHit = favorableSeen && stagnationCount >= stagnation.bars && !thresholdHit;
+        stagnationHit =
+          favorableSeen && stagnationCount >= stagnation.bars && !thresholdHit && !stopHit;
         exitParts.push(
           `盈利回落 ${stagnationCount}/${stagnation.bars}${favorableSeen ? "" : "（未出现盈利价）"}`,
         );
+      }
+      // Independent exit rule groups: OR between groups, each group uses its
+      // own AND/OR logic. A matched group decides the close reason and fill;
+      // the session-end force-close stays a global hard condition.
+      let groupReason: string | null = null;
+      let groupExitPrice: string | null = null;
+      if (compiledExitGroups.length) {
+        const digits = config.asset === "stock" ? 2 : 3;
+        const labels: Record<AutoExitRuleKind, string> = {
+          move: "达到涨跌幅度", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
+          stop: "达到逆向止损", hold: "时间止损",
+        };
+        const detailGroups: string[] = [];
+        for (let gi = 0; gi < compiledExitGroups.length; gi++) {
+          const group = compiledExitGroups[gi];
+          const checks = group.rules.map((rule) => {
+            let ok = false;
+            let stopFill: string | null = null;
+            let moveFill: string | null = null;
+            let text = "";
+            if (rule.kind === "move") {
+              const need = rule.threshold!;
+              const closeOk = movePct(price).gte(need);
+              const intrabar = hasRange && !closeOk && movePct(extreme).gte(need);
+              ok = closeOk || intrabar;
+              const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset);
+              if (intrabar)
+                moveFill = (open!.type === "forward"
+                  ? Decimal.min(tgt, extreme)
+                  : Decimal.max(tgt, extreme)).toFixed(digits);
+              text = `浮度${movePct(extreme).toFixed(2)}%/${need}%`;
+            } else if (rule.kind === "stop") {
+              const need = rule.threshold!;
+              ok = movePct(adverse).lte(need.neg());
+              const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset, true);
+              if (ok) stopFill = tgt.toFixed(digits);
+              text = `止损${movePct(adverse).toFixed(2)}%/-${need}%`;
+            } else if (rule.kind === "exitTime") {
+              ok = inWindows(p.time, rule.ranges, false);
+              text = `时间${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
+            } else if (rule.kind === "hold") {
+              ok = held >= rule.bars;
+              text = `持有${held}/${rule.bars}根`;
+            } else {
+              const state = exitStates.get(rule) ?? { seen: false, count: 0 };
+              if (held >= rule.startBar) {
+                const inProfit =
+                  open!.type === "forward" ? extreme.gt(openPrice) : extreme.lt(openPrice);
+                if (inProfit) state.seen = true;
+                const reached = movePct(extreme).gte(minMove) || movePct(price).gte(minMove);
+                state.count = state.seen && !reached ? state.count + 1 : 0;
+                ok = state.seen && state.count >= rule.bars;
+              }
+              exitStates.set(rule, state);
+              text = `盈利回落${state.count}/${rule.bars}${state.seen ? "" : "（未出现盈利价）"}`;
+            }
+            return { rule, ok, text, stopFill, moveFill, label: labels[rule.kind] };
+          });
+          const passed = checks.filter((c) => c.ok);
+          const hit = group.logic === "and" ? passed.length === checks.length : passed.length > 0;
+          detailGroups.push(
+            `${checks.map((c) => `${c.label}${c.ok ? "✓" : "✗"}`).join(group.logic === "and" ? "且" : "或")}=>${hit ? "✓" : "✗"}`,
+          );
+          if (hit && !groupReason) {
+            const shown = group.logic === "and" ? checks : passed;
+            groupReason = `组${gi + 1}[${shown.map((c) => c.label).join(group.logic === "and" ? "且" : "或")}]`;
+            // Worst-case fill first: a stop target beats an intrabar profit target.
+            groupExitPrice = passed.find((c) => c.stopFill)?.stopFill
+              ?? passed.find((c) => c.moveFill)?.moveFill
+              ?? null;
+          }
+        }
+        exitParts.push(`平仓规则组 ${detailGroups.join(" | ")} 任一组命中`);
       }
       exitDetail = exitParts.length ? exitParts.join(" · ") : null;
       if (exitDetail) detailParts.push(exitDetail);
@@ -723,18 +1191,24 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       // the simulated fill is actually attainable. A close-based hit keeps
       // the original close-price exit.
       let exitPrice = p.price;
-      if (intrabarHit) {
+      if (stopHit && stopTarget) {
+        exitPrice = stopTarget.toFixed(config.asset === "stock" ? 2 : 3);
+      } else if (intrabarHit) {
         const filled = open.type === "forward" ? Decimal.min(target, extreme) : Decimal.max(target, extreme);
         exitPrice = filled.toFixed(config.asset === "stock" ? 2 : 3);
       }
 
-      const exitWindowHit = inWindows(p.time, exitRanges, false) && !thresholdHit;
+      if (compiledExitGroups.length) exitPrice = groupExitPrice ?? p.price;
+
+      const exitWindowHit = inWindows(p.time, exitRanges, false) && !thresholdHit && !stopHit;
       const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
       const atEnd = isSessionEnd[i] && !live;
-      const reason = thresholdHit
-        ? intrabarHit
-          ? "达到涨跌幅度（盘中触价）"
-          : "达到涨跌幅度"
+      const legacyReason = stopHit
+        ? "达到逆向止损"
+        : thresholdHit
+          ? intrabarHit
+            ? "达到涨跌幅度（盘中触价）"
+            : "达到涨跌幅度"
         : exitWindowHit
           ? "到达平仓时间"
           : stagnationHit
@@ -744,6 +1218,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               : atEnd
                 ? closeAtDayEnd
                 : null;
+      const reason = compiledExitGroups.length
+        ? groupReason ?? (atEnd ? closeAtDayEnd : null)
+        : legacyReason;
       if (reason) {
         closeLeg(p, i, avgText, reason, exitPrice);
         closed = reason;
@@ -753,6 +1230,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const canOpen =
       !open &&
       (live || !isSessionEnd[i]) &&
+      !lateBlocked &&
       (config.maxCycles === 0 || cycleNo < config.maxCycles) &&
       available.gte(qty);
     const forwardReasons =
@@ -771,6 +1249,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       if (cash.gte(D(buy.cash))) {
         cash = cash.minus(D(buy.cash));
         cycleNo++;
+        exitStates.clear();
         open = { type: "forward", price: p.price, time: p.time, index: i, cycle: cycleNo };
         action = "正T买入";
         trades.push({
@@ -788,6 +1267,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       cash = cash.plus(D(sell.cash));
       available = available.minus(qty);
       cycleNo++;
+      exitStates.clear();
       open = { type: "reverse", price: p.price, time: p.time, index: i, cycle: cycleNo };
       action = "反T卖出";
       trades.push({
@@ -802,14 +1282,18 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         ? "已有未平仓腿"
         : !live && isSessionEnd[i]
           ? "当日末根禁止开仓"
-          : config.maxCycles !== 0 && cycleNo >= config.maxCycles
+          : lateBlocked
+            ? `临近收盘（最后${lateBars}根）禁止开仓`
+            : config.maxCycles !== 0 && cycleNo >= config.maxCycles
             ? "已达最多次数"
             : available.lt(qty)
               ? "可做T数量不足（T+1）"
               : !forwardReasons && !reverseReasons
-                ? entryRanges.length && !inWindows(p.time, entryRanges, true)
-                  ? "不在开仓时间段"
-                  : "规则未同时满足"
+                ? directionMiss
+                  ? "涨跌方向与做T方向不符（正T需跌/反T需涨）"
+                  : entryRanges.length && !inWindows(p.time, entryRanges, true)
+                    ? "不在开仓时间段"
+                    : "规则未同时满足"
                 : "现金不足";
     }
     diagnostics.push({
@@ -870,11 +1354,77 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     notes.push(
       `开仓时间段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join("、") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`}（含端点），只有时段内的K线允许开仓；结束为空或 - 表示到收盘。`,
     );
-  if (exitRanges.length)
+  if (compiledGroups.length) {
+    const labels: Record<AutoRuleKind, string> = {
+      change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
+    };
+    const text = compiledGroups
+      .map((group, index) => {
+        const parts = group.rules.map((rule) => {
+          const suffix = rule.threshold ? ` ${rule.threshold}${rule.kind === "volume" ? "倍" : "%"}` : "";
+          return `${labels[rule.kind]}${suffix}`;
+        });
+        return `组${index + 1}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
+      })
+      .join("；");
+    notes.push(
+      `多规则组合：${text}。组间为「或」，任一组命中即开仓；组内按各自「且/或」判断；开仓时间作为普通规则参与组合，尾盘禁开仍为全局硬条件；仅量比/时间触发时仍要求当根价格方向正确。`,
+    );
+  } else {
+    const usableGroups = (rules.groups ?? []).filter(
+      (group) => (group.change && rules.change) || (group.volume && rules.volume) || (group.deviation && rules.deviation),
+    );
+    if (usableGroups.length) {
+      const names: Record<string, string> = { change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离" };
+      const text = usableGroups
+        .map((group, index) => {
+          const parts: string[] = [];
+          if (group.change && rules.change) parts.push(names.change);
+          if (group.volume && rules.volume) parts.push(names.volume);
+          if (group.deviation && rules.deviation) parts.push(names.deviation);
+          return `组${index + 1}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
+        })
+        .join("；");
+      notes.push(
+        `多规则组合：${text}。组与组之间为「或」，任一组命中即开仓；组内按各自「且/或」判断；开仓时间段与尾盘禁开仍为全局硬条件；仅量比触发时仍要求当根价格方向正确。`,
+      );
+    }
+  }
+  if (!compiledGroups.length && rules.logic === "or")
+    notes.push("规则组合为「或」：任一启用的信号规则满足即可开仓；仅量比触发时仍要求当根价格方向正确。");
+  if (compiledExitGroups.length) {
+    const labels: Record<AutoExitRuleKind, string> = {
+      move: "达到涨跌幅度", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
+      stop: "达到逆向止损", hold: "时间止损",
+    };
+    const text = compiledExitGroups
+      .map((group, index) => {
+        const parts = group.rules.map((rule) => {
+          if (rule.kind === "move" || rule.kind === "stop")
+            return `${labels[rule.kind]} ${rule.threshold}%`;
+          if (rule.kind === "exitTime")
+            return `${labels[rule.kind]} ${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
+          if (rule.kind === "hold") return `${labels[rule.kind]} ${rule.bars}根`;
+          return `${labels[rule.kind]} 第${rule.startBar}根起/${rule.bars}根`;
+        });
+        return `组${index + 1}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
+      })
+      .join("；");
+    notes.push(
+      `平仓规则组：${text}。组间为「或」，任一组命中即按该组规则平仓；组内按各自「且/或」判断；逆向止损与盘中触价按目标价成交，其余按收盘价；收盘强平仍为全局硬条件。`,
+    );
+  }
+  if (!compiledExitGroups.length && stopEnabled && stopPct.gt(0))
+    notes.push(
+      `逆向止损：未平仓腿逆向浮动达到 ${stopPct}% 时，按开仓价往不利方向取整的目标价平仓；盘中最低/最高价触及即成交，且优先于盈利触价和平仓时间。`,
+    );
+  if (lateBars > 0 && !live)
+    notes.push(`尾盘禁开：每个交易日最后 ${lateBars} 根K线内不再新开仓，避免被收盘强平随机决定盈亏。`);
+  if (!compiledExitGroups.length && exitRanges.length)
     notes.push(
       `平仓时间段 ${parseTimeWindows(config.exitWindows!).map(timeWindowLabel).join("、")}（含端点）：未平仓腿在该时段内按当前K线收盘价强制平仓。`,
     );
-  if (stagnation)
+  if (!compiledExitGroups.length && stagnation)
     notes.push(
       `盈利回落平仓：开仓后从第 ${stagnation.startBar} 根起，盘中出现过优于开仓价的价格后，连续 ${stagnation.bars} 根K线未达单股浮动条件即按收盘价平仓。`,
     );

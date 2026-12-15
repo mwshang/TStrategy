@@ -15,7 +15,17 @@ import {
   applyPeriodParams,
   periodParamsFrom,
   autoTradeDefaults,
+  encodeRuleGroups,
+  parseRuleGroups,
+  encodeExitGroups,
+  parseExitGroups,
   type AutoTradeSettings,
+  type RuleGroupConfig,
+  type RuleDefConfig,
+  type RuleKindConfig,
+  type ExitGroupConfig,
+  type ExitRuleDefConfig,
+  type ExitRuleKindConfig,
 } from "./sim/autoTradeSettings";
 import {
   klinePeriodLabel,
@@ -47,6 +57,10 @@ const props = defineProps<{
 }>();
 
 const settings = reactive<AutoTradeSettings>(loadAutoTradeSettings());
+/** Editable custom rule groups; encoded in settings.ruleGroups for persistence. */
+const groupRows = ref<RuleGroupConfig[]>(parseRuleGroups(settings.ruleGroups));
+/** Editable exit rule groups; encoded in settings.exitRuleGroups. */
+const exitGroupRows = ref<ExitGroupConfig[]>(parseExitGroups(settings.exitRuleGroups, settings));
 const period = ref<KlinePeriod>(loadActivePeriod() as KlinePeriod);
 const mode = ref<"backtest" | "live">("backtest");
 const source = ref<"demo" | "kline" | "chart">("kline");
@@ -92,6 +106,19 @@ const fees = computed(() =>
   selected.value ? props.account.profiles[selected.value.asset] : null,
 );
 
+/**
+ * 平仓浮度现在完全由「平仓规则」中的「达到涨跌幅度」规则决定。
+ * 引擎仍需要一个全局 movePercent（用于盈利回落判定与旧路径），
+ * 这里取平仓规则组里第一条浮度规则的阈值，避免出现隐藏参数。
+ */
+const effectiveMovePercent = computed(() => {
+  for (const group of exitGroupRows.value)
+    for (const rule of group.rules)
+      if (rule.kind === "move" && rule.threshold && Number.isFinite(Number(rule.threshold)))
+        return rule.threshold;
+  return "1.5";
+});
+
 const config = computed<AutoTConfig | null>(() => {
   const s = selected.value;
   if (!s || !fees.value) return null;
@@ -104,17 +131,20 @@ const config = computed<AutoTConfig | null>(() => {
     cash: settings.cash,
     direction: settings.direction,
     rules: {
-      change: settings.ruleChange === "1",
+      change: false,
       changeThreshold: settings.changeThreshold,
-      volume: settings.ruleVolume === "1",
+      volume: false,
       volumeMultiple: settings.volumeMultiple,
-      deviation: settings.ruleDeviation === "1",
-      time: settings.ruleTime === "1",
-      timeFrom: settings.timeFrom,
-      timeTo: settings.timeTo,
+      deviation: false,
+      logic: "and",
+      groups: groupRows.value,
+      stop: settings.ruleStop === "1",
+      stopPercent: settings.stopPercent,
+      lateBars: settings.ruleLate === "1" ? Number(settings.lateBars) || 0 : 0,
+      time: false,
     },
     deviation: settings.deviation,
-    movePercent: settings.movePercent,
+    movePercent: effectiveMovePercent.value,
     maxCycles: Number(settings.maxCycles) || 0,
     maxHoldBars: Number(settings.maxHoldBars) || 0,
     forceCloseAtEnd: mode.value === "backtest",
@@ -123,6 +153,7 @@ const config = computed<AutoTConfig | null>(() => {
     lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
     entryWindows: settings.entryWindows,
     exitWindows: settings.exitWindows,
+    exitGroups: exitGroupRows.value,
     stagnation: {
       enabled: settings.ruleStagnation === "1",
       startBar: Number(settings.stagnationStartBar) || 1,
@@ -149,23 +180,38 @@ const tone = (value: string | null | undefined) =>
       ? "loss"
       : "";
 
+const ruleKindLabels: Record<RuleKindConfig, string> = {
+  change: "涨跌", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
+};
+function ruleDefLabel(rule: RuleDefConfig): string {
+  if (rule.kind === "time")
+    return `开仓时间 ${parseTimeWindows(rule.windows ?? "").map(timeWindowLabel).join(",") || "未设置"}`;
+  return `${ruleKindLabels[rule.kind]} ${rule.threshold ?? ""}`;
+}
 const activeRuleLabels = computed(() => {
   const labels: string[] = [];
-  if (settings.ruleChange === "1") labels.push("涨跌幅");
-  if (settings.ruleVolume === "1") labels.push("量倍数");
-  if (settings.ruleDeviation === "1") labels.push("均价线偏离");
-  if (settings.ruleTime === "1")
-    labels.push(`时间段 ${entryWindowLabels.value.join(",") || `${settings.timeFrom}–${settings.timeTo}`}`);
+  for (const group of groupRows.value) for (const rule of group.rules) labels.push(ruleDefLabel(rule));
+  if (settings.ruleLate === "1") labels.push(`尾盘禁开${settings.lateBars}根`);
   return labels;
 });
-const rulesSummary = computed(() =>
-  activeRuleLabels.value.length ? activeRuleLabels.value.join(" + ") : "未启用",
+const ruleGroupSummaries = computed(() =>
+  groupRows.value.map((group, i) => {
+    const names = group.rules.map(ruleDefLabel);
+    return `组${i + 1}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
+  }),
 );
+const ruleLogicLabel = computed(() =>
+  groupRows.value.length ? `${ruleGroupSummaries.value.join(" / ")} 组间或` : "未启用",
+);
+const rulesSummary = computed(() => {
+  const text = activeRuleLabels.value.length ? activeRuleLabels.value.join(" + ") : "未启用";
+  return `${text} · ${ruleLogicLabel.value}`;
+});
 const directionLabel = computed(() =>
   settings.direction === "both" ? "双向" : settings.direction === "forward" ? "仅正T" : "仅反T",
 );
 const basicsSummary = computed(
-  () => `${klinePeriodLabel(period.value)} · ${directionLabel.value} · 浮度 ${settings.movePercent}%`,
+  () => `${klinePeriodLabel(period.value)} · ${directionLabel.value} · 每次T ${settings.quantity} 股`,
 );
 const sourceLabel = computed(() =>
   source.value === "demo" ? "演示序列" : source.value === "chart" ? "当日分时" : "真实K线",
@@ -174,6 +220,8 @@ const sourceLabel = computed(() =>
 // 启动时按「当前证券 + 当前周期」载入专属参数；没有则用全局值作种子。
 const initialScopeParams = loadScopeParams(settings.securityId, period.value);
 if (initialScopeParams) applyPeriodParams(settings, initialScopeParams);
+syncRuleGroups();
+syncExitGroups();
 
 // 切换证券/周期时会批量改写 settings，用标记避免把旧参数误存到新作用域。
 let applyingScope = false;
@@ -192,6 +240,117 @@ function syncWindowRows() {
   exitRows.value = asRows(settings.exitWindows);
 }
 syncWindowRows();
+watch(groupRows, (groups) => { settings.ruleGroups = encodeRuleGroups(groups); }, { deep: true });
+watch(exitGroupRows, (groups) => { settings.exitRuleGroups = encodeExitGroups(groups); }, { deep: true });
+function syncRuleGroups() {
+  groupRows.value = parseRuleGroups(settings.ruleGroups, settings);
+}
+function syncExitGroups() {
+  exitGroupRows.value = parseExitGroups(settings.exitRuleGroups, settings);
+}
+function newRule(kind: RuleKindConfig = "change"): RuleDefConfig {
+  if (kind === "volume") return { kind, threshold: settings.volumeMultiple || "2" };
+  if (kind === "deviation") return { kind, threshold: settings.deviation || "0.5" };
+  if (kind === "time") return { kind, windows: "09:38~-" };
+  return { kind: "change", threshold: settings.changeThreshold || "1.2" };
+}
+function addRuleGroup() {
+  if (groupRows.value.length >= 8) return;
+  groupRows.value.push({
+    logic: "and",
+    rules: [newRule("change"), newRule("volume")],
+  });
+}
+function removeRuleGroup(index: number) {
+  groupRows.value.splice(index, 1);
+}
+function addRule(group: RuleGroupConfig) {
+  if (group.rules.length >= 8) return;
+  group.rules.push(newRule("change"));
+}
+function removeRule(group: RuleGroupConfig, index: number) {
+  group.rules.splice(index, 1);
+}
+function ruleWindowRows(rule: RuleDefConfig): TimeWindowText[] {
+  return parseTimeWindows(rule.windows ?? "");
+}
+function setRuleWindow(rule: RuleDefConfig, index: number, field: keyof TimeWindowText, value: string) {
+  const rows = ruleWindowRows(rule);
+  if (!rows[index]) return;
+  rows[index][field] = value;
+  rule.windows = encodeTimeWindows(rows);
+}
+function addRuleWindow(rule: RuleDefConfig) {
+  const rows = ruleWindowRows(rule);
+  rows.push({ from: "09:38", to: "-" });
+  rule.windows = encodeTimeWindows(rows);
+}
+function removeRuleWindow(rule: RuleDefConfig, index: number) {
+  const rows = ruleWindowRows(rule);
+  rows.splice(index, 1);
+  rule.windows = encodeTimeWindows(rows);
+}
+const exitRuleKindLabels: Record<ExitRuleKindConfig, string> = {
+  move: "达到涨跌幅度", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
+  stop: "达到逆向止损", hold: "时间止损",
+};
+function newExitRule(kind: ExitRuleKindConfig = "move"): ExitRuleDefConfig {
+  if (kind === "move") return { kind, threshold: effectiveMovePercent.value };
+  if (kind === "stop") return { kind, threshold: settings.stopPercent || "1" };
+  if (kind === "exitTime") return { kind, windows: "14:45~-" };
+  if (kind === "hold") return { kind, bars: Number(settings.maxHoldBars) || 4 };
+  return {
+    kind: "stagnation",
+    startBar: Number(settings.stagnationStartBar) || 1,
+    bars: Number(settings.stagnationBars) || 3,
+  };
+}
+function addExitGroup() {
+  if (exitGroupRows.value.length >= 8) return;
+  exitGroupRows.value.push({ logic: "or", rules: [newExitRule("move")] });
+}
+function removeExitGroup(index: number) {
+  exitGroupRows.value.splice(index, 1);
+}
+function addExitRule(group: ExitGroupConfig) {
+  if (group.rules.length >= 8) return;
+  group.rules.push(newExitRule("move"));
+}
+function removeExitRule(group: ExitGroupConfig, index: number) {
+  group.rules.splice(index, 1);
+}
+function exitRuleWindowRows(rule: ExitRuleDefConfig): TimeWindowText[] {
+  return parseTimeWindows(rule.windows ?? "");
+}
+function setExitRuleWindow(rule: ExitRuleDefConfig, index: number, field: keyof TimeWindowText, value: string) {
+  const rows = exitRuleWindowRows(rule);
+  if (!rows[index]) return;
+  rows[index][field] = value;
+  rule.windows = encodeTimeWindows(rows);
+}
+function addExitRuleWindow(rule: ExitRuleDefConfig) {
+  const rows = exitRuleWindowRows(rule);
+  rows.push({ from: "14:45", to: "-" });
+  rule.windows = encodeTimeWindows(rows);
+}
+function removeExitRuleWindow(rule: ExitRuleDefConfig, index: number) {
+  const rows = exitRuleWindowRows(rule);
+  rows.splice(index, 1);
+  rule.windows = encodeTimeWindows(rows);
+}
+function setExitRuleNumber(rule: ExitRuleDefConfig, field: "threshold" | "startBar" | "bars", value: string) {
+  if (field === "threshold") rule.threshold = value;
+  else if (field === "startBar") rule.startBar = Number(value) || 1;
+  else rule.bars = Number(value) || 1;
+}
+function exitRuleLabel(rule: ExitRuleDefConfig): string {
+  if (rule.kind === "exitTime")
+    return `平仓时间 ${parseTimeWindows(rule.windows ?? "").map(timeWindowLabel).join(",") || "未设置"}`;
+  if (rule.kind === "stagnation")
+    return `盈利回落 第${rule.startBar}根起/${rule.bars}根`;
+  if (rule.kind === "hold") return `时间止损 ${rule.bars}根`;
+  return `${exitRuleKindLabels[rule.kind]} ${rule.threshold ?? ""}%`;
+}
 watch(entryRows, (rows) => { settings.entryWindows = encodeTimeWindows(rows); }, { deep: true });
 watch(exitRows, (rows) => { settings.exitWindows = encodeTimeWindows(rows); }, { deep: true });
 watch(() => settings.ruleTime, (on) => {
@@ -271,13 +430,15 @@ function removeWindow(kind: "entry" | "exit", index: number) {
 }
 const entryWindowLabels = computed(() => entryRows.value.map(timeWindowLabel));
 const exitWindowLabels = computed(() => exitRows.value.map(timeWindowLabel));
-const exitRulesSummary = computed(() => {
-  const parts: string[] = [];
-  if (exitWindowLabels.value.length) parts.push(`平仓时间 ${exitWindowLabels.value.join(",")}`);
-  if (settings.ruleStagnation === "1")
-    parts.push(`盈利回落 第${settings.stagnationStartBar}根起/${settings.stagnationBars}根`);
-  return parts.join(" + ") || "无";
-});
+const exitGroupSummaries = computed(() =>
+  exitGroupRows.value.map((group, i) => {
+    const names = group.rules.map(exitRuleLabel);
+    return `组${i + 1}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
+  }),
+);
+const exitRulesSummary = computed(() =>
+  exitGroupRows.value.length ? `${exitGroupSummaries.value.join(" / ")} 组间或` : "无",
+);
 
 watch(
   settings,
@@ -305,6 +466,8 @@ function onPeriodChange(next: KlinePeriod) {
   const saved = loadScopeParams(settings.securityId, next);
   if (saved) applyPeriodParams(settings, saved);
   syncWindowRows();
+  syncRuleGroups();
+  syncExitGroups();
   applyingScope = false;
   saveAutoTradeSettings(settings);
   saveScopeParams(settings.securityId, next, periodParamsFrom(settings));
@@ -325,6 +488,8 @@ function onSecurityChange(next: string) {
   // 新证券没有专属参数时用全局默认值，避免把上一只证券的仓位/阈值带过来。
   applyPeriodParams(settings, saved ?? defaultParams());
   syncWindowRows();
+  syncRuleGroups();
+  syncExitGroups();
   applyingScope = false;
   saveAutoTradeSettings(settings);
   saveScopeParams(next, period.value, periodParamsFrom(settings));
@@ -585,12 +750,13 @@ const effectiveParams = computed(() => {
   if (s.ruleChange === "1") on.push(`涨跌幅 ${s.changeThreshold}%`);
   if (s.ruleVolume === "1") on.push(`量倍数 ${s.volumeMultiple}倍`);
   if (s.ruleDeviation === "1") on.push(`均价线偏离 ${s.deviation}%`);
+  on.push(groupRows.value.length ? `规则组[${ruleGroupSummaries.value.join("/")}]组间或` : "组合且");
+  if (s.ruleLate === "1") on.push(`尾盘禁开${s.lateBars}根`);
   if (s.ruleTime === "1")
     on.push(`时间段 ${entryWindowLabels.value.join(",") || `${s.timeFrom}–${s.timeTo}`}`);
-  if (exitWindowLabels.value.length) on.push(`平仓时间[${exitWindowLabels.value.join(",")}]`);
-  if (s.ruleStagnation === "1")
-    on.push(`盈利回落(第${s.stagnationStartBar}根起/连续${s.stagnationBars}根)`);
-  return `${currentScope()} · ${s.direction === "both" ? "双向" : s.direction === "forward" ? "仅正T" : "仅反T"} · 规则[${on.join(" + ") || "无"}] · 平仓浮度 ${s.movePercent}% · 最多${s.maxCycles === "0" ? "不限" : s.maxCycles + "次"} · 每次T ${s.quantity} / 可做T ${s.tradableQuantity}`;
+  if (exitGroupRows.value.length)
+    on.push(`平仓规则组[${exitGroupSummaries.value.join("/")}]组间或`);
+  return `${currentScope()} · ${s.direction === "both" ? "双向" : s.direction === "forward" ? "仅正T" : "仅反T"} · 规则[${on.join(" + ") || "无"}] · 最多${s.maxCycles === "0" ? "不限" : s.maxCycles + "次"} · 每次T ${s.quantity} / 可做T ${s.tradableQuantity}`;
 });
 
 function chartGeometry(equity: EquityPoint[], sessionEnds: number[] = []) {
@@ -636,7 +802,7 @@ const geometry = computed(() =>
     <div class="lab-head">
       <div>
         <h2>自动做 T 模拟</h2>
-        <p>可组合信号（单根涨跌幅 / 成交量倍数 / 均价线偏离）+ 单股涨跌浮度 · 先回测验证，再实时模拟 · 不连接券商</p>
+        <p>可组合信号（单根涨跌幅 / 成交量倍数 / 均价线偏离）+ 可配置平仓规则 · 先回测验证，再实时模拟 · 不连接券商</p>
       </div>
       <div class="segmented">
         <button :class="{ active: mode === 'backtest' }" @click="mode = 'backtest'">历史回测</button>
@@ -710,14 +876,6 @@ const geometry = computed(() =>
             </select>
           </label>
 
-          <label class="lab-field">
-            <span>单股涨跌浮度（%）</span>
-            <input v-model="settings.movePercent" inputmode="decimal" />
-            <small class="lab-field-hint">
-              开仓后每股价差达到此百分比即平仓，不按总金额判断：默认 1.5%，100 股在 10 元股价上毛利约 15 元、1000 股约 150 元，数量越多盈利越大；费用会单独列出并从净收益扣除。真实K线会按该K线的最高/最低价判定，盘中触及目标价即成交，不要求收盘价达标。
-            </small>
-          </label>
-
           <div class="lab-field-row">
             <label class="lab-field">
               <span>最多次数（0不限）</span>
@@ -742,45 +900,62 @@ const geometry = computed(() =>
           </span>
         </button>
         <div v-show="showRules" class="lab-rules">
-          <div class="lab-rules-title">勾选的规则需同时满足</div>
-          <label class="lab-check" @click="onRuleLabelClick">
-            <input type="checkbox" v-model="settings.ruleChange" true-value="1" false-value="0" @click="onRuleInputClick" />
-            <span>单根K线涨跌幅（涨+卖出 / 跌-买入）</span>
-          </label>
-          <label class="lab-field lab-field-inline">
-            <span>涨跌幅阈值 %</span>
-            <input v-model="settings.changeThreshold" inputmode="decimal" :disabled="settings.ruleChange !== '1'" />
-          </label>
-          <label class="lab-check" @click="onRuleLabelClick">
-            <input type="checkbox" v-model="settings.ruleVolume" true-value="1" false-value="0" @click="onRuleInputClick" />
-            <span>成交量较上一根放大</span>
-          </label>
-          <label class="lab-field lab-field-inline">
-            <span>放大倍数（默认3）</span>
-            <input v-model="settings.volumeMultiple" inputmode="decimal" :disabled="settings.ruleVolume !== '1'" />
-          </label>
-          <label class="lab-check" @click="onRuleLabelClick">
-            <input type="checkbox" v-model="settings.ruleDeviation" true-value="1" false-value="0" @click="onRuleInputClick" />
-            <span>均价线偏离（原有规则）</span>
-          </label>
-          <label class="lab-field lab-field-inline">
-            <span>偏离 %</span>
-            <input v-model="settings.deviation" inputmode="decimal" :disabled="settings.ruleDeviation !== '1'" />
-          </label>
-          <label class="lab-check" @click="onRuleLabelClick">
-            <input type="checkbox" v-model="settings.ruleTime" true-value="1" false-value="0" @click="onRuleInputClick" />
-            <span>开仓时间段（可添加多个；结束留空或 - 表示到收盘）</span>
-          </label>
-          <div v-show="settings.ruleTime === '1'" class="lab-window-rows">
-            <div v-for="(row, i) in entryRows" :key="`e${i}`" class="lab-window-row">
-              <input v-model="row.from" inputmode="text" placeholder="09:38" />
-              <span>→</span>
-              <input v-model="row.to" inputmode="text" placeholder="15:00 或 -" />
-              <button @click="removeWindow('entry', i)">删除</button>
+          <div class="lab-rules-title">信号规则组合：{{ ruleLogicLabel }}</div>
+          <div class="lab-group-rows">
+            <div class="lab-group-title">
+              <span>规则组（最多8组；组间为「或」）</span>
+              <button @click="addRuleGroup">+ 添加规则组</button>
             </div>
-            <button class="lab-add-row" @click="addWindow('entry')">+ 添加开仓时间段</button>
-            <p class="lab-window-hint">勾选框控制该规则是否启用；时间段按「证券 + K线周期」独立保存，切换证券会载入该证券自己的时间段。</p>
+            <div v-for="(group, gi) in groupRows" :key="`g${gi}`" class="lab-rule-group">
+              <div class="lab-group-row">
+                <span class="lab-group-index">组{{ gi + 1 }}</span>
+                <select v-model="group.logic">
+                  <option value="and">且（全部满足）</option>
+                  <option value="or">或（任一满足）</option>
+                </select>
+                <button class="lab-remove-group" @click="removeRuleGroup(gi)">删除组</button>
+              </div>
+              <div v-for="(rule, ri) in group.rules" :key="`g${gi}r${ri}`" class="lab-rule-row">
+                <div class="lab-rule-head">
+                  <select :value="rule.kind" @change="rule.kind = ($event.target as HTMLSelectElement).value as RuleKindConfig; group.rules[ri] = newRule(rule.kind)">
+                    <option value="change">单根K线涨跌幅</option>
+                    <option value="volume">成交量放大倍数</option>
+                    <option value="deviation">均价线偏离</option>
+                    <option value="time">开仓时间</option>
+                  </select>
+                  <label v-if="rule.kind !== 'time'" class="lab-field lab-field-inline lab-rule-param">
+                    <span>{{ rule.kind === "volume" ? "倍数" : "阈值 %" }}</span>
+                    <input v-model="rule.threshold" inputmode="decimal" />
+                  </label>
+                  <button v-if="rule.kind !== 'time'" class="lab-rule-remove" @click="removeRule(group, ri)">删除规则</button>
+                </div>
+                <div v-if="rule.kind === 'time'" class="lab-rule-windows">
+                  <div v-for="(w, wi) in ruleWindowRows(rule)" :key="`g${gi}r${ri}w${wi}`" class="lab-window-row">
+                    <input :value="w.from" inputmode="text" placeholder="09:38" @input="setRuleWindow(rule, wi, 'from', ($event.target as HTMLInputElement).value)" />
+                    <span>→</span>
+                    <input :value="w.to" inputmode="text" placeholder="15:00 或 -" @input="setRuleWindow(rule, wi, 'to', ($event.target as HTMLInputElement).value)" />
+                    <button @click="removeRuleWindow(rule, wi)">删除</button>
+                  </div>
+                  <div class="lab-rule-actions">
+                    <button class="lab-add-row" @click="addRuleWindow(rule)">+ 添加开仓时间</button>
+                    <button class="lab-rule-remove" @click="removeRule(group, ri)">删除规则</button>
+                  </div>
+                </div>
+              </div>
+              <button class="lab-add-row" @click="addRule(group)">+ 添加规则</button>
+            </div>
+            <p class="lab-window-hint">
+              每条规则独立设置参数；组内按「且/或」判断，组间始终为「或」，任一组命中即开仓。开仓时间可作为普通规则参与组合；尾盘禁开仍为全局硬条件。规则按「证券 + K线周期」独立保存。
+            </p>
           </div>
+          <label class="lab-check" @click="onRuleLabelClick">
+            <input type="checkbox" v-model="settings.ruleLate" true-value="1" false-value="0" @click="onRuleInputClick" />
+            <span>尾盘禁开：收盘前 N 根K线不再开新仓（避免收盘强平随机决定盈亏）</span>
+          </label>
+          <label class="lab-field lab-field-inline">
+            <span>收盘前 N 根</span>
+            <input v-model="settings.lateBars" inputmode="numeric" :disabled="settings.ruleLate !== '1'" />
+          </label>
         </div>
 
         <button
@@ -790,35 +965,69 @@ const geometry = computed(() =>
         >
           <span class="lab-collapse-arrow">{{ showExitRules ? "▾" : "▸" }}</span>
           <span>平仓规则与平仓时间</span>
-          <span class="lab-collapse-tag" :class="{ off: !exitWindowLabels.length && settings.ruleStagnation !== '1' }">
+          <span class="lab-collapse-tag" :class="{ off: !exitGroupRows.length }">
             {{ exitRulesSummary }}
           </span>
         </button>
         <div v-show="showExitRules" class="lab-exit-rules">
-          <div class="lab-rules-title">平仓时间（默认不添加；结束留空或 - 表示到收盘）</div>
-          <div class="lab-window-rows">
-            <div v-for="(row, i) in exitRows" :key="`x${i}`" class="lab-window-row">
-              <input v-model="row.from" inputmode="text" placeholder="14:45" />
-              <span>→</span>
-              <input v-model="row.to" inputmode="text" placeholder="15:00 或 -" />
-              <button @click="removeWindow('exit', i)">删除</button>
+          <div class="lab-rules-title">平仓规则组合：{{ exitRulesSummary }}</div>
+          <div class="lab-group-rows">
+            <div class="lab-group-title">
+              <span>平仓规则组（最多8组；组间为「或」）</span>
+              <button @click="addExitGroup">+ 添加规则组</button>
             </div>
-            <button class="lab-add-row" @click="addWindow('exit')">+ 添加平仓时间</button>
-          </div>
-          <p class="lab-window-hint">未平仓腿进入该时段时按当前K线收盘价强制平仓；已有涨跌幅度触价优先。</p>
-          <label class="lab-check" @click="onRuleLabelClick">
-            <input type="checkbox" v-model="settings.ruleStagnation" true-value="1" false-value="0" @click="onRuleInputClick" />
-            <span>盈利回落平仓：开仓后盘中出现过优于开仓价的价格，连续 X 根未达单股浮度即平仓</span>
-          </label>
-          <div class="lab-field-row">
-            <label class="lab-field lab-field-inline">
-              <span>从第 N 根开始（默认1）</span>
-              <input v-model="settings.stagnationStartBar" inputmode="numeric" :disabled="settings.ruleStagnation !== '1'" />
-            </label>
-            <label class="lab-field lab-field-inline">
-              <span>连续 X 根（默认3）</span>
-              <input v-model="settings.stagnationBars" inputmode="numeric" :disabled="settings.ruleStagnation !== '1'" />
-            </label>
+            <div v-for="(group, gi) in exitGroupRows" :key="`xg${gi}`" class="lab-exit-group">
+              <div class="lab-group-row">
+                <span class="lab-group-index">组{{ gi + 1 }}</span>
+                <select v-model="group.logic">
+                  <option value="and">且（全部满足）</option>
+                  <option value="or">或（任一满足）</option>
+                </select>
+                <button class="lab-remove-group" @click="removeExitGroup(gi)">删除组</button>
+              </div>
+              <div v-for="(rule, ri) in group.rules" :key="`xg${gi}r${ri}`" class="lab-exit-rule-row">
+                <div class="lab-exit-rule-head">
+                  <select :value="rule.kind" @change="rule.kind = ($event.target as HTMLSelectElement).value as ExitRuleKindConfig; group.rules[ri] = newExitRule(rule.kind)">
+                    <option value="move">达到涨跌幅度（单股浮度）</option>
+                    <option value="stop">逆向止损</option>
+                    <option value="exitTime">到达平仓时间</option>
+                    <option value="stagnation">盈利回落平仓</option>
+                    <option value="hold">时间止损</option>
+                  </select>
+                  <label v-if="rule.kind === 'move' || rule.kind === 'stop' || rule.kind === 'hold'" class="lab-field lab-field-inline lab-rule-param">
+                    <span>{{ rule.kind === "hold" ? "根数" : "浮度 %" }}</span>
+                    <input :value="rule.kind === 'hold' ? rule.bars : rule.threshold" inputmode="decimal" @input="setExitRuleNumber(rule, rule.kind === 'hold' ? 'bars' : 'threshold', ($event.target as HTMLInputElement).value)" />
+                  </label>
+                  <div v-else-if="rule.kind === 'stagnation'" class="lab-exit-stagnation">
+                    <label class="lab-field lab-field-inline lab-rule-param">
+                      <span>从第N根</span>
+                      <input :value="rule.startBar" inputmode="numeric" @input="setExitRuleNumber(rule, 'startBar', ($event.target as HTMLInputElement).value)" />
+                    </label>
+                    <label class="lab-field lab-field-inline lab-rule-param">
+                      <span>连续X根</span>
+                      <input :value="rule.bars" inputmode="numeric" @input="setExitRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
+                    </label>
+                  </div>
+                  <button v-if="rule.kind !== 'exitTime'" class="lab-rule-remove" @click="removeExitRule(group, ri)">删除规则</button>
+                </div>
+                <div v-if="rule.kind === 'exitTime'" class="lab-rule-windows">
+                  <div v-for="(w, wi) in exitRuleWindowRows(rule)" :key="`xg${gi}r${ri}w${wi}`" class="lab-window-row">
+                    <input :value="w.from" inputmode="text" placeholder="14:45" @input="setExitRuleWindow(rule, wi, 'from', ($event.target as HTMLInputElement).value)" />
+                    <span>→</span>
+                    <input :value="w.to" inputmode="text" placeholder="15:00 或 -" @input="setExitRuleWindow(rule, wi, 'to', ($event.target as HTMLInputElement).value)" />
+                    <button @click="removeExitRuleWindow(rule, wi)">删除</button>
+                  </div>
+                  <div class="lab-rule-actions">
+                    <button class="lab-add-row" @click="addExitRuleWindow(rule)">+ 添加平仓时间</button>
+                    <button class="lab-rule-remove" @click="removeExitRule(group, ri)">删除规则</button>
+                  </div>
+                </div>
+              </div>
+              <button class="lab-add-row" @click="addExitRule(group)">+ 添加规则</button>
+            </div>
+            <p class="lab-window-hint">
+              组间为「或」，任一组命中即平仓；组内按「且/或」判断。每条规则独立设置参数：达到涨跌幅度/逆向止损按盘中目标价成交，其余按收盘价；收盘强平仍为全局硬条件。规则按「证券 + K线周期」独立保存。
+            </p>
           </div>
         </div>
 
@@ -998,7 +1207,7 @@ const geometry = computed(() =>
             </table>
           </div>
           <p class="lab-footnote">
-            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较；勾选多条规则时须在同一根上同时满足。涨跌幅与量倍数只决定<strong>开仓</strong>，单股涨跌浮度决定<strong>平仓</strong>：真实K线带最高/最低价，K线内触及目标价即按目标价平仓（「盘中最高/目标 ✓」），不必等收盘价达标；开仓当根不做盘中判定。已收盘交易日的末根不允许开新仓；当日未收盘时不强制平仓；启用「开仓时间段」后还需落在任一时段内（结束为空或 - 即到收盘）。平仓时间到点按收盘价强平；「盈利回落平仓」在盘中出现过盈利价后连续 X 根未达浮度时平仓，两者都不影响涨跌幅度触价优先。
+            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较；勾选多条规则时须在同一根上同时满足。涨跌幅与量倍数只决定<strong>开仓</strong>，平仓规则中的「达到涨跌幅度」决定<strong>平仓</strong>：真实K线带最高/最低价，K线内触及目标价即按目标价平仓（「盘中最高/目标 ✓」），不必等收盘价达标；开仓当根不做盘中判定。已收盘交易日的末根不允许开新仓；当日未收盘时不强制平仓；启用「开仓时间段」后还需落在任一时段内（结束为空或 - 即到收盘）。平仓时间到点按收盘价强平；「盈利回落平仓」在盘中出现过盈利价后连续 X 根未达浮度时平仓，两者都不影响涨跌幅度触价优先。
           </p>
         </div>
 
@@ -1061,7 +1270,7 @@ const geometry = computed(() =>
                 </tr>
               </tbody>
             </table>
-            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低均价线偏离阈值或单股涨跌浮度百分比。</p>
+            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低开仓规则阈值，或调低平仓规则中「达到涨跌幅度」的浮度百分比。</p>
           </div>
           <p v-for="n in shown.notes" :key="n" class="lab-note">{{ n }}</p>
         </div>

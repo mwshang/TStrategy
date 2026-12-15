@@ -10,6 +10,11 @@ import {
   saveAutoTradeSettings,
   saveScopeParams,
   scopeKey,
+  encodeRuleGroups,
+  parseRuleGroups,
+  encodeExitGroups,
+  parseExitGroups,
+  defaultExitGroups,
 } from "./autoTradeSettings";
 
 describe("按证券 + 周期隔离的做T参数", () => {
@@ -69,7 +74,7 @@ describe("按证券 + 周期隔离的做T参数", () => {
     expect(saved?.ruleChange).toBe("0");
     expect(saved?.ruleVolume).toBe("1");
     expect(saved?.volumeMultiple).toBe("4");
-    expect(saved?.changeThreshold).toBe("2.5");
+    expect(saved?.changeThreshold).toBe("1.2");
     expect(loadScopeParams("sh600519", "15")?.tradableQuantity).toBeUndefined();
   });
 
@@ -180,5 +185,161 @@ describe("按证券 + 周期隔离的做T参数", () => {
       JSON.stringify({ ...autoTradeDefaults(), ruleStagnation: "yes" }),
     );
     expect(loadAutoTradeSettings().ruleStagnation).toBe("0");
+  });
+
+  it("逆向止损、尾盘禁开与规则组合按证券+周期保存，旧存档缺字段时用新默认值", () => {
+    const d = autoTradeDefaults();
+    expect(d.ruleLogic).toBe("and");
+    expect(d.ruleStop).toBe("1");
+    expect(d.stopPercent).toBe("1");
+    expect(d.ruleLate).toBe("1");
+    expect(d.lateBars).toBe("4");
+    expect(d.quantity).toBe("500");
+    expect(d.changeThreshold).toBe("1.2");
+
+    const p = periodParamsFrom(d);
+    p.ruleLogic = "or";
+    p.ruleStop = "0";
+    p.stopPercent = "1.5";
+    p.ruleLate = "0";
+    p.lateBars = "6";
+    saveScopeParams("sh600975", "15", p);
+    const saved = loadScopeParams("sh600975", "15")!;
+    expect(saved.ruleLogic).toBe("or");
+    expect(saved.ruleStop).toBe("0");
+    expect(saved.stopPercent).toBe("1.5");
+    expect(saved.ruleLate).toBe("0");
+    expect(saved.lateBars).toBe("6");
+    expect(loadScopeParams("sh600519", "15")?.ruleLogic).toBeUndefined();
+
+    const legacyParams = { ...p } as unknown as Record<string, string>;
+    delete legacyParams.ruleLogic;
+    delete legacyParams.ruleStop;
+    delete legacyParams.stopPercent;
+    delete legacyParams.ruleLate;
+    delete legacyParams.lateBars;
+    localStorage.setItem(
+      "t-calculator.autotrade.scopes.v1",
+      JSON.stringify({ "sh600975|5": legacyParams }),
+    );
+    const legacy = loadScopeParams("sh600975", "5")!;
+    expect(legacy.ruleLogic).toBe("and");
+    expect(legacy.ruleStop).toBe("1");
+    expect(legacy.lateBars).toBe("4");
+  });
+
+  it("独立规则与参数可编解码，并按证券 + 周期独立保存", () => {
+    const groups = [
+      {
+        logic: "and" as const,
+        rules: [
+          { kind: "change" as const, threshold: "1.5" },
+          { kind: "volume" as const, threshold: "2.5" },
+        ],
+      },
+      {
+        logic: "or" as const,
+        rules: [
+          { kind: "deviation" as const, threshold: "0.8" },
+          { kind: "time" as const, windows: "09:38~-;13:00~13:30" },
+        ],
+      },
+    ];
+    const encoded = encodeRuleGroups(groups);
+    expect(parseRuleGroups(encoded)).toEqual(groups);
+    expect(parseRuleGroups("and:c,v|or:t", {
+      changeThreshold: "1.2", volumeMultiple: "2", ruleTime: "1", entryWindows: "09:40~-",
+    })).toEqual([
+      {
+        logic: "and",
+        rules: [
+          { kind: "change", threshold: "1.2" },
+          { kind: "volume", threshold: "2" },
+          { kind: "time", windows: "09:40~-" },
+        ],
+      },
+      { logic: "or", rules: [{ kind: "time", windows: "09:40~-" }] },
+    ]);
+    expect(parseRuleGroups("").map((g) => g.rules.map((r) => r.kind))).toEqual([["change", "volume"]]);
+
+    const p = periodParamsFrom(autoTradeDefaults());
+    p.ruleGroups = encoded;
+    saveScopeParams("sh600975", "15", p);
+    expect(loadScopeParams("sh600975", "15")?.ruleGroups).toBe(encoded);
+    expect(loadScopeParams("sh600519", "15")).toBeNull();
+
+    const s = autoTradeDefaults();
+    s.ruleGroups = encoded;
+    saveAutoTradeSettings(s);
+    expect(loadAutoTradeSettings().ruleGroups).toBe(encoded);
+  });
+});
+
+describe("平仓规则组持久化", () => {
+  beforeEach(() => localStorage.clear());
+
+  it("默认组含达到涨跌幅度与逆向止损，编解码可往返", () => {
+    const groups = defaultExitGroups();
+    expect(groups[0].rules.map((r) => r.kind)).toEqual(["move", "stop"]);
+    expect(parseExitGroups(encodeExitGroups(groups))).toEqual(
+      parseExitGroups(encodeExitGroups(groups)),
+    );
+  });
+
+  it("独立规则参数（浮度/时间段/根数）编解码不丢失", () => {
+    const groups = [
+      {
+        logic: "and" as const,
+        rules: [
+          { kind: "move" as const, threshold: "2.2" },
+          { kind: "exitTime" as const, windows: "14:45~-;14:55~15:00" },
+          { kind: "stagnation" as const, startBar: 2, bars: 4 },
+          { kind: "hold" as const, bars: 6 },
+        ],
+      },
+      { logic: "or" as const, rules: [{ kind: "stop" as const, threshold: "0.8" }] },
+    ];
+    const encoded = encodeExitGroups(groups);
+    expect(parseExitGroups(encoded)).toEqual(groups);
+    const legacy = { movePercent: "1.5", ruleStop: "1", stopPercent: "1" };
+    expect(parseExitGroups("bad-format", legacy)).toEqual(parseExitGroups("", legacy));
+  });
+
+  it("旧存档缺 exitRuleGroups 时按旧开关迁移，并按证券 + 周期独立保存", () => {
+    const legacy = {
+      movePercent: "2.5",
+      exitWindows: "14:45~-",
+      ruleStagnation: "1",
+      stagnationStartBar: "2",
+      stagnationBars: "5",
+      ruleStop: "1",
+      stopPercent: "0.8",
+      maxHoldBars: "6",
+    };
+    const migrated = parseExitGroups("", legacy);
+    expect(migrated[0].rules.map((r) => r.kind)).toEqual([
+      "move", "exitTime", "stagnation", "stop", "hold",
+    ]);
+    expect(migrated[0].rules[0]).toEqual({ kind: "move", threshold: "2.5" });
+    expect(migrated[0].rules[2]).toEqual({ kind: "stagnation", startBar: 2, bars: 5 });
+
+    const p = periodParamsFrom(autoTradeDefaults());
+    p.exitRuleGroups = encodeExitGroups(migrated);
+    saveScopeParams("sh600975", "15", p);
+    expect(loadScopeParams("sh600975", "15")?.exitRuleGroups).toBe(p.exitRuleGroups);
+    expect(loadScopeParams("sh600519", "15")).toBeNull();
+
+    const s = autoTradeDefaults();
+    s.exitRuleGroups = p.exitRuleGroups;
+    saveAutoTradeSettings(s);
+    expect(loadAutoTradeSettings().exitRuleGroups).toBe(p.exitRuleGroups);
+
+    // 旧存档（无新字段）读取后自动补齐为默认组
+    const old = autoTradeDefaults();
+    delete (old as unknown as Record<string, unknown>).exitRuleGroups;
+    localStorage.setItem("t-calculator.autotrade.v1", JSON.stringify(old));
+    expect(loadAutoTradeSettings().exitRuleGroups).toBe(
+      encodeExitGroups(defaultExitGroups()),
+    );
   });
 });

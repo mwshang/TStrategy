@@ -318,6 +318,149 @@
   color: #9aa8b9;
   cursor: not-allowed;
 }
+.lab-group-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px dashed #cbd7e6;
+  border-radius: 6px;
+  background: #fff;
+}
+.lab-group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: #3c5878;
+}
+.lab-group-title button,
+.lab-group-row button {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid #cbd7e6;
+  border-radius: 5px;
+  background: #f4f7fb;
+  color: #3c5878;
+  font-size: 11px;
+  cursor: pointer;
+}
+.lab-group-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lab-group-index {
+  flex: 0 0 30px;
+  font-size: 11px;
+  color: #5b6b7c;
+}
+/* Compact selects must override the global control padding (8px 10px),
+   otherwise a 28px box with 18px line-height clips the label vertically. */
+.lab-group-row select {
+  height: 32px;
+  padding: 0 26px 0 8px;
+  line-height: 30px;
+  border: 1px solid #d6e0ed;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #3c4d61;
+}
+.lab-group-row .lab-check {
+  font-size: 11px;
+}
+.lab-rule-group,
+.lab-exit-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid #dce5f0;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.lab-remove-group,
+.lab-rule-remove {
+  margin-left: auto;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid #cbd7e6;
+  border-radius: 5px;
+  background: #f4f7fb;
+  color: #3c5878;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.lab-rule-remove {
+  color: #a4555c;
+  border-color: #e3c9cd;
+  background: #fff6f7;
+}
+.lab-rule-row,
+.lab-exit-rule-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid #e0e8f2;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(32, 49, 73, 0.04);
+}
+.lab-rule-head,
+.lab-exit-rule-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lab-rule-head > select,
+.lab-exit-rule-head > select {
+  flex: 1 1 130px;
+  min-width: 120px;
+  height: 32px;
+  padding: 0 26px 0 8px;
+  line-height: 30px;
+  border: 1px solid #d6e0ed;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #3c4d61;
+}
+.lab-rule-param {
+  flex: 1 1 130px;
+}
+.lab-rule-param > span {
+  flex: 0 0 48px;
+}
+.lab-rule-windows {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lab-rule-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lab-rule-actions .lab-add-row {
+  align-self: auto;
+}
+.lab-rule-actions .lab-rule-remove {
+  margin-left: auto;
+}
+.lab-exit-stagnation {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lab-exit-stagnation .lab-rule-param > span {
+  flex: 0 0 64px;
+}
 .lab-quick,
 .lab-actions {
   display: flex;

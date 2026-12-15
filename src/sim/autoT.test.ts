@@ -721,3 +721,443 @@ describe("多日日内独立回测", () => {
     expect(r.diagnostics[3].closed).toBe("当日收盘平仓");
   });
 });
+
+describe("规则组合、逆向止损与尾盘禁开", () => {
+  const changeOrVolume = {
+    change: true,
+    changeThreshold: "2",
+    volume: true,
+    volumeMultiple: "2",
+    deviation: false,
+  };
+
+  it("组合为或时任一规则满足即可开仓，且仍要求量比单独触发的价格方向", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10", volume: "100" },
+      { time: "T1", price: "9.9", volume: "400" },
+      { time: "T2", price: "9.9", volume: "400" },
+    ];
+    const config = (logic: "and" | "or") =>
+      cfg({
+        direction: "forward",
+        rules: { ...changeOrVolume, logic },
+        movePercent: "50",
+        maxCycles: 1,
+      });
+    const or = runAutoT(config("or"), bars);
+    expect(or.trades.filter((t) => t.side === "buy")).toHaveLength(1);
+    expect(or.trades[0].reason).toContain("量3.00倍");
+    expect(or.trades[0].reason).not.toContain("跌幅");
+
+    const and = runAutoT(config("and"), bars);
+    expect(and.trades).toHaveLength(0);
+    expect(and.diagnostics[1].detail).toContain("组合 且");
+  });
+
+  it("自定义规则组：组内且/或可不同，任一组命中即可开仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10", volume: "100" },
+      { time: "T1", price: "9.8", volume: "100" },
+      { time: "T2", price: "9.8", volume: "100" },
+    ];
+    const rules = {
+      ...changeOrVolume,
+      deviation: true,
+      groups: [
+        { logic: "and" as const, change: true, volume: true, deviation: false },
+        { logic: "or" as const, change: true, volume: false, deviation: true },
+      ],
+    };
+    const grouped = runAutoT(
+      cfg({ direction: "forward", rules, movePercent: "50", maxCycles: 1 }),
+      bars,
+    );
+    expect(grouped.trades.filter((t) => t.side === "buy")).toHaveLength(1);
+    expect(grouped.trades[0].reason).toContain("组[涨跌幅或均价线偏离]");
+    expect(grouped.trades[0].reason).toContain("低于均价线");
+    expect(grouped.diagnostics[1].detail).toContain("规则组");
+
+    // 同样的数据下，单一「且」组合要求涨跌幅与量倍数同时成立，不会开仓。
+    const single = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: { ...changeOrVolume, deviation: false, logic: "and" },
+        movePercent: "50",
+        maxCycles: 1,
+      }),
+      bars,
+    );
+    expect(single.trades).toHaveLength(0);
+  });
+
+  it("规则组内被全局关闭的信号不参与判断，所有组无可用规则时不开仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10", volume: "100" },
+      { time: "T1", price: "9.8", volume: "400" },
+      { time: "T2", price: "9.8", volume: "100" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: {
+          ...changeOrVolume,
+          deviation: false,
+          groups: [{ logic: "and", change: false, volume: false, deviation: true }],
+        },
+        movePercent: "50",
+        maxCycles: 1,
+      }),
+      bars,
+    );
+    expect(r.trades).toHaveLength(0);
+    expect(r.diagnostics[1].detail).toContain("规则组无可用规则");
+  });
+
+  it("独立规则各自带参数，开仓时间可作为组内规则参与判断", () => {
+    const bars: PricePoint[] = [
+      { time: "09/15 09:30", price: "10", volume: "100" },
+      { time: "09/15 09:45", price: "9.8", volume: "400" },
+      { time: "09/15 10:00", price: "9.8", volume: "400" },
+      { time: "09/15 14:00", price: "9.7", volume: "400" },
+    ];
+    const groups = [
+      {
+        logic: "and" as const,
+        rules: [
+          { kind: "change" as const, threshold: "1.5" },
+          { kind: "volume" as const, threshold: "3" },
+          { kind: "time" as const, windows: "09:38~10:00" },
+        ],
+      },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: { ...changeOrVolume, deviation: false, groups },
+        movePercent: "50",
+        maxCycles: 2,
+      }),
+      bars,
+    );
+    expect(r.trades.filter((t) => t.side === "buy")).toHaveLength(1);
+    expect(r.trades[0].reason).toContain("组[涨跌幅 1.5且量倍数 3且开仓时间]");
+    expect(r.diagnostics[1].detail).toContain("时间09:38–10:00✓");
+    expect(r.diagnostics[3].detail).toContain("时间09:38–10:00✗");
+    expect(r.notes.some((n) => n.includes("多规则组合"))).toBe(true);
+
+    const noTime = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: {
+          ...changeOrVolume,
+          deviation: false,
+          groups: [{ logic: "and", rules: [{ kind: "change", threshold: "1.5" }] }],
+        },
+        movePercent: "50",
+        maxCycles: 2,
+      }),
+      bars,
+    );
+    expect(noTime.trades.filter((t) => t.side === "buy")).toHaveLength(1);
+  });
+
+  it("逆向止损按盘中最低价成交，并优先于盈利触价", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.9" },
+      { time: "T2", price: "9.95", high: "10", low: "9.78" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: {
+          change: false,
+          changeThreshold: "0",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: true,
+          stop: true,
+          stopPercent: "1",
+        },
+        deviation: "0.5",
+        movePercent: "2",
+        maxCycles: 1,
+      }),
+      bars,
+    );
+    expect(r.trades.filter((t) => t.side === "buy")).toHaveLength(1);
+    expect(r.diagnostics[2].exitDetail).toContain("止损最低");
+    expect(r.diagnostics[2].closed).toBe("达到逆向止损");
+    expect(r.cycles[0].closePrice).toBe("9.80");
+    expect(new Decimal(r.cycles[0].net).lt(0)).toBe(true);
+    expect(r.notes.some((n) => n.includes("逆向止损"))).toBe(true);
+  });
+
+  it("尾盘禁开只挡住每个交易日最后N根，下一日首段仍可开仓", () => {
+    const bars = [
+      "10", "10", "9.7", "10", "10",
+      "10", "9.7", "10", "10", "10",
+    ].map((price, i) => ({ time: `T${i}`, price }));
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: { ...changeOrVolume, volume: false, lateBars: 3 },
+        movePercent: "50",
+        maxCycles: 1,
+        sessionEnds: [4],
+      }),
+      bars,
+    );
+    expect(r.diagnostics[2].blocked).toBe("临近收盘（最后3根）禁止开仓");
+    expect(r.diagnostics[6].action).toBe("正T买入");
+    expect(r.trades.filter((t) => t.side === "buy")).toHaveLength(1);
+    expect(r.notes.some((n) => n.includes("尾盘禁开"))).toBe(true);
+  });
+});
+
+describe("平仓规则组（独立规则参数）", () => {
+  const entry = {
+    change: false,
+    changeThreshold: "0",
+    volume: false,
+    volumeMultiple: "0",
+    deviation: true,
+  };
+  const bars: PricePoint[] = [
+    { time: "09/15 09:30", price: "10" },
+    { time: "09/15 09:45", price: "9.9" },
+    { time: "09/15 10:00", price: "9.95", high: "10.20", low: "9.88" },
+    { time: "09/15 10:15", price: "9.95", high: "10.20", low: "9.88" },
+    { time: "09/15 10:30", price: "9.95" },
+  ];
+  const withRules = (over: Partial<AutoTConfig> = {}) =>
+    cfg({ direction: "forward", rules: entry, deviation: "0.5", maxCycles: 1, ...over });
+
+  it("组内「或」任一条命中即按该组规则平仓，盘中触价按目标价成交", () => {
+    const r = runAutoT(
+      withRules({
+        exitGroups: [
+          {
+            logic: "or",
+            rules: [
+              { kind: "move", threshold: "1.5" },
+              { kind: "stop", threshold: "1" },
+            ],
+          },
+        ],
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toContain("组1[达到涨跌幅度]");
+    expect(r.cycles[0].closePrice).toBe("10.05");
+    expect(r.diagnostics[2].exitDetail).toContain("平仓规则组");
+    expect(r.notes.some((n) => n.includes("平仓规则组"))).toBe(true);
+  });
+
+  it("组内「且」必须全部满足，未满足时不会被其他旧平仓条件抢先平仓", () => {
+    const r = runAutoT(
+      withRules({
+        exitWindows: "09:45~-",
+        stagnation: { enabled: true, startBar: 1, bars: 1 },
+        maxHoldBars: 1,
+        exitGroups: [
+          {
+            logic: "and",
+            rules: [
+              { kind: "move", threshold: "1.5" },
+              { kind: "exitTime", windows: "10:15~10:45" },
+            ],
+          },
+        ],
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toContain("组1[达到涨跌幅度且到达平仓时间]");
+    expect(r.cycles[0].closeTime).toBe("09/15 10:15");
+    expect(r.diagnostics[2].exitDetail).toContain("到达平仓时间✗");
+  });
+
+  it("组间为「或」：第二组命中也能平仓，并标注命中组", () => {
+    const r = runAutoT(
+      withRules({
+        exitGroups: [
+          { logic: "or", rules: [{ kind: "hold", bars: 8 }] },
+          { logic: "or", rules: [{ kind: "move", threshold: "1.5" }] },
+        ],
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toContain("组2[达到涨跌幅度]");
+  });
+
+  it("逆向止损规则组内优先按不利目标价成交", () => {
+    const r = runAutoT(
+      withRules({
+        exitGroups: [
+          {
+            logic: "or",
+            rules: [
+              { kind: "move", threshold: "5" },
+              { kind: "stop", threshold: "0.2" },
+            ],
+          },
+        ],
+      }),
+      [
+        { time: "09/15 09:30", price: "10" },
+        { time: "09/15 09:45", price: "9.9" },
+        { time: "09/15 10:00", price: "9.95", high: "10.20", low: "9.88" },
+      ],
+    );
+    expect(r.cycles[0].closeReason).toContain("达到逆向止损");
+    expect(r.cycles[0].closePrice).toBe("9.88");
+  });
+
+  it("盈利回落作为独立规则自带起始根数与连续根数", () => {
+    const r = runAutoT(
+      withRules({
+        exitGroups: [
+          {
+            logic: "or",
+            rules: [{ kind: "stagnation", startBar: 1, bars: 2 }],
+          },
+        ],
+      }),
+      [
+        { time: "09/15 09:30", price: "10" },
+        { time: "09/15 09:45", price: "9.9" },
+        { time: "09/15 10:00", price: "9.90", high: "9.95", low: "9.89" },
+        { time: "09/15 10:15", price: "9.90", high: "9.95", low: "9.89" },
+      ],
+    );
+    expect(r.cycles[0].closeReason).toContain("组1[盈利回落平仓]");
+    expect(r.cycles[0].closeTime).toBe("09/15 10:15");
+    expect(r.diagnostics[3].exitDetail).toContain("盈利回落平仓✓");
+  });
+
+  it("规则组参数无效时给出明确校验错误", () => {
+    expect(() =>
+      runAutoT(
+        withRules({
+          exitGroups: [{ logic: "or", rules: [{ kind: "stop", threshold: "0" }] }],
+        }),
+        bars,
+      ),
+    ).toThrow("止损浮度须大于 0");
+    expect(() =>
+      runAutoT(
+        withRules({
+          exitGroups: [{ logic: "and", rules: [{ kind: "hold", bars: 0 }] }],
+        }),
+        bars,
+      ),
+    ).toThrow("根数须为不小于1的整数");
+  });
+});
+
+describe("规则组诊断的方向说明", () => {
+  const groupRules = {
+    change: true,
+    changeThreshold: "1.2",
+    volume: true,
+    volumeMultiple: "2.4",
+    deviation: false,
+    groups: [
+      {
+        logic: "and" as const,
+        rules: [
+          { kind: "change" as const, threshold: "1.2" },
+          { kind: "volume" as const, threshold: "2.4" },
+          { kind: "time" as const, windows: "09:38~-" },
+        ],
+      },
+    ],
+  };
+  // 09:45 上涨 2.06%、量比 2.48、时间 09:38–15:00：数值条件全部满足。
+  const bars: PricePoint[] = [
+    { time: "09/15 09:30", price: "10", volume: "100" },
+    { time: "09/15 09:45", price: "10.21", volume: "348" },
+    { time: "09/15 10:00", price: "10.21", volume: "500" },
+  ];
+
+  it("日志的涨跌✓只是数值判定；仅正T时上涨不符合方向要求，明确给出未开仓原因", () => {
+    const r = runAutoT(
+      cfg({ direction: "forward", rules: groupRules, movePercent: "50" }),
+      bars,
+    );
+    expect(r.trades).toHaveLength(0);
+    const detail = r.diagnostics[1].detail;
+    expect(detail).toContain("涨跌+2.10%/1.2%✓");
+    expect(detail).toContain("时间09:38–15:00✓");
+    expect(detail).toContain("方向[仅正T] 正T✗");
+    expect(detail).toContain("正T需当根下跌、反T需当根上涨");
+    expect(r.diagnostics[1].blocked).toBe("涨跌方向与做T方向不符（正T需跌/反T需涨）");
+  });
+
+  it("同一根上涨K线在双向模式下由反T腿命中，诊断同步显示反T✓", () => {
+    const r = runAutoT(
+      cfg({ direction: "both", rules: groupRules, movePercent: "50" }),
+      bars,
+    );
+    expect(r.trades[0].side).toBe("sell");
+    expect(r.diagnostics[1].detail).toContain("方向[双向] 正T✗/反T✓");
+  });
+});
+
+describe("独立规则组（旧开关全部关闭）", () => {
+  // 界面上的规则组模式：change/volume/deviation 旧开关均为 false，
+  // 信号完全由 groups 提供；这里保证不会被旧开关的空检查提前拦截。
+  const groupRules = {
+    change: false,
+    changeThreshold: "1.2",
+    volume: false,
+    volumeMultiple: "2",
+    deviation: false,
+    logic: "and" as const,
+    groups: [
+      {
+        logic: "and" as const,
+        rules: [
+          { kind: "change" as const, threshold: "2" },
+          { kind: "volume" as const, threshold: "2" },
+          { kind: "time" as const, windows: "09:38~-" },
+        ],
+      },
+    ],
+    stop: false,
+    stopPercent: "1",
+    lateBars: 0,
+    time: false,
+  };
+  // 09:45 收盘 4.75：相对昨收 4.85 下跌 2.06%，量比 248/100 = 2.48 倍。
+  const bars: PricePoint[] = [
+    { time: "09/15 09:30", price: "4.85", volume: "100" },
+    { time: "09/15 09:45", price: "4.75", volume: "348" },
+    { time: "09/15 10:00", price: "4.75", volume: "400" },
+  ];
+
+  it("旧开关全关时规则组仍能触发正T买入", () => {
+    const r = runAutoT(
+      cfg({ direction: "forward", rules: groupRules, movePercent: "50" }),
+      bars,
+    );
+    expect(r.trades.filter((t) => t.side === "buy")).toHaveLength(1);
+    expect(r.trades[0].side).toBe("buy");
+    expect(r.trades[0].time).toBe("09/15 09:45");
+    expect(r.trades[0].reason).toContain("组[涨跌幅 2且量倍数 2且开仓时间]");
+    expect(r.diagnostics[1].detail).toContain("方向[仅正T] 正T✓");
+    expect(r.diagnostics[1].blocked).toBeNull();
+  });
+
+  it("双向模式下同一根下跌K线只由正T腿开仓，诊断不再误报方向不符", () => {
+    const r = runAutoT(
+      cfg({ direction: "both", rules: groupRules, movePercent: "50" }),
+      bars,
+    );
+    expect(r.trades[0].side).toBe("buy");
+    expect(r.diagnostics[1].detail).toContain("方向[双向] 正T✓/反T✗");
+  });
+});
