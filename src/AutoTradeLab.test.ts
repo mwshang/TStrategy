@@ -236,7 +236,7 @@ describe("规则勾选状态", () => {
     expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(2);
 
     // 默认组里加一条规则并改成盈利回落，摘要应同步
-    await wrapper.find(".lab-exit-group > .lab-add-row").trigger("click");
+    await wrapper.find(".lab-exit-group .lab-group-body > .lab-add-row").trigger("click");
     expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(3);
     await wrapper.findAll(".lab-exit-rule-head select")[2].setValue("stagnation");
     expect(exitBtn.text()).toContain("盈利回落");
@@ -340,12 +340,12 @@ describe("回测结果展示", () => {
     await exitBtn.trigger("click");
     // 默认平仓规则组：达到涨跌幅度 + 逆向止损
     expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(2);
-    await wrapper.find(".lab-exit-group > .lab-add-row").trigger("click");
+    await wrapper.find(".lab-exit-group .lab-group-body > .lab-add-row").trigger("click");
     await wrapper.findAll(".lab-exit-rule-head select")[2].setValue("exitTime");
     expect(wrapper.findAll(".lab-exit-rules .lab-window-row")).toHaveLength(1);
     await wrapper.find(".lab-exit-rules .lab-rule-windows .lab-add-row").trigger("click");
     expect(wrapper.findAll(".lab-exit-rules .lab-window-row")).toHaveLength(2);
-    await wrapper.find(".lab-exit-group > .lab-add-row").trigger("click");
+    await wrapper.find(".lab-exit-group .lab-group-body > .lab-add-row").trigger("click");
     await wrapper.findAll(".lab-exit-rule-head select")[3].setValue("stagnation");
     expect(exitBtn.text()).toContain("盈利回落");
 
@@ -448,5 +448,64 @@ describe("回测结果展示", () => {
     await wrapper.findAll(".lab-rule-group")[1].findAll(".lab-rule-row button")[0].trigger("click");
     expect(wrapper.findAll(".lab-rule-group")).toHaveLength(2);
     expect(wrapper.findAll(".lab-rule-group")[1].findAll(".lab-rule-row")).toHaveLength(1);
+  });
+});
+
+describe("连续涨跌规则界面", () => {
+  it("可选择连续涨跌规则并设置幅度与连续根数，且按作用域持久化", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const rulesBtn = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("做T触发规则"))!;
+    await rulesBtn.trigger("click");
+    const row = wrapper.find(".lab-rule-row");
+    await row.find("select").setValue("streak");
+    const params = wrapper.findAll(".lab-rule-row .lab-rule-param");
+    // 默认规则组还有第二条「成交量放大倍数」规则
+    expect(params.map((p) => p.find("span").text())).toEqual(["幅度 %", "连续根数", "倍数"]);
+    expect((params[0].find("input").element as HTMLInputElement).value).toBe("5");
+    expect((params[1].find("input").element as HTMLInputElement).value).toBe("3");
+    expect(wrapper.find(".lab-rule-row").text()).toContain("连涨触发反T");
+
+    await params[1].find("input").setValue("4");
+    await flushPromises();
+    expect(rulesBtn.text()).toContain("连续涨跌 5%/4根");
+    const saved = JSON.parse(localStorage.getItem("t-calculator.autotrade.v1") ?? "{}");
+    expect(saved.ruleGroups).toContain('"bars":4');
+  });
+});
+
+describe("规则组命名、收缩与连续涨跌周期", () => {
+  it("默认组名为子规则名组合，可重命名、可收缩，连续涨跌可指定K线周期", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const rulesBtn = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("做T触发规则"))!;
+    await rulesBtn.trigger("click");
+    const group = wrapper.find(".lab-rule-group");
+    const nameInput = group.find(".lab-group-name");
+    expect((nameInput.element as HTMLInputElement).value).toBe("涨跌1.2且量倍数2");
+    await nameInput.setValue("早盘信号");
+    expect(rulesBtn.text()).toContain("组1「早盘信号」");
+
+    await group.find(".lab-group-toggle").trigger("click");
+    expect(hidden(".lab-group-body")).toBe(true);
+    await group.find(".lab-group-toggle").trigger("click");
+    expect(hidden(".lab-group-body")).toBe(false);
+
+    await wrapper.find(".lab-rule-row select").setValue("streak");
+    const periodSelect = wrapper.find(".lab-rule-period");
+    expect(periodSelect.exists()).toBe(true);
+    expect((periodSelect.element as HTMLSelectElement).value).toBe("5");
+    await periodSelect.setValue("15");
+    await flushPromises();
+    expect(rulesBtn.text()).toContain("连续涨跌 5%/3根·15分钟");
+    const saved = JSON.parse(localStorage.getItem("t-calculator.autotrade.v1") ?? "{}");
+    expect(saved.ruleGroups).toContain('"name":"早盘信号"');
+    expect(saved.ruleGroups).toContain('"period":"15"');
   });
 });

@@ -1161,3 +1161,134 @@ describe("独立规则组（旧开关全部关闭）", () => {
     expect(r.diagnostics[1].detail).toContain("方向[双向] 正T✓/反T✗");
   });
 });
+
+describe("连续涨跌开仓规则", () => {
+  const streakRules = (threshold = "5", bars = 3) => ({
+    change: false,
+    changeThreshold: "2",
+    volume: false,
+    volumeMultiple: "2",
+    deviation: false,
+    logic: "and" as const,
+    groups: [
+      {
+        logic: "and" as const,
+        rules: [{ kind: "streak" as const, threshold, bars }],
+      },
+    ],
+    stop: false,
+    stopPercent: "1",
+    lateBars: 0,
+    time: false,
+  });
+  // 3 根连续上涨（+2.00%、+1.96%、+1.15%），累计 +5.20%。
+  const rising = points(["10.00", "10.20", "10.40", "10.52", "10.52"]);
+  // 3 根连续下跌，累计 -5.20%。
+  const falling = points(["10.00", "9.80", "9.60", "9.48", "9.48"]);
+  const streakCfg = (over: Partial<AutoTConfig> = {}) =>
+    cfg({ rules: streakRules(), movePercent: "50", forceCloseAtEnd: true, ...over });
+
+  it("连续上涨达到幅度时触发反T卖出，正T不触发", () => {
+    const r = runAutoT(streakCfg({ direction: "reverse" }), rising);
+    expect(r.trades[0].side).toBe("sell");
+    expect(r.trades[0].price).toBe("10.52");
+    expect(r.trades[0].reason).toContain("连涨3根");
+    expect(r.diagnostics[3].detail).toContain("连续涨5.20%/5%/3根·当前周期✓");
+    expect(runAutoT(streakCfg({ direction: "forward" }), rising).trades).toHaveLength(0);
+  });
+
+  it("连续下跌达到幅度时触发正T买入，反T不触发", () => {
+    const r = runAutoT(streakCfg({ direction: "forward" }), falling);
+    expect(r.trades[0].side).toBe("buy");
+    expect(r.trades[0].price).toBe("9.48");
+    expect(r.trades[0].reason).toContain("连跌3根");
+    expect(runAutoT(streakCfg({ direction: "reverse" }), falling).trades).toHaveLength(0);
+  });
+
+  it("双向模式下按连涨/连跌各自选择反T/正T", () => {
+    expect(runAutoT(streakCfg({ direction: "both" }), rising).trades[0].side).toBe("sell");
+    expect(runAutoT(streakCfg({ direction: "both" }), falling).trades[0].side).toBe("buy");
+  });
+
+  it("累计幅度未达阈值或连续根数不足时不开仓", () => {
+    expect(
+      runAutoT(streakCfg({ rules: streakRules("6") }), rising).trades,
+    ).toHaveLength(0);
+    expect(
+      runAutoT(streakCfg({ rules: streakRules("5", 4) }), rising).trades,
+    ).toHaveLength(0);
+  });
+
+  it("连续根数不允许跨交易日，且参数越界时给出明确错误", () => {
+    const crossDay = points([
+      "10.00", "10.20", "10.40", "10.60", "10.80", "11.00", "11.20",
+    ]);
+    expect(
+      runAutoT(streakCfg({ direction: "reverse", sessionEnds: [2] }), crossDay).trades,
+    ).toHaveLength(0);
+    expect(() => runAutoT(streakCfg({ rules: streakRules("5", 0) }), rising)).toThrow(
+      "连续根数须为 1 至 16 的整数",
+    );
+    expect(() => runAutoT(streakCfg({ rules: streakRules("60") }), rising)).toThrow(
+      "涨跌幅须在 0 至 50 之间",
+    );
+  });
+
+  it("说明与诊断中标注连续涨跌规则的方向语义", () => {
+    const r = runAutoT(streakCfg({ direction: "reverse" }), rising);
+    expect(r.notes.some((n) => n.includes("连续涨跌规则"))).toBe(true);
+    expect(r.notes.some((n) => n.includes("连续涨跌 5%/3根"))).toBe(true);
+    expect(r.diagnostics[3].detail).toContain("方向[仅反T] 反T✓");
+  });
+});
+
+describe("连续涨跌规则独立K线周期", () => {
+  const main: PricePoint[] = [
+    "09:35", "09:40", "09:45", "09:50", "09:55", "10:00", "10:05",
+    "10:10", "10:15", "10:20", "10:25", "10:30", "10:35", "10:40",
+  ].map((t) => ({ time: `12/15 ${t}`, price: "10.52" }));
+  // 15分钟序列：09:45→10:00→10:15→10:30 连续 3 根上涨，累计 +5.20%。
+  const aux: PricePoint[] = [
+    { time: "12/15 09:45", price: "10.00" },
+    { time: "12/15 10:00", price: "10.20" },
+    { time: "12/15 10:15", price: "10.40" },
+    { time: "12/15 10:30", price: "10.52" },
+  ];
+  const streakGroup = (period = "15", name?: string) => ({
+    change: false, changeThreshold: "2", volume: false, volumeMultiple: "2",
+    deviation: false, logic: "and" as const,
+    groups: [{ logic: "and" as const, ...(name ? { name } : {}), rules: [
+      { kind: "streak" as const, threshold: "5", bars: 3, period },
+    ] }],
+    stop: false, stopPercent: "1", lateBars: 0, time: false,
+  });
+  const cfgFor = (over: Partial<AutoTConfig> = {}) =>
+    cfg({ direction: "reverse", rules: streakGroup(), movePercent: "50", ...over });
+
+  it("按已收盘的指定周期K线对齐，10:30 才触发，不提前使用 10:30 未收盘的K线", () => {
+    const r = runAutoT(cfgFor({ streakSeries: { "15": aux } }), main);
+    expect(r.trades[0].time).toBe("12/15 10:30");
+    expect(r.trades[0].side).toBe("sell");
+    expect(r.trades[0].reason).toContain("连涨3根");
+    expect(r.diagnostics[10].detail).toContain("连续涨");
+    expect(r.diagnostics[10].detail).toContain("·15分钟");
+    expect(r.trades.every((t) => Number(t.index) >= 11)).toBe(true);
+  });
+
+  it("指定周期序列缺失时退回当前周期，并在说明中提示", () => {
+    const r = runAutoT(cfgFor(), main);
+    expect(r.trades).toHaveLength(0);
+    expect(r.notes.some((n) => n.includes("没有对应K线序列"))).toBe(true);
+    expect(r.notes.some((n) => n.includes("连续涨跌 5%/3根·15分钟"))).toBe(true);
+  });
+
+  it("组名可自定义，并用于开仓理由与说明", () => {
+    const r = runAutoT(cfgFor({ streakSeries: { "15": aux }, rules: streakGroup("15", "放量拉升") }), main);
+    expect(r.trades[0].reason).toContain("组[放量拉升]");
+    expect(r.notes.some((n) => n.includes("组1「放量拉升」"))).toBe(true);
+  });
+
+  it("周期值无效时给出明确校验错误", () => {
+    expect(() => runAutoT(cfgFor({ rules: streakGroup("abc") }), main)).toThrow("K线周期无效");
+  });
+});

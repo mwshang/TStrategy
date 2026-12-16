@@ -45,14 +45,23 @@ export interface AutoTradeSettings {
   seed: string;
 }
 
-export type RuleKindConfig = "change" | "volume" | "deviation" | "time";
+export type RuleKindConfig = "change" | "volume" | "deviation" | "time" | "streak";
 export interface RuleDefConfig {
   kind: RuleKindConfig;
+  /** Percent for change/deviation/streak, multiple for volume. */
   threshold?: string;
   windows?: string;
+  /** Consecutive bars for the streak rule. */
+  bars?: number;
+  /** K-line period used by the streak rule; absent means the active period. */
+  period?: string;
 }
 export interface RuleGroupConfig {
   logic: "and" | "or";
+  /** Custom display name; empty means "combination of the group's rules". */
+  name?: string;
+  /** UI-only fold state; persisted with the scoped params. */
+  collapsed?: boolean;
   rules: RuleDefConfig[];
 }
 
@@ -74,14 +83,18 @@ export function encodeRuleGroups(groups: RuleGroupConfig[]): string {
   return JSON.stringify(
     groups.slice(0, 8).map((group) => ({
       logic: group.logic === "or" ? "or" : "and",
+      ...(group.name?.trim() ? { name: group.name.trim() } : {}),
+      ...(group.collapsed ? { collapsed: true } : {}),
       rules: (group.rules ?? [])
         .slice(0, 8)
-        .filter((rule) => ["change", "volume", "deviation", "time"].includes(rule.kind))
+        .filter((rule) => ["change", "volume", "deviation", "time", "streak"].includes(rule.kind))
         .map((rule) => ({
           kind: rule.kind,
           ...(rule.kind === "time"
             ? { windows: rule.windows ?? "09:38~-" }
-            : { threshold: rule.threshold ?? "" }),
+            : rule.kind === "streak"
+              ? { threshold: rule.threshold ?? "", bars: rule.bars ?? 3, ...(rule.period ? { period: rule.period } : {}) }
+              : { threshold: rule.threshold ?? "" }),
         })),
     })),
   );
@@ -142,22 +155,31 @@ export function parseRuleGroups(
       if (!item || typeof item !== "object") continue;
       const candidate = item as Record<string, unknown>;
       const logic = candidate.logic === "or" ? "or" : "and";
+      const name = typeof candidate.name === "string" ? candidate.name : undefined;
+      const collapsed = candidate.collapsed === true;
       const rules: RuleDefConfig[] = [];
       if (Array.isArray(candidate.rules)) {
         for (const raw of candidate.rules) {
           if (!raw || typeof raw !== "object") continue;
           const rule = raw as Record<string, unknown>;
-          if (!["change", "volume", "deviation", "time"].includes(String(rule.kind))) continue;
+          if (!["change", "volume", "deviation", "time", "streak"].includes(String(rule.kind))) continue;
           const kind = rule.kind as RuleKindConfig;
           rules.push(
             kind === "time"
               ? { kind, windows: String(rule.windows ?? "09:38~-") }
-              : { kind, threshold: String(rule.threshold ?? "") },
+              : kind === "streak"
+                ? {
+                    kind,
+                    threshold: String(rule.threshold ?? "5"),
+                    bars: Number(rule.bars) || 3,
+                    ...(typeof rule.period === "string" ? { period: rule.period } : {}),
+                  }
+                : { kind, threshold: String(rule.threshold ?? "") },
           );
           if (rules.length >= 8) break;
         }
       }
-      if (rules.length) groups.push({ logic, rules });
+      if (rules.length) groups.push({ logic, ...(name ? { name } : {}), ...(collapsed ? { collapsed } : {}), rules });
       if (groups.length >= 8) break;
     }
     return groups;
@@ -176,6 +198,10 @@ export interface ExitRuleDefConfig {
 }
 export interface ExitGroupConfig {
   logic: "and" | "or";
+  /** Custom display name; empty means "combination of the group's rules". */
+  name?: string;
+  /** UI-only fold state; persisted with the scoped params. */
+  collapsed?: boolean;
   rules: ExitRuleDefConfig[];
 }
 
@@ -208,6 +234,8 @@ export function encodeExitGroups(groups: ExitGroupConfig[]): string {
   return JSON.stringify(
     groups.slice(0, 8).map((group) => ({
       logic: group.logic === "or" ? "or" : "and",
+      ...(group.name?.trim() ? { name: group.name.trim() } : {}),
+      ...(group.collapsed ? { collapsed: true } : {}),
       rules: (group.rules ?? [])
         .slice(0, 8)
         .filter((rule) => ["move", "exitTime", "stagnation", "stop", "hold"].includes(rule.kind))
@@ -257,6 +285,8 @@ export function parseExitGroups(
     for (const item of parsed) {
       if (!item || typeof item !== "object") continue;
       const candidate = item as Record<string, unknown>;
+      const name = typeof candidate.name === "string" ? candidate.name : undefined;
+      const collapsed = candidate.collapsed === true;
       const rules: ExitRuleDefConfig[] = [];
       if (Array.isArray(candidate.rules)) {
         for (const raw of candidate.rules) {
@@ -279,7 +309,12 @@ export function parseExitGroups(
         }
       }
       if (rules.length)
-        groups.push({ logic: candidate.logic === "or" ? "or" : "and", rules });
+        groups.push({
+          logic: candidate.logic === "or" ? "or" : "and",
+          ...(name ? { name } : {}),
+          ...(collapsed ? { collapsed } : {}),
+          rules,
+        });
       if (groups.length >= 8) break;
     }
     return groups.length ? groups : legacyExitGroups(legacy);

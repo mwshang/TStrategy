@@ -182,10 +182,13 @@ const tone = (value: string | null | undefined) =>
 
 const ruleKindLabels: Record<RuleKindConfig, string> = {
   change: "涨跌", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
+  streak: "连续涨跌",
 };
 function ruleDefLabel(rule: RuleDefConfig): string {
   if (rule.kind === "time")
     return `开仓时间 ${parseTimeWindows(rule.windows ?? "").map(timeWindowLabel).join(",") || "未设置"}`;
+  if (rule.kind === "streak")
+    return `连续涨跌 ${rule.threshold ?? ""}%/${rule.bars ?? 3}根·${klinePeriodLabel((rule.period || period.value) as KlinePeriod)}`;
   return `${ruleKindLabels[rule.kind]} ${rule.threshold ?? ""}`;
 }
 const activeRuleLabels = computed(() => {
@@ -194,10 +197,31 @@ const activeRuleLabels = computed(() => {
   if (settings.ruleLate === "1") labels.push(`尾盘禁开${settings.lateBars}根`);
   return labels;
 });
+/** 组名可重命名；未命名时默认取子规则名的组合。 */
+function ruleShortName(rule: RuleDefConfig): string {
+  if (rule.kind === "time") return "开仓时间";
+  if (rule.kind === "streak") return `连续涨跌${rule.threshold ?? ""}%/${rule.bars ?? 3}根`;
+  return `${ruleKindLabels[rule.kind]}${rule.threshold ?? ""}`;
+}
+function defaultGroupName(group: RuleGroupConfig): string {
+  return group.rules.length
+    ? group.rules.map(ruleShortName).join(group.logic === "and" ? "且" : "或")
+    : "空组";
+}
+function groupName(group: RuleGroupConfig): string {
+  return group.name?.trim() || defaultGroupName(group);
+}
+function setGroupName(group: { name?: string }, value: string) {
+  group.name = value;
+}
+function toggleGroup(group: RuleGroupConfig | ExitGroupConfig) {
+  group.collapsed = !group.collapsed;
+}
 const ruleGroupSummaries = computed(() =>
   groupRows.value.map((group, i) => {
     const names = group.rules.map(ruleDefLabel);
-    return `组${i + 1}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
+    const label = group.name?.trim() ? `组${i + 1}「${group.name.trim()}」` : `组${i + 1}`;
+    return `${label}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
   }),
 );
 const ruleLogicLabel = computed(() =>
@@ -252,6 +276,7 @@ function newRule(kind: RuleKindConfig = "change"): RuleDefConfig {
   if (kind === "volume") return { kind, threshold: settings.volumeMultiple || "2" };
   if (kind === "deviation") return { kind, threshold: settings.deviation || "0.5" };
   if (kind === "time") return { kind, windows: "09:38~-" };
+  if (kind === "streak") return { kind, threshold: "5", bars: 3, period: period.value };
   return { kind: "change", threshold: settings.changeThreshold || "1.2" };
 }
 function addRuleGroup() {
@@ -270,6 +295,10 @@ function addRule(group: RuleGroupConfig) {
 }
 function removeRule(group: RuleGroupConfig, index: number) {
   group.rules.splice(index, 1);
+}
+function setRuleBars(rule: RuleDefConfig, value: string) {
+  const bars = Number(value);
+  rule.bars = Number.isInteger(bars) && bars > 0 ? Math.min(bars, 16) : 1;
 }
 function ruleWindowRows(rule: RuleDefConfig): TimeWindowText[] {
   return parseTimeWindows(rule.windows ?? "");
@@ -430,10 +459,25 @@ function removeWindow(kind: "entry" | "exit", index: number) {
 }
 const entryWindowLabels = computed(() => entryRows.value.map(timeWindowLabel));
 const exitWindowLabels = computed(() => exitRows.value.map(timeWindowLabel));
+function exitRuleShortName(rule: ExitRuleDefConfig): string {
+  if (rule.kind === "exitTime") return "平仓时间";
+  if (rule.kind === "stagnation") return `盈利回落${rule.bars ?? 3}根`;
+  if (rule.kind === "hold") return `时间止损${rule.bars ?? 4}根`;
+  return `${exitRuleKindLabels[rule.kind]}${rule.threshold ?? ""}%`;
+}
+function defaultExitGroupName(group: ExitGroupConfig): string {
+  return group.rules.length
+    ? group.rules.map(exitRuleShortName).join(group.logic === "and" ? "且" : "或")
+    : "空组";
+}
+function exitGroupName(group: ExitGroupConfig): string {
+  return group.name?.trim() || defaultExitGroupName(group);
+}
 const exitGroupSummaries = computed(() =>
   exitGroupRows.value.map((group, i) => {
     const names = group.rules.map(exitRuleLabel);
-    return `组${i + 1}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
+    const label = group.name?.trim() ? `组${i + 1}「${group.name.trim()}」` : `组${i + 1}`;
+    return `${label}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
   }),
 );
 const exitRulesSummary = computed(() =>
@@ -615,6 +659,37 @@ async function resolvePoints(): Promise<{
   }
 }
 
+/**
+ * 连续涨跌规则可以指定自己的K线周期：为这些周期单独取回K线序列，
+ * 引擎会把每根主周期K线对齐到该周期「已收盘」的那根，避免用到未来数据。
+ */
+async function fetchStreakSeries(mainPoints: PricePoint[]): Promise<Record<string, PricePoint[]>> {
+  const needed = new Set<string>();
+  for (const group of groupRows.value)
+    for (const rule of group.rules)
+      if (rule.kind === "streak" && rule.period) needed.add(rule.period);
+  const series: Record<string, PricePoint[]> = {};
+  if (needed.has(period.value)) series[period.value] = mainPoints;
+  if (source.value !== "kline" || !selected.value) return series;
+  for (const p of needed) {
+    if (p === period.value) continue;
+    try {
+      const fetched = await fetchKlineWithSource(
+        selected.value.market,
+        selected.value.code,
+        p as KlinePeriod,
+        { allSessions: true },
+      );
+      series[p] = fetched.points;
+    } catch (e) {
+      throw new Error(
+        `${klinePeriodLabel(p as KlinePeriod)}K线获取失败：${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+  }
+  return series;
+}
+
 async function runBacktest() {
   error.value = "";
   result.value = null;
@@ -626,12 +701,14 @@ async function runBacktest() {
   status.value = "正在准备价格序列…";
   try {
     const { points, label, seed: barSeed, sessionEnds: breaks } = await resolvePoints();
+    const streakSeries = await fetchStreakSeries(points);
     result.value = runAutoT(
       {
         ...config.value,
         seed: barSeed,
         sessionEnds: breaks,
         lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
+        streakSeries,
       },
       points,
     );
@@ -908,13 +985,24 @@ const geometry = computed(() =>
             </div>
             <div v-for="(group, gi) in groupRows" :key="`g${gi}`" class="lab-rule-group">
               <div class="lab-group-row">
+                <button class="lab-group-toggle" :title="group.collapsed ? '展开组' : '收缩组'" @click="toggleGroup(group)">
+                  {{ group.collapsed ? "▸" : "▾" }}
+                </button>
                 <span class="lab-group-index">组{{ gi + 1 }}</span>
+                <input
+                  class="lab-group-name"
+                  :value="groupName(group)"
+                  :placeholder="defaultGroupName(group)"
+                  title="组名：留空则默认为子规则名组合"
+                  @input="setGroupName(group, ($event.target as HTMLInputElement).value)"
+                />
                 <select v-model="group.logic">
                   <option value="and">且（全部满足）</option>
                   <option value="or">或（任一满足）</option>
                 </select>
                 <button class="lab-remove-group" @click="removeRuleGroup(gi)">删除组</button>
               </div>
+              <div v-show="!group.collapsed" class="lab-group-body">
               <div v-for="(rule, ri) in group.rules" :key="`g${gi}r${ri}`" class="lab-rule-row">
                 <div class="lab-rule-head">
                   <select :value="rule.kind" @change="rule.kind = ($event.target as HTMLSelectElement).value as RuleKindConfig; group.rules[ri] = newRule(rule.kind)">
@@ -922,13 +1010,30 @@ const geometry = computed(() =>
                     <option value="volume">成交量放大倍数</option>
                     <option value="deviation">均价线偏离</option>
                     <option value="time">开仓时间</option>
+                    <option value="streak">连续涨跌（连X根 + 幅度）</option>
                   </select>
                   <label v-if="rule.kind !== 'time'" class="lab-field lab-field-inline lab-rule-param">
-                    <span>{{ rule.kind === "volume" ? "倍数" : "阈值 %" }}</span>
+                    <span>{{ rule.kind === "volume" ? "倍数" : rule.kind === "streak" ? "幅度 %" : "阈值 %" }}</span>
                     <input v-model="rule.threshold" inputmode="decimal" />
                   </label>
+                  <label v-if="rule.kind === 'streak'" class="lab-field lab-field-inline lab-rule-param">
+                    <span>连续根数</span>
+                    <input :value="rule.bars ?? 3" inputmode="numeric" @input="setRuleBars(rule, ($event.target as HTMLInputElement).value)" />
+                  </label>
+                  <select
+                    v-if="rule.kind === 'streak'"
+                    class="lab-rule-period"
+                    :value="rule.period || period"
+                    title="连续涨跌规则的K线周期"
+                    @change="rule.period = ($event.target as HTMLSelectElement).value"
+                  >
+                    <option v-for="p in KLINE_PERIODS" :key="p.value" :value="p.value">{{ p.label }}</option>
+                  </select>
                   <button v-if="rule.kind !== 'time'" class="lab-rule-remove" @click="removeRule(group, ri)">删除规则</button>
                 </div>
+                <small v-if="rule.kind === 'streak'" class="lab-field-hint">
+                  在指定K线周期上连续 X 根同向且累计幅度达标：连涨触发反T（先卖后买），连跌触发正T（先买后卖）；不跨交易日。主周期不同时按已收盘的该周期K线对齐。默认 5% / 3 根。
+                </small>
                 <div v-if="rule.kind === 'time'" class="lab-rule-windows">
                   <div v-for="(w, wi) in ruleWindowRows(rule)" :key="`g${gi}r${ri}w${wi}`" class="lab-window-row">
                     <input :value="w.from" inputmode="text" placeholder="09:38" @input="setRuleWindow(rule, wi, 'from', ($event.target as HTMLInputElement).value)" />
@@ -943,6 +1048,7 @@ const geometry = computed(() =>
                 </div>
               </div>
               <button class="lab-add-row" @click="addRule(group)">+ 添加规则</button>
+              </div>
             </div>
             <p class="lab-window-hint">
               每条规则独立设置参数；组内按「且/或」判断，组间始终为「或」，任一组命中即开仓。开仓时间可作为普通规则参与组合；尾盘禁开仍为全局硬条件。规则按「证券 + K线周期」独立保存。
@@ -978,13 +1084,24 @@ const geometry = computed(() =>
             </div>
             <div v-for="(group, gi) in exitGroupRows" :key="`xg${gi}`" class="lab-exit-group">
               <div class="lab-group-row">
+                <button class="lab-group-toggle" :title="group.collapsed ? '展开组' : '收缩组'" @click="toggleGroup(group)">
+                  {{ group.collapsed ? "▸" : "▾" }}
+                </button>
                 <span class="lab-group-index">组{{ gi + 1 }}</span>
+                <input
+                  class="lab-group-name"
+                  :value="exitGroupName(group)"
+                  :placeholder="defaultExitGroupName(group)"
+                  title="组名：留空则默认为子规则名组合"
+                  @input="setGroupName(group, ($event.target as HTMLInputElement).value)"
+                />
                 <select v-model="group.logic">
                   <option value="and">且（全部满足）</option>
                   <option value="or">或（任一满足）</option>
                 </select>
                 <button class="lab-remove-group" @click="removeExitGroup(gi)">删除组</button>
               </div>
+              <div v-show="!group.collapsed" class="lab-group-body">
               <div v-for="(rule, ri) in group.rules" :key="`xg${gi}r${ri}`" class="lab-exit-rule-row">
                 <div class="lab-exit-rule-head">
                   <select :value="rule.kind" @change="rule.kind = ($event.target as HTMLSelectElement).value as ExitRuleKindConfig; group.rules[ri] = newExitRule(rule.kind)">
@@ -1024,6 +1141,7 @@ const geometry = computed(() =>
                 </div>
               </div>
               <button class="lab-add-row" @click="addExitRule(group)">+ 添加规则</button>
+              </div>
             </div>
             <p class="lab-window-hint">
               组间为「或」，任一组命中即平仓；组内按「且/或」判断。每条规则独立设置参数：达到涨跌幅度/逆向止损按盘中目标价成交，其余按收盘价；收盘强平仍为全局硬条件。规则按「证券 + K线周期」独立保存。

@@ -27,21 +27,27 @@ export interface PricePoint {
 
 export type AutoTDirection = "both" | "forward" | "reverse";
 
-export type AutoRuleKind = "change" | "volume" | "deviation" | "time";
+export type AutoRuleKind = "change" | "volume" | "deviation" | "time" | "streak";
 
 /** One independent rule with its own parameters. */
 export interface AutoRuleDef {
   kind: AutoRuleKind;
-  /** Percent for change/deviation, multiple for volume. */
+  /** Percent for change/deviation/streak, multiple for volume. */
   threshold?: string;
   /** Encoded windows for the time rule ("HH:MM~HH:MM;..."). */
   windows?: string;
+  /** Consecutive bars required by the streak rule. */
+  bars?: number;
+  /** K-line period for the streak rule; absent means the main series. */
+  period?: string;
 }
 
 /** One custom rule group. Groups are OR'ed; rules inside a group use `logic`.
  * `rules` is the current format; the three booleans are legacy compatibility. */
 export interface AutoTRuleGroup {
   logic: "and" | "or";
+  /** Optional display name; defaults to the combination of its rules. */
+  name?: string;
   rules?: AutoRuleDef[];
   change?: boolean;
   volume?: boolean;
@@ -159,6 +165,12 @@ export interface AutoTConfig {
    * The session-end force-close remains a global hard condition.
    */
   exitGroups?: AutoExitRuleGroup[];
+  /**
+   * Extra K-line series keyed by period (as in KLINE_PERIODS), used by streak
+   * rules that specify their own period. Each main bar is aligned to the last
+   * already-closed bar of that period to avoid look-ahead bias.
+   */
+  streakSeries?: Record<string, PricePoint[]>;
 }
 
 export interface SimTrade {
@@ -343,6 +355,96 @@ function inWindows(time: string, ranges: WindowRange[], noClockFallback: boolean
   return t === null ? noClockFallback : ranges.some(([f, to]) => t >= f && t <= to);
 }
 
+const STREAK_PERIODS: Record<string, string> = {
+  "1": "1分钟", "5": "5分钟", "15": "15分钟", "30": "30分钟",
+  "60": "60分钟", day: "日线",
+};
+export function streakPeriodLabel(period?: string): string {
+  return (period && STREAK_PERIODS[period]) || "当前周期";
+}
+
+/** Bars grouped into streak "sessions" (trading days, or one series for daily). */
+interface StreakSeries {
+  points: PricePoint[];
+  starts: number[];
+}
+
+function buildStreakSeries(points: PricePoint[], period?: string): StreakSeries {
+  if (period === "day") return { points, starts: [0] };
+  const starts: number[] = [];
+  let activeDay = "";
+  points.forEach((p, i) => {
+    const day = p.time.slice(0, 5);
+    if (day !== activeDay) {
+      activeDay = day;
+      starts.push(i);
+    }
+  });
+  return { points, starts };
+}
+
+/** Numeric ordering key for "MM/DD HH:MM" (daily bars close at 15:00). */
+function seriesClock(time: string): number {
+  const t = barClock(time);
+  return t ?? SESSION_END_MIN;
+}
+function seriesDayOrdinal(main: PricePoint[]): Map<string, number> {
+  const ordinal = new Map<string, number>();
+  for (const p of main) {
+    const day = p.time.slice(0, 5);
+    if (!ordinal.has(day)) ordinal.set(day, ordinal.size);
+  }
+  return ordinal;
+}
+
+/**
+ * For every main bar, the index of the last bar of `aux` whose close time is
+ * at or before it. Both series share "MM/DD" day labels, so day ordinals from
+ * the main series give a stable order across the New-Year wrap; aux days absent
+ * from the main window are skipped. Daily aux bars sit at 15:00.
+ */
+function alignStreakIndices(main: PricePoint[], aux: PricePoint[], auxPeriod?: string): (number | null)[] {
+  const days = seriesDayOrdinal(main);
+  const auxKeys = aux.map((p) => {
+    const ord = days.get(p.time.slice(0, 5));
+    return ord === undefined ? null : ord * 1440 + (auxPeriod === "day" ? SESSION_END_MIN : seriesClock(p.time));
+  });
+  const aligned: (number | null)[] = [];
+  let j = -1;
+  for (const p of main) {
+    const ord = days.get(p.time.slice(0, 5));
+    const key = ord === undefined ? -1 : ord * 1440 + seriesClock(p.time);
+    while (j + 1 < auxKeys.length && auxKeys[j + 1] !== null && (auxKeys[j + 1] as number) <= key) j++;
+    aligned.push(j >= 0 && auxKeys[j] !== null ? j : null);
+  }
+  return aligned;
+}
+
+/** Consecutive same-direction bars ending at i, with cumulative amplitude. */
+function streakInfoOn(series: StreakSeries, i: number, bars: number) {
+  let sessionStart = 0;
+  for (const start of series.starts) if (start <= i) sessionStart = start;
+  // A streak never crosses a session boundary (daily series is one session).
+  if (i - bars < sessionStart) return null;
+  const start = num(series.points[i - bars].price, "价格");
+  if (start.lte(0)) return null;
+  let up = true;
+  let down = true;
+  for (let k = 0; k < bars; k++) {
+    const cur = num(series.points[i - k].price, "价格");
+    const prev = num(series.points[i - k - 1].price, "价格");
+    if (prev.lte(0)) return null;
+    const c = cur.minus(prev).div(prev).mul(100);
+    if (!c.gt(0)) up = false;
+    if (!c.lt(0)) down = false;
+  }
+  return {
+    up,
+    down,
+    pct: num(series.points[i].price, "价格").minus(start).div(start).mul(100),
+  };
+}
+
 /**
  * Price of the standing exit order for an open leg: open price ± the required
  * move percent, rounded to an attainable tick. For a long (正T) leg we round
@@ -415,17 +517,24 @@ function validateConfig(config: AutoTConfig): void {
           if (group.rules.length > 8) throw new Error(`规则组${index + 1}最多 8 条规则`);
           group.rules.forEach((rule, ruleIndex) => {
             const label = `规则组${index + 1}规则${ruleIndex + 1}`;
-            if (!rule || !["change", "volume", "deviation", "time"].includes(rule.kind))
+            if (!rule || !["change", "volume", "deviation", "time", "streak"].includes(rule.kind))
               throw new Error(`${label}类型无效`);
             if (rule.kind === "time") {
               timeWindowRanges(rule.windows ?? "", `${label}开仓时间`);
             } else {
               const value = num(rule.threshold ?? "", `${label}参数`);
               if (value.lt(0)) throw new Error(`${label}参数不能为负`);
-              if (rule.kind === "change" && value.gt(50))
+              if ((rule.kind === "change" || rule.kind === "streak") && value.gt(50))
                 throw new Error(`${label}涨跌幅须在 0 至 50 之间`);
               if (rule.kind === "deviation" && value.gt(20))
                 throw new Error(`${label}偏离须在 0 至 20 之间`);
+              if (rule.kind === "streak") {
+                const bars = rule.bars ?? 3;
+                if (!Number.isInteger(bars) || bars < 1 || bars > 16)
+                  throw new Error(`${label}连续根数须为 1 至 16 的整数`);
+                if (rule.period && !STREAK_PERIODS[rule.period])
+                  throw new Error(`${label}K线周期无效`);
+              }
             }
           });
         } else if (!group.change && !group.volume && !group.deviation && !group.time)
@@ -736,6 +845,28 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     return cur.div(prev);
   };
 
+  /**
+   * Streak rules may name their own K-line period. Such a rule is evaluated on
+   * the auxiliary series aligned to the current main bar (last closed bar of
+   * that period), so a 15-minute streak can gate a 5-minute strategy without
+   * looking into the future. Missing series fall back to the main period.
+   */
+  const mainStreak: StreakSeries = { points, starts: sessionStartList };
+  const auxStreak = new Map<string, { series: StreakSeries; at: (number | null)[] }>();
+  for (const [key, seriesPoints] of Object.entries(config.streakSeries ?? {})) {
+    if (!STREAK_PERIODS[key] || !Array.isArray(seriesPoints)) continue;
+    auxStreak.set(key, {
+      series: buildStreakSeries(seriesPoints, key),
+      at: alignStreakIndices(points, seriesPoints, key),
+    });
+  }
+  const streakInfo = (i: number, bars: number, period?: string) => {
+    const aux = period ? auxStreak.get(period) : undefined;
+    const series = aux?.series ?? mainStreak;
+    const index = aux ? aux.at[i] : i;
+    return index === null || index === undefined ? null : streakInfoOn(series, index, bars);
+  };
+
   /** Each group evaluates its own rule instances; groups are OR'ed. Time is a
    * regular rule with its own windows, unless legacy global windows are used. */
   const entrySignal = (
@@ -799,6 +930,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (compiledGroups.length) {
       const labels: Record<AutoRuleKind, string> = {
         change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
+        streak: "连续涨跌",
       };
       for (const group of compiledGroups) {
         const checks = group.rules.map((rule) => {
@@ -826,6 +958,17 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               reason: `${rule.threshold!.toFixed(2)}%`,
             };
           }
+          if (rule.kind === "streak") {
+            const bars = rule.bars ?? 3;
+            const info = streakInfo(i, bars, rule.period);
+            // 连续上涨 → 反T（先卖后买）；连续下跌 → 正T（先买后卖）。
+            const directionOk = type === "forward" ? info?.down : info?.up;
+            return {
+              kind: rule.kind,
+              ok: !!directionOk && info!.pct.abs().gte(rule.threshold!),
+              reason: `连${type === "forward" ? "跌" : "涨"}${bars}根${info ? info.pct.toFixed(2) : "无"}%`,
+            };
+          }
           return {
             kind: rule.kind,
             ok: inWindows(points[i].time, rule.ranges, true),
@@ -834,15 +977,20 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         });
         const passed = checks.filter((c) => c.ok);
         if (group.logic === "and" ? passed.length !== checks.length : !passed.length) continue;
-        const directional = checks.some((c) => c.kind === "change" || c.kind === "deviation");
+        const directional = checks.some(
+          (c) => c.kind === "change" || c.kind === "deviation" || c.kind === "streak",
+        );
         const passedVolumeOrTime = passed.filter((c) => c.kind === "volume" || c.kind === "time");
         if (!directional && passedVolumeOrTime.length === passed.length) {
           if (!volumeDirectionOk) continue;
           passed[passed.length - 1].reason += type === "forward" ? "·当根下跌" : "·当根上涨";
         }
-        const name = group.rules
-          .map((rule) => `${labels[rule.kind]}${rule.threshold ? ` ${rule.threshold}` : ""}`)
+        const defaultName = group.rules
+          .map((rule) =>
+            `${labels[rule.kind]}${rule.threshold ? ` ${rule.threshold}` : ""}${rule.kind === "streak" ? `/${rule.bars ?? 3}根·${streakPeriodLabel(rule.period)}` : ""}`,
+          )
           .join(group.logic === "and" ? "且" : "或");
+        const name = group.name?.trim() || defaultName;
         return [`组[${name}]`, ...(group.logic === "and" ? checks : passed).map((c) => c.reason)];
       }
       return null;
@@ -891,11 +1039,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     .filter((group) => group?.rules?.length)
     .map((group) => ({
       logic: group.logic,
+      name: group.name,
       rules: group.rules!.map((rule, index) => ({
         kind: rule.kind,
         threshold:
           rule.kind === "time" ? null : num(rule.threshold ?? "", `规则组参数${index + 1}`),
         windows: rule.windows ?? "",
+        bars: rule.kind === "streak" ? (rule.bars ?? 3) : 0,
+        period: rule.kind === "streak" ? rule.period : undefined,
         ranges:
           rule.kind === "time"
             ? timeWindowRanges(rule.windows ?? "", `规则组开仓时间${index + 1}`)
@@ -958,7 +1109,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     let directionMiss = false;
     if (compiledGroups.length) {
       const labels: Record<AutoRuleKind, string> = {
-        change: "涨跌", volume: "量", deviation: "偏离", time: "时间",
+        change: "涨跌", volume: "量", deviation: "偏离", time: "时间", streak: "连续",
       };
       const groupDetails = compiledGroups.map((group) => {
         const checks = group.rules.map((rule) => {
@@ -974,6 +1125,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           } else if (rule.kind === "deviation") {
             ok = deviationPct.abs().gte(rule.threshold!);
             text = `${labels.deviation}${deviationPct.toFixed(2)}%/${rule.threshold}%`;
+          } else if (rule.kind === "streak") {
+            const bars = rule.bars ?? 3;
+            const info = streakInfo(i, bars, rule.period);
+            ok = !!info && (info.up || info.down) && info.pct.abs().gte(rule.threshold!);
+            text = `${labels.streak}${info ? (info.up ? "涨" : info.down ? "跌" : "—") + info.pct.toFixed(2) : "无"}%/${rule.threshold}%/${bars}根·${streakPeriodLabel(rule.period)}`;
           } else {
             ok = inWindows(p.time, rule.ranges, true);
             text = `${labels.time}${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
@@ -993,8 +1149,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       );
       const hits = allowed.filter((type) => !!entrySignal(type, i, price, avg));
       const dirText = config.direction === "both" ? "双向" : config.direction === "forward" ? "仅正T" : "仅反T";
+      const hasStreak = compiledGroups.some((g) => g.rules.some((r) => r.kind === "streak"));
       detailParts.push(
-        `方向[${dirText}] ${allowed.map((type) => `${type === "forward" ? "正T" : "反T"}${hits.includes(type) ? "✓" : "✗"}`).join("/") || "无"} · 涨跌规则带方向：正T需当根下跌、反T需当根上涨`,
+        `方向[${dirText}] ${allowed.map((type) => `${type === "forward" ? "正T" : "反T"}${hits.includes(type) ? "✓" : "✗"}`).join("/") || "无"} · 涨跌规则带方向：正T需当根下跌、反T需当根上涨${hasStreak ? "；连续涨跌同理（连跌→正T、连涨→反T）" : ""}`,
       );
       directionMiss = groupDetails.some((g) => g.ok) && !hits.length;
     } else {
@@ -1357,19 +1514,31 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   if (compiledGroups.length) {
     const labels: Record<AutoRuleKind, string> = {
       change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
+      streak: "连续涨跌",
     };
     const text = compiledGroups
       .map((group, index) => {
         const parts = group.rules.map((rule) => {
           const suffix = rule.threshold ? ` ${rule.threshold}${rule.kind === "volume" ? "倍" : "%"}` : "";
-          return `${labels[rule.kind]}${suffix}`;
+          return `${labels[rule.kind]}${suffix}${rule.kind === "streak" ? `/${rule.bars ?? 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
         });
-        return `组${index + 1}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
+        return `组${index + 1}${group.name ? `「${group.name}」` : ""}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
       })
       .join("；");
     notes.push(
       `多规则组合：${text}。组间为「或」，任一组命中即开仓；组内按各自「且/或」判断；开仓时间作为普通规则参与组合，尾盘禁开仍为全局硬条件；仅量比/时间触发时仍要求当根价格方向正确。`,
     );
+    const streakRules = compiledGroups.flatMap((g) => g.rules.filter((r) => r.kind === "streak"));
+    if (streakRules.length) {
+      notes.push(
+        "连续涨跌规则：在规则指定的K线周期上，从当前K线往前数 X 根的收盘价须逐根同向（全涨或全跌，不跨交易日），且这段累计幅度达到设定百分比；连续上涨触发反T（先卖后买），连续下跌触发正T（先买后卖）。主周期不同时按已收盘的该周期K线对齐，不使用未来数据。",
+      );
+      const missing = streakRules.filter((r) => r.period && !auxStreak.has(r.period));
+      if (missing.length)
+        notes.push(
+          `连续涨跌规则指定的周期（${[...new Set(missing.map((r) => streakPeriodLabel(r.period)))].join("、")}）没有对应K线序列，已退回按当前K线周期计算。`,
+        );
+    }
   } else {
     const usableGroups = (rules.groups ?? []).filter(
       (group) => (group.change && rules.change) || (group.volume && rules.volume) || (group.deviation && rules.deviation),

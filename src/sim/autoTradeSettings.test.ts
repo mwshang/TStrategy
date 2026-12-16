@@ -343,3 +343,59 @@ describe("平仓规则组持久化", () => {
     );
   });
 });
+
+describe("连续涨跌规则的持久化", () => {
+  it("编码/解码保留幅度与连续根数，并按证券+周期隔离", () => {
+    const groups = [
+      {
+        logic: "and" as const,
+        rules: [
+          { kind: "streak" as const, threshold: "5", bars: 3 },
+          { kind: "time" as const, windows: "09:38~-" },
+        ],
+      },
+    ];
+    const encoded = encodeRuleGroups(groups);
+    expect(encoded).toContain('"bars":3');
+    expect(parseRuleGroups(encoded)).toEqual(groups);
+    expect(parseRuleGroups('[{"logic":"and","rules":[{"kind":"streak","threshold":"4.5"}]}]'))
+      .toEqual([{ logic: "and", rules: [{ kind: "streak", threshold: "4.5", bars: 3 }] }]);
+
+    const p = periodParamsFrom(autoTradeDefaults());
+    p.ruleGroups = encoded;
+    saveScopeParams("sh600975", "15", p);
+    expect(parseRuleGroups(loadScopeParams("sh600975", "15")!.ruleGroups)).toEqual(groups);
+    expect(loadScopeParams("sh600975", "5")?.ruleGroups).not.toBe(encoded);
+  });
+});
+
+describe("组名与收缩状态的持久化", () => {
+  it("自定义组名、收缩状态与连续涨跌周期一并编码/还原", () => {
+    const groups = [
+      {
+        logic: "and" as const,
+        name: "早盘放量",
+        collapsed: true,
+        rules: [{ kind: "streak" as const, threshold: "5", bars: 3, period: "15" }],
+      },
+    ];
+    const encoded = encodeRuleGroups(groups);
+    expect(encoded).toContain('"name":"早盘放量"');
+    expect(encoded).toContain('"period":"15"');
+    expect(parseRuleGroups(encoded)).toEqual(groups);
+
+    const exitGroups = [
+      {
+        logic: "or" as const,
+        name: "止盈组",
+        collapsed: true,
+        rules: [{ kind: "move" as const, threshold: "1.5" }],
+      },
+    ];
+    expect(parseExitGroups(encodeExitGroups(exitGroups))).toEqual(exitGroups);
+    // 未命名/未收缩时保持原有紧凑格式，不写入多余字段
+    expect(
+      encodeRuleGroups([{ logic: "and", rules: [{ kind: "change", threshold: "1.2" }] }]),
+    ).not.toContain('"name"');
+  });
+});
