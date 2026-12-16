@@ -437,6 +437,14 @@
 .lab-group-row .lab-check {
   font-size: 11px;
 }
+.lab-group-enable {
+  margin: 0;
+  white-space: nowrap;
+}
+.lab-rule-group.off,
+.lab-exit-group.off {
+  opacity: 0.72;
+}
 .lab-rule-group,
 .lab-exit-group {
   display: flex;

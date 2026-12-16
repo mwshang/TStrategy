@@ -47,6 +47,7 @@ describe("正T回测", () => {
     const c = r.cycles[0];
     expect(c.type).toBe("forward");
     expect(c.openPrice).toBe("9.80");
+    expect(c.openReason).toContain("正T买入");
     expect(Number(c.gross)).toBeGreaterThan(0);
     expect(Number(c.net)).toBeLessThan(Number(c.gross));
     const trip = calculateRoundTrip({
@@ -201,6 +202,7 @@ describe("绩效统计", () => {
       calendarDays: 0,
     });
     expect(r.openPosition!.reason).toContain("实时模拟");
+    expect(r.openPosition!.openReason).toContain("正T买入");
 
     const closed = runAutoT(
       cfg({ direction: "forward", deviation: "0.5", movePercent: "2" }),
@@ -479,15 +481,50 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.cycles[0].closeReason).toBe("收盘平仓");
   });
 
-  it("开仓当根的最高/最低价不用于触价判定（避免前视偏差）", () => {
+  it("开仓当根可以止盈平仓，止损留到下一根", () => {
     const bars: PricePoint[] = [
       { time: "T0", price: "10" },
       { time: "T1", price: "9.8", high: "10.5", low: "9.7" },
       { time: "T2", price: "9.85", high: "9.9", low: "9.82" },
     ];
     const r = runAutoT(forward(), bars);
+    expect(r.cycles[0].closeTime).toBe("T1");
+    expect(r.cycles[0].closePrice).toBe(
+      new Decimal(r.cycles[0].openPrice).mul("1.02").toDecimalPlaces(2, Decimal.ROUND_CEIL).toFixed(2),
+    );
+    expect(r.cycles[0].closeReason).toBe("达到涨跌幅度（盘中触价）");
+    expect(r.diagnostics[1].action).toBe("正T买入");
+    expect(r.diagnostics[1].closed).toBe("达到涨跌幅度（盘中触价）");
+  });
+
+  it("开仓当根即使触及止损也不平仓，下一根才允许止损", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8", high: "9.85", low: "9.60" },
+      { time: "T2", price: "9.7", high: "9.75", low: "9.60" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        deviation: "0.5",
+        movePercent: "2",
+        rules: {
+          change: false,
+          changeThreshold: "0",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: true,
+          stop: true,
+          stopPercent: "1",
+        },
+      }),
+      bars,
+    );
+    expect(r.trades[0].time).toBe("T1");
+    expect(r.diagnostics[1].closed).toBeNull();
+    expect(r.diagnostics[1].exitDetail).toContain("开仓当根不止损");
     expect(r.cycles[0].closeTime).toBe("T2");
-    expect(r.cycles[0].closeReason).toBe("收盘平仓");
+    expect(r.cycles[0].closeReason).toBe("达到逆向止损");
   });
 
   it("反T用K线最低价判定并按目标价回补", () => {
@@ -1024,6 +1061,34 @@ describe("平仓规则组（独立规则参数）", () => {
   const withRules = (over: Partial<AutoTConfig> = {}) =>
     cfg({ direction: "forward", rules: entry, deviation: "0.5", maxCycles: 1, ...over });
 
+  it("开仓当根止盈可以平仓，同根触及止损也不改为止损", () => {
+    const r = runAutoT(
+      withRules({
+        exitComposite: true,
+        exitGroups: [
+          {
+            logic: "or",
+            rules: [
+              { kind: "move", threshold: "1.5" },
+              { kind: "stop", threshold: "1" },
+            ],
+          },
+        ],
+      }),
+      [
+        { time: "09/15 09:30", price: "10" },
+        { time: "09/15 09:45", price: "9.9", high: "10.20", low: "9.70", open: "9.85" },
+        { time: "09/15 10:00", price: "9.95", high: "10.00", low: "9.90" },
+      ],
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].openTime).toBe("09/15 09:45");
+    expect(r.cycles[0].closeTime).toBe("09/15 09:45");
+    expect(r.cycles[0].closeReason).toContain("达到涨跌幅度");
+    expect(r.cycles[0].closePrice).toBe("10.00");
+    expect(r.diagnostics[1].closed).toContain("达到涨跌幅度");
+  });
+
   it("组内「或」任一条命中即按该组规则平仓，盘中触价按目标价成交", () => {
     const r = runAutoT(
       withRules({
@@ -1331,6 +1396,76 @@ describe("连续涨跌开仓规则", () => {
     expect(r.notes.some((n) => n.includes("连续涨跌 5%/3根"))).toBe(true);
     expect(r.diagnostics[3].detail).toContain("方向[仅反T] 反T✓");
   });
+
+  it("第三根盘中最高价已延续连涨且幅度达标时触发，收盘回落不影响", () => {
+    const bars: PricePoint[] = [
+      { time: "11/19", price: "4.49", high: "4.69", low: "4.44", volume: "146418", barVolume: "146418" },
+      { time: "11/20", price: "4.56", high: "4.68", low: "4.33", volume: "190150", barVolume: "190150" },
+      { time: "11/23", price: "4.83", high: "4.84", low: "4.48", volume: "215659", barVolume: "215659" },
+      { time: "11/24", price: "4.79", high: "4.97", low: "4.71", open: "4.78", volume: "222179", barVolume: "222179" },
+      { time: "11/25", price: "4.67", high: "4.88", low: "4.64", volume: "191553", barVolume: "191553" },
+    ];
+    const r = runAutoT(
+      streakCfg({
+        direction: "reverse",
+        rules: streakRules("5", 3),
+        exitComposite: true,
+        exitGroups: [{ logic: "or", rules: [{ kind: "move", threshold: "50" }] }],
+      }),
+      bars,
+    );
+    expect(r.trades[0]?.time).toBe("11/24");
+    expect(r.trades[0]?.side).toBe("sell");
+    expect(r.trades[0]?.reason).toContain("连涨3根");
+    expect(r.diagnostics[3].detail).toContain("连续涨");
+    expect(r.diagnostics[3].detail).toContain("/5%/3根");
+  });
+
+  it("日线成交量按当日量比较，跨年重复的MM/DD仍对齐到当前这根", () => {
+    const bars: PricePoint[] = [
+      { time: "11/26", price: "5.20", high: "5.22", low: "5.10", volume: "1000", barVolume: "1000" },
+      { time: "11/27", price: "5.00", high: "5.18", low: "4.98", volume: "1000", barVolume: "1000" },
+      { time: "11/19", price: "4.49", high: "4.69", low: "4.44", volume: "146418", barVolume: "146418" },
+      { time: "11/20", price: "4.56", high: "4.68", low: "4.33", volume: "190150", barVolume: "190150" },
+      { time: "11/23", price: "4.83", high: "4.84", low: "4.48", volume: "215659", barVolume: "215659" },
+      { time: "11/24", price: "4.79", high: "4.97", low: "4.71", open: "4.78", volume: "222179", barVolume: "222179" },
+      { time: "11/25", price: "4.67", high: "4.88", low: "4.64", volume: "191553", barVolume: "191553" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "reverse",
+        movePercent: "50",
+        rules: {
+          change: false,
+          changeThreshold: "1.2",
+          volume: false,
+          volumeMultiple: "0.2",
+          deviation: false,
+          logic: "and",
+          groups: [{
+            logic: "and",
+            rules: [
+              { kind: "change", threshold: "1.2" },
+              { kind: "volume", threshold: "0.2" },
+              { kind: "streak", threshold: "5", bars: 3, period: "day" },
+            ],
+          }],
+          stop: false,
+          stopPercent: "1",
+          lateBars: 0,
+          time: false,
+        },
+        streakSeries: { day: bars },
+        exitComposite: true,
+        exitGroups: [{ logic: "or", rules: [{ kind: "move", threshold: "50" }] }],
+      }),
+      bars,
+    );
+    expect(r.diagnostics[5].time).toBe("11/24");
+    expect(r.diagnostics[5].detail).toContain("量1.03/0.2倍✓");
+    expect(r.diagnostics[5].detail).toContain("连续涨10.69%/5%/3根");
+    expect(r.trades.some((t) => t.index === 5 && t.side === "sell")).toBe(true);
+  });
 });
 
 describe("连续涨跌规则独立K线周期", () => {
@@ -1366,11 +1501,64 @@ describe("连续涨跌规则独立K线周期", () => {
     expect(r.trades.every((t) => Number(t.index) >= 11)).toBe(true);
   });
 
-  it("指定周期序列缺失时退回当前周期，并在说明中提示", () => {
+  it("指定周期序列缺失时不改用当前回测周期，并在说明中提示", () => {
     const r = runAutoT(cfgFor(), main);
     expect(r.trades).toHaveLength(0);
     expect(r.notes.some((n) => n.includes("没有对应K线序列"))).toBe(true);
-    expect(r.notes.some((n) => n.includes("连续涨跌 5%/3根·15分钟"))).toBe(true);
+    expect(r.notes.some((n) => n.includes("不改用当前回测周期"))).toBe(true);
+    expect(r.diagnostics[10].detail).toContain("连续无%/5%/3根·15分钟");
+  });
+
+  it("回测用15分钟、连续涨跌用日线时，当天盘中最高价达标即把当天算作第三根", () => {
+    const daily: PricePoint[] = [
+      { time: "11/19", price: "4.49", high: "4.69", low: "4.44" },
+      { time: "11/20", price: "4.56", high: "4.68", low: "4.33" },
+      { time: "11/23", price: "4.83", high: "4.84", low: "4.48" },
+      { time: "11/24", price: "4.79", high: "4.97", low: "4.71" },
+    ];
+    const mainBars: PricePoint[] = [
+      { time: "11/23 14:45", price: "4.80", high: "4.84", low: "4.78", volume: "1000", barVolume: "400" },
+      { time: "11/23 15:00", price: "4.83", high: "4.84", low: "4.79", volume: "1400", barVolume: "400" },
+      { time: "11/24 09:45", price: "4.92", high: "4.97", low: "4.76", open: "4.78", volume: "800", barVolume: "800" },
+      { time: "11/24 10:00", price: "4.88", high: "4.94", low: "4.86", open: "4.92", volume: "1100", barVolume: "300" },
+      { time: "11/24 15:00", price: "4.79", high: "4.90", low: "4.71", open: "4.82", volume: "2000", barVolume: "200" },
+      { time: "11/25 09:45", price: "4.70", high: "4.80", low: "4.64", volume: "500", barVolume: "500" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "reverse",
+        movePercent: "50",
+        sessionEnds: [1, 4],
+        rules: {
+          change: false,
+          changeThreshold: "1.2",
+          volume: false,
+          volumeMultiple: "0.2",
+          deviation: false,
+          logic: "and",
+          groups: [{
+            logic: "and",
+            rules: [
+              { kind: "change", threshold: "1.2" },
+              { kind: "volume", threshold: "0.2" },
+              { kind: "streak", threshold: "5", bars: 3, period: "day" },
+            ],
+          }],
+          stop: false,
+          stopPercent: "1",
+          lateBars: 0,
+          time: false,
+        },
+        streakSeries: { day: daily },
+        exitComposite: true,
+        exitGroups: [{ logic: "or", rules: [{ kind: "move", threshold: "50" }] }],
+      }),
+      mainBars,
+    );
+    expect(r.diagnostics[2].detail).toContain("连续涨10.69%/5%/3根·日线✓");
+    expect(r.trades[0]?.time).toBe("11/24 09:45");
+    expect(r.trades[0]?.side).toBe("sell");
+    expect(r.trades[0]?.reason).toContain("连涨3根10.69%");
   });
 
   it("组名可自定义，并用于开仓理由与说明", () => {
@@ -1405,6 +1593,42 @@ describe("组合规则统一模型（开仓 / 平仓 / 两者都适用）", () =
   });
   const forwardCfg = (over: Partial<AutoTConfig> = {}) =>
     cfg({ direction: "forward", movePercent: "50", maxCycles: 1, rules: entry(), ...over });
+
+  it("未勾选启用的组合规则不参与开仓和平仓", () => {
+    const opened = runAutoT(forwardCfg(), forwardBars);
+    expect(opened.trades.some((t) => t.side === "buy")).toBe(true);
+
+    const skipped = runAutoT(
+      forwardCfg({
+        rules: entry({
+          groups: [{ logic: "or", enabled: false, rules: [{ kind: "change", threshold: "1.5" }] }],
+        }),
+      }),
+      forwardBars,
+    );
+    expect(skipped.trades).toHaveLength(0);
+    expect(skipped.notes.some((n) => n.includes("多规则组合"))).toBe(false);
+
+    const closed = runAutoT(
+      forwardCfg({
+        exitComposite: true,
+        exitGroups: [{ logic: "or", rules: [{ kind: "change", threshold: "1" }] }],
+      }),
+      forwardBars,
+    );
+    expect(closed.cycles).toHaveLength(1);
+
+    const exitOff = runAutoT(
+      forwardCfg({
+        exitComposite: true,
+        forceCloseAtEnd: false,
+        exitGroups: [{ logic: "or", enabled: false, rules: [{ kind: "change", threshold: "1" }] }],
+      }),
+      forwardBars,
+    );
+    expect(exitOff.cycles).toHaveLength(0);
+    expect(exitOff.openPosition).not.toBeNull();
+  });
 
   it("通用子规则（单K线涨跌幅）可作为平仓条件，按有利方向收盘平仓", () => {
     const r = runAutoT(

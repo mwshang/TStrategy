@@ -46,7 +46,6 @@ import {
   type AutoTResult,
   type BarDiagnostic,
   type PricePoint,
-  type EquityPoint,
   type TimeWindowText,
 } from "./sim/autoT";
 import type { ChartData } from "./sim/chart";
@@ -93,7 +92,6 @@ const showRules = ref(false);
 const showExitRules = ref(false);
 const showDemoParams = ref(false);
 const showTradeManager = ref(false);
-const showSignals = ref(true);
 /** Key of the sub-rule whose ? explanation is open; only one at a time. */
 const explainedRuleKey = ref<string | null>(null);
 const ruleHelpKey = (context: "entry" | "exit", gi: number, ri: number) =>
@@ -162,7 +160,7 @@ const config = computed<AutoTConfig | null>(() => {
     deviation: settings.deviation,
     movePercent: effectiveMovePercent.value,
     maxCycles: Number(settings.maxCycles) || 0,
-    maxHoldBars: Number(settings.maxHoldBars) || 0,
+    maxHoldBars: 0,
     forceCloseAtEnd: mode.value === "backtest",
     seed: seed.value,
     sessionEnds: sessionEnds.value,
@@ -341,12 +339,15 @@ function parseAllRuleGroups(s: AutoTradeSettings): RuleGroupConfig[] {
 function groupSummary(group: RuleGroupConfig, i: number, context: "entry" | "exit"): string {
   const names = group.rules.map((rule) => ruleDefLabel(rule, context));
   const label = group.name?.trim() ? `组合${i + 1}「${group.name.trim()}」` : `组合${i + 1}`;
-  return `${label}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
+  const state = group.enabled === false ? "未启用" : "";
+  return `${label}${state}[${names.join(group.logic === "and" ? "且" : "或") || "空"}]`;
 }
 const activeRuleLabels = computed(() => {
   const labels: string[] = [];
-  for (const group of groupRows.value)
+  for (const group of groupRows.value) {
+    if (group.enabled === false) continue;
     for (const rule of group.rules) labels.push(ruleDefLabel(rule, "entry"));
+  }
   if (settings.ruleLate === "1") labels.push(`尾盘禁开${settings.lateBars}根`);
   return labels;
 });
@@ -441,6 +442,7 @@ function addRuleGroup() {
   ruleGroups.value.push({
     logic: "and",
     type: "entry",
+    enabled: true,
     rules: [newRule("change"), newRule("volume")],
   });
 }
@@ -492,7 +494,7 @@ function removeRuleWindow(rule: RuleDefConfig, index: number) {
 }
 function addExitGroup() {
   if (ruleGroups.value.length >= 8) return;
-  ruleGroups.value.push({ logic: "or", type: "exit", rules: [newRule("move")] });
+  ruleGroups.value.push({ logic: "or", type: "exit", enabled: true, rules: [newRule("move")] });
 }
 function removeExitGroup(group: RuleGroupConfig) {
   removeRuleGroup(group);
@@ -584,8 +586,6 @@ function removeWindow(kind: "entry" | "exit", index: number) {
   const rows = kind === "entry" ? entryRows.value : exitRows.value;
   rows.splice(index, 1);
 }
-const entryWindowLabels = computed(() => entryRows.value.map(timeWindowLabel));
-const exitWindowLabels = computed(() => exitRows.value.map(timeWindowLabel));
 function defaultExitGroupName(group: RuleGroupConfig): string {
   return defaultGroupName(group, "exit");
 }
@@ -778,13 +778,46 @@ async function resolvePoints(): Promise<{
  * 连续涨跌规则可以指定自己的K线周期：为这些周期单独取回K线序列，
  * 引擎会把每根主周期K线对齐到该周期「已收盘」的那根，避免用到未来数据。
  */
+/** 演示序列没有独立日线时，按交易日合成日线，供连续涨跌的日线周期使用。 */
+function dailyBarsFrom(points: PricePoint[]): PricePoint[] {
+  const days: PricePoint[] = [];
+  for (let i = 0; i < points.length; i++) {
+    const bar = ohlcvAt(points, i);
+    if (!bar) continue;
+    const day = bar.time.slice(0, 5);
+    const last = days[days.length - 1];
+    if (!last || last.time !== day) {
+      days.push({
+        time: day,
+        price: bar.close,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        volume: bar.volume,
+        barVolume: bar.volume,
+      });
+      continue;
+    }
+    last.price = bar.close;
+    last.high = String(Math.max(Number(last.high), Number(bar.high)));
+    last.low = String(Math.min(Number(last.low), Number(bar.low)));
+    last.volume = String(Number(last.volume ?? 0) + Number(bar.volume));
+    last.barVolume = last.volume;
+  }
+  return days;
+}
+
 async function fetchStreakSeries(mainPoints: PricePoint[]): Promise<Record<string, PricePoint[]>> {
   const needed = new Set<string>();
-  for (const group of ruleGroups.value)
+  for (const group of ruleGroups.value) {
+    if (group.enabled === false) continue;
     for (const rule of group.rules)
       if (rule.kind === "streak" && rule.period) needed.add(rule.period);
+  }
   const series: Record<string, PricePoint[]> = {};
   if (needed.has(period.value)) series[period.value] = mainPoints;
+  if (needed.has("day") && period.value !== "day" && !series.day)
+    series.day = dailyBarsFrom(mainPoints);
   if (source.value !== "kline" || !selected.value) return series;
   for (const p of needed) {
     if (p === period.value) continue;
@@ -932,81 +965,21 @@ watch(mode, () => {
 const shown = computed(() => (mode.value === "backtest" ? result.value : liveResult.value));
 const summary = computed(() => shown.value?.summary ?? null);
 
-/** Bars of the most recent trading session, with per-rule pass/fail detail. */
-const signalRows = computed(() => {
-  const r = shown.value;
-  if (!r?.diagnostics?.length) return [];
-  const ends = r.sessionEnds;
-  const start = ends.length ? ends[ends.length - 1] + 1 : 0;
-  return r.diagnostics.slice(start);
-});
-const effectiveParams = computed(() => {
-  const s = settings;
-  const on: string[] = [];
-  if (s.ruleChange === "1") on.push(`涨跌幅 ${s.changeThreshold}%`);
-  if (s.ruleVolume === "1") on.push(`量倍数 ${s.volumeMultiple}倍`);
-  if (s.ruleDeviation === "1") on.push(`均价线偏离 ${s.deviation}%`);
-  on.push(groupRows.value.length ? `组合规则[${ruleGroupSummaries.value.join("/")}]组合间或` : "组合且");
-  if (s.ruleLate === "1") on.push(`尾盘禁开${s.lateBars}根`);
-  if (s.ruleTime === "1")
-    on.push(`时间段 ${entryWindowLabels.value.join(",") || `${s.timeFrom}–${s.timeTo}`}`);
-  if (exitGroupRows.value.length)
-    on.push(`平仓组合规则[${exitGroupSummaries.value.join("/")}]组合间或`);
-  return `${currentScope()} · ${s.direction === "both" ? "双向" : s.direction === "forward" ? "仅正T" : "仅反T"} · 规则[${on.join(" + ") || "无"}] · 最多${s.maxCycles === "0" ? "不限" : s.maxCycles + "次"} · 每次T ${s.quantity} / 可做T ${s.tradableQuantity}`;
-});
-
 /** Plain-language meaning of every rule kind, shown by the 规则明细 button. */
 const RULE_EXPLAIN: Record<RuleKindConfig, string> = {
   change: "按盘中最高/最低价相对上一收盘的涨跌幅判断；正T要求下跌（看最低价跌幅），反T要求上涨（看最高价涨幅），触及阈值即按触发价开仓。",
   volume: "成交量达到近期均量的设定倍数；单独使用时还要求当根K线方向正确。",
   deviation: "价格偏离均价线达到阈值；正T要求低于均价线、反T要求高于均价线。",
   time: "仅在该时间窗口内允许开仓。",
-  streak: "连续N根同向涨跌且幅度达标；连跌触发正T、连涨触发反T，可指定K线周期。",
+  streak: "连续N根同向涨跌且幅度达标。前面各根看收盘价，当前这根看盘中最高/最低价；连跌触发正T、连涨触发反T，可指定K线周期。",
   deadline: "开仓后到达该时刻，若平仓规则未命中则按当根收盘价平仓（不是开仓信号）。",
-  move: "持仓浮盈达到单股浮度阈值；盘中触及目标价即按目标价成交，不用收盘价。",
-  stop: "持仓浮亏达到逆向止损阈值即平仓，优先于盈利条件。",
+  move: "持仓浮盈达到单股浮度阈值；盘中触及目标价即按目标价成交，不用收盘价。开仓当根也可以止盈平仓。",
+  stop: "持仓浮亏达到逆向止损阈值即平仓，优先于盈利条件。开仓当根不执行止损。",
   exitTime: "进入平仓时间窗口后按当根收盘价平仓。",
   stagnation: "出现过更有利价格后，连续N根K线未达浮度即平仓。",
   hold: "持仓达到设定根数后按收盘价时间止损。",
   holdDays: "持仓满设定自然日后平仓，可跨夜；启用后交易日末不再强制平仓。",
 };
-
-function chartGeometry(equity: EquityPoint[], sessionEnds: number[] = []) {
-  const width = 720;
-  const height = 220;
-  const pad = { l: 48, r: 12, t: 12, b: 24 };
-  const innerW = width - pad.l - pad.r;
-  const innerH = height - pad.t - pad.b;
-  const n = equity.length;
-  const prices = equity.flatMap((e) => [Number(e.price), Number(e.avg)]);
-  const nets = equity.map((e) => Number(e.cumulativeNet));
-  const totals = equity.map((e) => Number(e.cumulativeWithFloating));
-  const pMin = Math.min(...prices, 0);
-  const pMax = Math.max(...prices, 1);
-  const nMin = Math.min(...nets, ...totals, 0);
-  const nMax = Math.max(...nets, ...totals, 1);
-  const x = (i: number) => pad.l + (n <= 1 ? innerW / 2 : (i / (n - 1)) * innerW);
-  const yp = (v: number) => pad.t + innerH - ((v - pMin) / (pMax - pMin || 1)) * innerH;
-  const yn = (v: number) => pad.t + innerH - ((v - nMin) / (nMax - nMin || 1)) * innerH;
-  const path = (vals: number[], y: (v: number) => number) =>
-    vals.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
-  return {
-    width, height, pad, x,
-    pricePath: path(equity.map((e) => Number(e.price)), yp),
-    avgPath: path(equity.map((e) => Number(e.avg)), yp),
-    netPath: path(nets, yn),
-    totalPath: path(totals, yn),
-    zeroY: yn(0),
-    sessionLines: sessionEnds.map((i) => x(i + 0.5)),
-    pMin, pMax, nMin, nMax,
-  };
-}
-
-const geometry = computed(() =>
-  shown.value && shown.value.equity.length
-    ? chartGeometry(shown.value.equity, shown.value.sessionEnds)
-    : null,
-);
 
 /** OHLCV of one bar. Sources may omit open/high/low or store cumulative volume only. */
 function ohlcvAt(points: PricePoint[], i: number) {
@@ -1345,16 +1318,10 @@ const stepChart = computed(() => {
             </select>
           </label>
 
-          <div class="lab-field-row">
-            <label class="lab-field">
-              <span>最多次数（0不限）</span>
-              <input v-model="settings.maxCycles" inputmode="numeric" />
-            </label>
-            <label class="lab-field">
-              <span>时间止损（分钟）</span>
-              <input v-model="settings.maxHoldBars" inputmode="numeric" />
-            </label>
-          </div>
+          <label class="lab-field">
+            <span>最多次数（0不限）</span>
+            <input v-model="settings.maxCycles" inputmode="numeric" />
+          </label>
         </div>
 
         <button
@@ -1382,11 +1349,21 @@ const stepChart = computed(() => {
               <span>组合规则（开仓用，最多8条；同时命中的组合任一满足）</span>
               <button @click="addRuleGroup">+ 添加组合规则</button>
             </div>
-            <div v-for="(group, gi) in groupRows" :key="`g${gi}`" class="lab-rule-group">
+            <div v-for="(group, gi) in groupRows" :key="`g${gi}`" class="lab-rule-group" :class="{ off: group.enabled === false }">
               <div class="lab-group-row">
                 <button class="lab-group-toggle" :title="group.collapsed ? '展开组合' : '收缩组合'" @click="toggleGroup(group)">
                   {{ group.collapsed ? "▸" : "▾" }}
                 </button>
+                <label class="lab-check lab-group-enable" @click="onRuleLabelClick">
+                  <input
+                    type="checkbox"
+                    :checked="group.enabled !== false"
+                    title="勾选后才会执行该组合规则"
+                    @click="onRuleInputClick"
+                    @change="group.enabled = ($event.target as HTMLInputElement).checked"
+                  />
+                  <span>启用</span>
+                </label>
                 <span class="lab-group-index">组合{{ gi + 1 }}</span>
                 <input
                   class="lab-group-name"
@@ -1524,7 +1501,7 @@ const stepChart = computed(() => {
               </div>
             </div>
             <p class="lab-window-hint">
-              每条组合规则从上到下设置适用类型（开仓 / 平仓 / 两者都适用）、子规则关系（且/或）与子规则；子规则按适用类型筛选：开仓只能选通用规则，平仓可选通用或仅平仓规则，两者都适用只能选通用规则。「截止时间平仓」专用于开仓侧，到达设定时刻后若平仓规则未命中则按收盘价平仓（默认 14:45）。组合规则之间为「或」，任一命中即开仓；尾盘禁开仍为全局硬条件。规则按「证券 + K线周期」独立保存。
+              每条组合规则从上到下设置适用类型（开仓 / 平仓 / 两者都适用）、子规则关系（且/或）与子规则；勾选「启用」后才会执行该组合，未勾选的组合保留配置但不参与开仓或平仓。子规则按适用类型筛选：开仓只能选通用规则，平仓可选通用或仅平仓规则，两者都适用只能选通用规则。「截止时间平仓」专用于开仓侧，到达设定时刻后若平仓规则未命中则按收盘价平仓（默认 14:45）。组合规则之间为「或」，任一命中即开仓；尾盘禁开仍为全局硬条件。规则按「证券 + K线周期」独立保存。
             </p>
           </div>
           <label class="lab-check" @click="onRuleLabelClick">
@@ -1562,11 +1539,21 @@ const stepChart = computed(() => {
               <span>组合规则（平仓用，最多8条；同时命中的组合任一满足）</span>
               <button @click="addExitGroup">+ 添加组合规则</button>
             </div>
-            <div v-for="(group, gi) in exitGroupRows" :key="`xg${gi}`" class="lab-exit-group">
+            <div v-for="(group, gi) in exitGroupRows" :key="`xg${gi}`" class="lab-exit-group" :class="{ off: group.enabled === false }">
               <div class="lab-group-row">
                 <button class="lab-group-toggle" :title="group.collapsed ? '展开组合' : '收缩组合'" @click="toggleGroup(group)">
                   {{ group.collapsed ? "▸" : "▾" }}
                 </button>
+                <label class="lab-check lab-group-enable" @click="onRuleLabelClick">
+                  <input
+                    type="checkbox"
+                    :checked="group.enabled !== false"
+                    title="勾选后才会执行该组合规则"
+                    @click="onRuleInputClick"
+                    @change="group.enabled = ($event.target as HTMLInputElement).checked"
+                  />
+                  <span>启用</span>
+                </label>
                 <span class="lab-group-index">组合{{ gi + 1 }}</span>
                 <input
                   class="lab-group-name"
@@ -1704,7 +1691,7 @@ const stepChart = computed(() => {
               </div>
             </div>
             <p class="lab-window-hint">
-              组合规则之间为「或」，任一命中即平仓；组合内按「且/或」判断。每条子规则独立设置参数：达到涨跌幅度/逆向止损按盘中目标价成交，其余按收盘价；「时间平仓（天）」默认 5 天、可过夜，启用后交易日末不再强平，未启用时收盘强平仍为硬条件。规则按「证券 + K线周期」独立保存。
+              组合规则之间为「或」，任一命中即平仓；组合内按「且/或」判断。只有勾选「启用」的组合才会执行，未勾选的组合保留配置。每条子规则独立设置参数：达到涨跌幅度/逆向止损按盘中目标价成交，其余按收盘价；「时间平仓（天）」默认 5 天、可过夜，启用后交易日末不再强平，未启用时收盘强平仍为硬条件。规则按「证券 + K线周期」独立保存。
             </p>
           </div>
         </div>
@@ -1868,79 +1855,6 @@ const stepChart = computed(() => {
           <p class="lab-footnote">
             数据源一次取回最近约 320 根K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：已收盘交易日的末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。<strong v-if="!dataWindow.lastSessionComplete">最新交易日尚未收盘（末根 {{ dataWindow.usedTo }}），该日不强制平仓，未平仓腿按最新价计入浮动盈亏。</strong>
           </p>
-        </div>
-
-        <div v-if="signalRows.length" class="lab-panel lab-signals">
-          <div class="section-heading">
-            <h3>K线信号诊断（最近交易日）</h3>
-            <button class="lab-collapse-toggle compact" :aria-expanded="showSignals" @click="showSignals = !showSignals">
-              {{ showSignals ? "收起" : "展开" }}
-            </button>
-          </div>
-          <p class="lab-signal-params">生效参数：{{ effectiveParams }}</p>
-          <div v-show="showSignals" class="lab-table-scroll">
-            <table class="lab-signal-table">
-              <thead>
-                <tr>
-                  <th>时间</th><th>收盘</th><th>最高/最低</th><th>均价线</th><th>涨跌幅</th><th>量倍数</th>
-                  <th>规则判定</th><th>结果</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="d in signalRows" :key="d.index" :class="{ hit: !!d.action || !!d.closed }">
-                  <td class="mono">{{ d.time }}</td>
-                  <td class="mono">{{ d.price }}</td>
-                  <td class="mono">{{ d.high ?? "—" }} / {{ d.low ?? "—" }}</td>
-                  <td class="mono">{{ fmt(d.avg, 3) }}</td>
-                  <td class="mono">{{ d.changePct === null ? "—" : d.changePct + "%" }}<small>{{ d.changeBase }}</small></td>
-                  <td class="mono">{{ d.volumeTimes === null ? "—" : d.volumeTimes + "×" }}<small>{{ d.volumeBase }}</small></td>
-                  <td class="lab-signal-detail">{{ d.detail }}</td>
-                  <td>
-                    <b v-if="d.action" class="gain">{{ d.action }}</b>
-                    <span v-else-if="d.closed">{{ d.closed }}</span>
-                    <span v-else class="lab-signal-blocked">{{ d.blocked }}</span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <p class="lab-footnote">
-            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较。模拟实盘时，开仓看盘中最高/最低价相对前收的涨跌幅，触及阈值即按触发价成交，不用等收盘价；开盘已越过阈值则按开盘价。平仓规则中的「达到涨跌幅度」同样在盘中触及目标价时按目标价成交。开仓当根不做盘中平仓判定。已收盘交易日的末根不允许开新仓；当日未收盘时不强制平仓。平仓时间到点按收盘价强平；「盈利回落平仓」在盘中出现过盈利价后连续 X 根未达浮度时平仓。
-          </p>
-        </div>
-
-        <div v-if="geometry && shown" class="lab-panel lab-chart">
-          <div class="section-heading">
-            <h3>价格、均价线与累计收益</h3>
-            <span class="lab-legend">
-              <i class="dot price"></i>价格
-              <i class="dot avg"></i>均价线
-              <i class="dot net"></i>配对净利
-              <i class="dot total"></i>累计收益（含浮动）
-            </span>
-          </div>
-          <svg :viewBox="`0 0 ${geometry.width} ${geometry.height}`" preserveAspectRatio="none" class="lab-svg">
-            <line
-              :x1="geometry.pad.l" :x2="geometry.width - geometry.pad.r"
-              :y1="geometry.zeroY" :y2="geometry.zeroY" class="lab-zero"
-            />
-            <line
-              v-for="(sx, k) in geometry.sessionLines" :key="`s${k}`"
-              :x1="sx" :x2="sx" :y1="geometry.pad.t" :y2="geometry.height - geometry.pad.b"
-              class="lab-session-line"
-            />
-            <path :d="geometry.pricePath" class="lab-line price" />
-            <path :d="geometry.avgPath" class="lab-line avg" />
-            <path :d="geometry.netPath" class="lab-line net" />
-            <path :d="geometry.totalPath" class="lab-line total" />
-            <text :x="4" :y="geometry.pad.t + 10" class="lab-axis">
-              {{ fmt(geometry.pMax, 2) }}
-            </text>
-            <text :x="4" :y="geometry.height - geometry.pad.b" class="lab-axis">
-              {{ fmt(geometry.pMin, 2) }}
-            </text>
-          </svg>
-          <p class="lab-footnote">配对净利只统计已完成的配对；累计收益（含浮动）另加当前未平仓腿按最新价的浮动盈亏，未扣退出费用。价格与收益用不同纵轴，仅看相对走势；灰色竖虚线为交易日分隔。</p>
         </div>
 
         <div v-if="mode === 'backtest' && backtestPoints.length && stepBar" class="lab-panel lab-step-panel">
@@ -2110,7 +2024,7 @@ const stepChart = computed(() => {
               <thead>
                 <tr>
                   <th>#</th><th>类型</th><th>数量</th><th>开仓时间</th><th>开仓价</th>
-                  <th>最新时间</th><th>最新价</th><th>持有天数</th><th>浮动盈亏</th><th>状态</th>
+                  <th>最新时间</th><th>最新价</th><th>持有天数</th><th>浮动盈亏</th><th>开仓原因</th><th>状态</th>
                 </tr>
               </thead>
               <tbody>
@@ -2124,6 +2038,7 @@ const stepChart = computed(() => {
                   <td class="mono">{{ shown.openPosition.lastPrice }}</td>
                   <td>{{ shown.openPosition.calendarDays }}</td>
                   <td class="mono" :class="tone(shown.openPosition.floating)">{{ fmt(shown.openPosition.floating) }}</td>
+                  <td>{{ shown.openPosition.openReason }}</td>
                   <td>{{ shown.openPosition.reason }}</td>
                 </tr>
               </tbody>
@@ -2139,7 +2054,7 @@ const stepChart = computed(() => {
               <thead>
                 <tr>
                   <th>#</th><th>类型</th><th>开仓数量</th><th>开仓时间</th><th>开仓价</th>
-                  <th>平仓时间</th><th>平仓价</th><th>价差收益</th><th>费用</th><th>净收益</th><th>平仓原因</th>
+                  <th>平仓时间</th><th>平仓价</th><th>价差收益</th><th>费用</th><th>净收益</th><th>开仓原因</th><th>平仓原因</th>
                 </tr>
               </thead>
               <tbody>
@@ -2154,6 +2069,7 @@ const stepChart = computed(() => {
                   <td class="mono">{{ fmt(c.gross) }}</td>
                   <td class="mono">{{ fmt(c.fees) }}</td>
                   <td class="mono" :class="tone(c.net)">{{ fmt(c.net) }}</td>
+                  <td>{{ c.openReason }}</td>
                   <td>{{ c.closeReason }}</td>
                 </tr>
               </tbody>

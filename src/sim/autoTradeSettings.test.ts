@@ -247,6 +247,10 @@ describe("按证券 + 周期隔离的做T参数", () => {
     ];
     const encoded = encodeRuleGroups(groups);
     expect(parseRuleGroups(encoded)).toEqual(groups);
+    const disabled = [{ ...groups[0], enabled: false as const }];
+    expect(encodeRuleGroups(disabled)).toContain('"enabled":false');
+    expect(parseRuleGroups(encodeRuleGroups(disabled))).toEqual(disabled);
+    expect(parseRuleGroups(encoded)[0].enabled).toBeUndefined();
     expect(parseRuleGroups("and:c,v|or:t", {
       changeThreshold: "1.2", volumeMultiple: "2", ruleTime: "1", entryWindows: "09:40~-",
     })).toEqual([

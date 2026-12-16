@@ -97,6 +97,8 @@ export interface RuleGroupConfig {
   type?: RuleScopeConfig;
   /** UI-only fold state; persisted with the scoped params. */
   collapsed?: boolean;
+  /** Unchecked composites are kept in storage but not executed. Missing means enabled. */
+  enabled?: boolean;
   rules: RuleDefConfig[];
 }
 export type ExitRuleDefConfig = RuleDefConfig;
@@ -155,6 +157,7 @@ function encodeGroupList(
         ...(group.name?.trim() ? { name: group.name.trim() } : {}),
         ...(type !== defaultContext ? { type } : {}),
         ...(group.collapsed ? { collapsed: true } : {}),
+        ...(group.enabled === false ? { enabled: false } : {}),
         rules: (group.rules ?? [])
           .slice(0, 8)
           .filter((rule) => isRuleKind(rule.kind))
@@ -260,6 +263,7 @@ function parseGroupArray(text: string): RuleGroupConfig[] | null {
       if (candidate.type === "entry" || candidate.type === "exit" || candidate.type === "both")
         group.type = candidate.type;
       if (candidate.collapsed === true) group.collapsed = true;
+      if (candidate.enabled === false) group.enabled = false;
       groups.push(group);
       if (groups.length >= 8) break;
     }
