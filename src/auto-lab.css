@@ -23,7 +23,6 @@
   font-size: 12px;
   color: #7b8a9c;
 }
-
 .lab-grid {
   display: grid;
   grid-template-columns: var(--lab-left-width, 320px) 8px minmax(0, 1fr);
@@ -139,9 +138,24 @@
   background: #f8fafc;
 }
 .lab-rules-title {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
   font-size: 12px;
   font-weight: 600;
   color: #3c5878;
+}
+.lab-rules-title > span:first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.lab-rules-title .lab-rules-sub {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .lab-exit-rules {
   display: flex;
@@ -264,6 +278,11 @@
 }
 .lab-collapse-tag {
   margin-left: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 65%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
   font-weight: 400;
   color: #3268cf;
@@ -359,7 +378,8 @@
 }
 /* Compact selects must override the global control padding (8px 10px),
    otherwise a 28px box with 18px line-height clips the label vertically. */
-.lab-group-row select {
+.lab-group-row select,
+.lab-group-config select {
   height: 32px;
   padding: 0 26px 0 8px;
   line-height: 30px;
@@ -367,6 +387,52 @@
   border-radius: 6px;
   font-size: 12px;
   color: #3c4d61;
+  background: #fff;
+}
+.lab-group-config {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+/* 类型/子规则关系 与尾盘禁开等复选框一致，保持左对齐 */
+.lab-group-config .lab-inline-field,
+.lab-check {
+  align-self: flex-start;
+  justify-content: flex-start;
+}
+.lab-inline-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.lab-inline-field > span {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: #5b6b7c;
+  white-space: nowrap;
+}
+/* 组合规则里「类型」「子规则关系」标签同宽，右侧选择框左边缘严格对齐 */
+.lab-group-config .lab-inline-field > span {
+  flex: 0 0 72px;
+}
+.lab-subrules-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid #cfdbea;
+  border-radius: 6px;
+  background: #eef4fb;
+}
+.lab-subrules-box > legend {
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #3c5878;
 }
 .lab-group-row .lab-check {
   font-size: 11px;
@@ -401,39 +467,137 @@
 }
 .lab-rule-row,
 .lab-exit-rule-row {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px;
+  padding: 8px 28px 8px 8px;
   border: 1px solid #e0e8f2;
   border-radius: 6px;
   background: #fff;
   box-shadow: 0 1px 2px rgba(32, 49, 73, 0.04);
 }
+/* Each sub-rule's ? button reveals a short explanation of that rule only. */
+.lab-rule-help {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid #cbd7e6;
+  border-radius: 50%;
+  background: #fff;
+  color: #5b6b7c;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  cursor: pointer;
+}
+.lab-rule-help.active {
+  border-color: #3268cf;
+  background: #3268cf;
+  color: #fff;
+}
+.lab-rule-help-pop {
+  position: absolute;
+  top: 28px;
+  right: 6px;
+  z-index: 8;
+  width: 250px;
+  max-width: calc(100% - 12px);
+  padding: 8px 10px;
+  border: 1px solid #d6e0ed;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 4px 12px rgba(32, 49, 73, 0.12);
+  font-size: 11px;
+  line-height: 1.6;
+  color: #4c5d72;
+}
+.lab-rule-help-pop b {
+  display: block;
+  color: #3c5878;
+}
+.lab-rule-help-pop p {
+  margin: 4px 0 0;
+}
+.lab-rule-help-pop .lab-rule-help-config {
+  color: #7b8a9c;
+}
 .lab-rule-head,
 .lab-exit-rule-head {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+.lab-rule-meta,
+.lab-rule-params {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
-.lab-rule-head > select,
-.lab-exit-rule-head > select {
-  flex: 1 1 130px;
-  min-width: 120px;
+.lab-rule-meta select,
+.lab-rule-meta input {
   height: 32px;
-  padding: 0 26px 0 8px;
-  line-height: 30px;
+  padding: 0 8px;
   border: 1px solid #d6e0ed;
   border-radius: 6px;
+  background: #fff;
   font-size: 12px;
   color: #3c4d61;
 }
+.lab-rule-meta select {
+  padding-right: 24px;
+  line-height: 30px;
+}
+.lab-kind-wrap {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  height: 32px;
+  vertical-align: middle;
+}
+.lab-kind-ghost {
+  visibility: hidden;
+  padding: 0 24px 0 8px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  line-height: 30px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.lab-rule-meta .lab-kind-wrap .lab-rule-kind {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  min-width: 0;
+  padding: 0 24px 0 8px;
+  line-height: 30px;
+}
+/* 子规则参数按内容长度自适应（宽度由 paramInputWidth 计算），最短 60px。 */
 .lab-rule-param {
-  flex: 1 1 130px;
+  flex: 0 0 auto;
+  gap: 6px;
 }
 .lab-rule-param > span {
-  flex: 0 0 48px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.lab-rule-param input {
+  flex: 0 0 auto;
+  min-width: 60px;
+  box-sizing: border-box;
+}
+.lab-rule-period-field {
+  white-space: nowrap;
+}
+.lab-rule-period-field .lab-rule-period {
+  min-width: 76px;
+  padding: 0 22px 0 6px;
 }
 .lab-rule-windows {
   flex: 1 1 100%;
@@ -737,8 +901,8 @@ button.wide {
   font-size: 12px;
 }
 .lab-group-name {
-  flex: 1 1 150px;
-  min-width: 110px;
+  flex: 1 1 80px;
+  min-width: 66px;
   height: 28px;
   padding: 0 8px;
   border: 1px dashed #cbd7e6;
@@ -752,7 +916,21 @@ button.wide {
   flex-direction: column;
   gap: 6px;
 }
-.lab-rule-head .lab-rule-period {
-  flex: 1 1 92px;
-  min-width: 84px;
+.lab-group-config .lab-group-type {
+  width: auto;
 }
+.lab-rule-head .lab-rule-period,
+.lab-exit-rule-head .lab-rule-period,
+.lab-rule-params .lab-rule-period {
+  flex: 0 0 auto;
+  min-width: 84px;
+  height: 32px;
+  padding: 0 24px 0 8px;
+  line-height: 30px;
+  border: 1px solid #d6e0ed;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12px;
+  color: #3c4d61;
+}
+

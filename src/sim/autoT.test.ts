@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import Decimal from "decimal.js";
-import { averageLine, demoPoints, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type PricePoint } from "./autoT";
+import { averageLine, demoPoints, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
 import { calculateRoundTrip, type FeeProfile } from "../core/calculator";
 
 const fees: FeeProfile = {
@@ -175,6 +175,39 @@ describe("绩效统计", () => {
       new Decimal(r.summary.totalNet).plus(r.summary.floatingNet).toFixed(2),
     );
     expect(r.equity.at(-1)?.cumulativeWithFloating).toBe("20.00");
+  });
+
+  it("序列结束时未平仓的腿提供明细，平仓后该明细为空", () => {
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        deviation: "0.5",
+        movePercent: "50",
+        forceCloseAtEnd: false,
+      }),
+      points(["10", "9.8", "10"]),
+    );
+    expect(r.cycles).toHaveLength(0);
+    expect(r.openPosition).not.toBeNull();
+    expect(r.openPosition).toMatchObject({
+      cycle: 1,
+      type: "forward",
+      quantity: "100",
+      openTime: "T1",
+      openPrice: "9.8",
+      lastTime: "T2",
+      lastPrice: "10",
+      floating: "20.00",
+      calendarDays: 0,
+    });
+    expect(r.openPosition!.reason).toContain("实时模拟");
+
+    const closed = runAutoT(
+      cfg({ direction: "forward", deviation: "0.5", movePercent: "2" }),
+      points(["10", "9.8", "10.2"]),
+    );
+    expect(closed.cycles).toHaveLength(1);
+    expect(closed.openPosition).toBeNull();
   });
 });
 
@@ -1290,5 +1323,330 @@ describe("连续涨跌规则独立K线周期", () => {
 
   it("周期值无效时给出明确校验错误", () => {
     expect(() => runAutoT(cfgFor({ rules: streakGroup("abc") }), main)).toThrow("K线周期无效");
+  });
+});
+
+describe("组合规则统一模型（开仓 / 平仓 / 两者都适用）", () => {
+  const noLegacy = {
+    change: false,
+    changeThreshold: "0",
+    volume: false,
+    volumeMultiple: "0",
+    deviation: false,
+  };
+  // 09:45 跌 2%（触发正T买入），10:00 涨 1.53%（相对 09:45 的收盘价），量增 3 倍。
+  const forwardBars: PricePoint[] = [
+    { time: "09/15 09:30", price: "10", volume: "100" },
+    { time: "09/15 09:45", price: "9.8", volume: "200" },
+    { time: "09/15 10:00", price: "9.95", volume: "500" },
+  ];
+  const entry = (over: Partial<AutoTRules> = {}): AutoTRules => ({
+    ...noLegacy,
+    groups: [{ logic: "or", rules: [{ kind: "change", threshold: "1.5" }] }],
+    ...over,
+  });
+  const forwardCfg = (over: Partial<AutoTConfig> = {}) =>
+    cfg({ direction: "forward", movePercent: "50", maxCycles: 1, rules: entry(), ...over });
+
+  it("通用子规则（单K线涨跌幅）可作为平仓条件，按有利方向收盘平仓", () => {
+    const r = runAutoT(
+      forwardCfg({
+        exitGroups: [{ logic: "or", rules: [{ kind: "change", threshold: "1" }] }],
+      }),
+      forwardBars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toBe("组1[单K线涨跌幅]");
+    expect(r.cycles[0].closePrice).toBe("9.95");
+    expect(r.diagnostics[2].exitDetail).toContain("单K线涨跌幅✓");
+    expect(r.notes.some((n) => n.includes("平仓规则组：组1：单K线涨跌幅 1%"))).toBe(true);
+  });
+
+  it("类型为「两者都适用」的组合同一子规则可同时用于开仓与平仓", () => {
+    const r = runAutoT(
+      forwardCfg({
+        rules: entry({
+          groups: [
+            {
+              logic: "and",
+              name: "双向组合",
+              type: "both",
+              rules: [
+                { kind: "change", threshold: "1.5" },
+                { kind: "move", threshold: "1" },
+              ],
+            },
+          ],
+        }),
+      }),
+      forwardBars,
+    );
+    expect(r.trades[0].reason).toContain("组[双向组合]");
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toBe("组[双向组合][单K线涨跌幅且达到涨跌幅度]");
+    expect(r.cycles[0].closePrice).toBe("9.95");
+    expect(r.notes.some((n) => n.includes("多规则组合：组1「双向组合」"))).toBe(true);
+    expect(r.notes.some((n) => n.includes("平仓规则组：组1「双向组合」"))).toBe(true);
+  });
+
+  it("「两者都适用」组合内可分别限定子规则类型：开仓用涨跌幅、平仓用放量", () => {
+    const r = runAutoT(
+      forwardCfg({
+        rules: entry({
+          groups: [
+            {
+              logic: "or",
+              name: "双向组合",
+              type: "both",
+              rules: [
+                { kind: "change", threshold: "1.5", type: "entry" },
+                { kind: "volume", threshold: "2", type: "exit" },
+              ],
+            },
+          ],
+        }),
+      }),
+      forwardBars,
+    );
+    expect(r.trades[0].reason).toContain("组[双向组合]");
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toBe("组[双向组合][成交量放大倍数]");
+    expect(r.diagnostics[2].exitDetail).toContain("成交量放大倍数✓");
+    expect(r.diagnostics[2].exitDetail).not.toContain("单K线涨跌幅");
+  });
+
+  it("自定义子规则名称用于开仓理由、平仓理由、诊断与说明", () => {
+    const r = runAutoT(
+      forwardCfg({
+        rules: entry({
+          groups: [
+            { logic: "or", rules: [{ kind: "change", threshold: "1.5", name: "急跌" }] },
+          ],
+        }),
+        exitGroups: [
+          {
+            logic: "or",
+            name: "止盈组",
+            rules: [{ kind: "move", threshold: "1", name: "冲高止盈" }],
+          },
+        ],
+      }),
+      forwardBars,
+    );
+    expect(r.trades[0].reason).toContain("组[急跌 1.5]");
+    expect(r.diagnostics[1].detail).toContain("急跌-2.00%/1.5%✓");
+    expect(r.cycles[0].closeReason).toBe("组[止盈组][冲高止盈]");
+    expect(r.diagnostics[2].exitDetail).toContain("冲高止盈✓");
+    expect(r.notes.some((n) => n.includes("组1：急跌 1.5%"))).toBe(true);
+    expect(r.notes.some((n) => n.includes("组1「止盈组」：冲高止盈 1%"))).toBe(true);
+  });
+
+  it("exitComposite 为真且无平仓组合时只有收盘平仓，不回退旧的止损/浮度开关", () => {
+    const bars: PricePoint[] = [
+      { time: "09/15 09:30", price: "10", volume: "100" },
+      { time: "09/15 09:45", price: "9.8", volume: "200" },
+      { time: "09/15 10:00", price: "10.5", volume: "200" },
+      { time: "09/15 10:15", price: "10.5", volume: "200" },
+    ];
+    const legacyRules = entry({ stop: true, stopPercent: "1" });
+    const composite = runAutoT(
+      forwardCfg({
+        movePercent: "1.5",
+        rules: legacyRules,
+        exitComposite: true,
+        exitGroups: [],
+      }),
+      bars,
+    );
+    expect(composite.cycles).toHaveLength(1);
+    expect(composite.cycles[0].closeReason).toBe("收盘平仓");
+    expect(composite.cycles[0].closeTime).toBe("09/15 10:15");
+
+    // 未声明 exitComposite 且没有平仓组合时保留旧的平仓开关路径。
+    const legacy = runAutoT(
+      forwardCfg({ movePercent: "1.5", rules: legacyRules }),
+      bars,
+    );
+    expect(legacy.cycles[0].closeReason).toBe("达到涨跌幅度");
+    expect(legacy.cycles[0].closeTime).toBe("09/15 10:00");
+  });
+
+  it("组合与子规则的类型、适用子规则都会被校验", () => {
+    expect(() =>
+      runAutoT(
+        forwardCfg({
+          rules: entry({
+            groups: [
+              { logic: "or", type: "entry", rules: [{ kind: "move", threshold: "1" }] },
+            ],
+          }),
+        }),
+        forwardBars,
+      ),
+    ).toThrow("规则组1至少要有一条适用于开仓的规则");
+    expect(() =>
+      runAutoT(
+        forwardCfg({
+          exitGroups: [
+            { logic: "or", rules: [{ kind: "change", threshold: "1", type: "entry" }] },
+          ],
+        }),
+        forwardBars,
+      ),
+    ).toThrow("平仓规则组1至少要有一条适用于平仓的规则");
+    expect(() =>
+      runAutoT(
+        forwardCfg({
+          rules: entry({
+            groups: [
+              {
+                logic: "or",
+                type: "bogus" as unknown as "entry",
+                rules: [{ kind: "change", threshold: "1" }],
+              },
+            ],
+          }),
+        }),
+        forwardBars,
+      ),
+    ).toThrow("规则组1类型无效");
+    expect(() =>
+      runAutoT(
+        forwardCfg({
+          rules: entry({
+            groups: [
+              {
+                logic: "or",
+                rules: [{ kind: "change", threshold: "1", type: "bogus" as unknown as "entry" }],
+              },
+            ],
+          }),
+        }),
+        forwardBars,
+      ),
+    ).toThrow("规则组1规则1适用类型无效");
+  });
+});
+
+describe("时间平仓（天）与隔夜持仓", () => {
+  const overnightBars: PricePoint[] = [
+    { time: "12/01 09:45", price: "10", volume: "100" },
+    { time: "12/01 10:00", price: "9.8", volume: "200" },
+    { time: "12/01 15:00", price: "9.9", volume: "100" },
+    { time: "12/06 09:45", price: "10.2", volume: "100" },
+  ];
+  const overnightCfg = (rules: Partial<AutoTRules> = {}) =>
+    cfg({
+      direction: "forward",
+      movePercent: "50",
+      maxCycles: 1,
+      sessionEnds: [2],
+      rules: {
+        change: false,
+        changeThreshold: "0",
+        volume: false,
+        volumeMultiple: "0",
+        deviation: false,
+        groups: [{ logic: "or", rules: [{ kind: "change", threshold: "1.5" }] }],
+        ...rules,
+      },
+      exitGroups: [{ logic: "or", rules: [{ kind: "holdDays", bars: 5 }] }],
+    });
+
+  it("持有满 5 个自然日后平仓，交易日末不强制平仓", () => {
+    const r = runAutoT(overnightCfg(), overnightBars);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].openPrice).toBe("9.8");
+    expect(r.cycles[0].closeTime).toBe("12/06 09:45");
+    expect(r.cycles[0].closePrice).toBe("10.2");
+    expect(r.cycles[0].closeReason).toBe("组1[时间平仓（天）]");
+    expect(r.diagnostics[2].closed).toBeNull();
+    expect(r.diagnostics[3].exitDetail).toContain("时间平仓（天）✓");
+    expect(r.notes.some((n) => n.includes("时间平仓规则启用后可跨夜持仓"))).toBe(true);
+  });
+
+  it("未满天数时继续持有，自定义名称用于平仓理由与诊断", () => {
+    const short = overnightBars.slice(0, 3);
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "50",
+        maxCycles: 1,
+        sessionEnds: [2],
+        rules: overnightCfg().rules,
+        exitGroups: [
+          { logic: "or", name: "长期持有", rules: [{ kind: "holdDays", bars: 5, name: "满五天" }] },
+        ],
+      }),
+      short,
+    );
+    expect(r.cycles).toHaveLength(0);
+    expect(r.diagnostics[2].exitDetail).toContain("满五天✗");
+    expect(r.notes.some((n) => n.includes("平仓规则组：组1「长期持有」：满五天 5天"))).toBe(true);
+  });
+
+  it("天数参数默认 5，超过 60 时给出明确校验错误", () => {
+    const noBars = overnightCfg();
+    noBars.exitGroups = [{ logic: "or", rules: [{ kind: "holdDays" }] }];
+    expect(() => runAutoT(noBars, overnightBars.slice(0, 3))).not.toThrow();
+    const invalid = overnightCfg();
+    invalid.exitGroups = [{ logic: "or", rules: [{ kind: "holdDays", bars: 61 }] }];
+    expect(() => runAutoT(invalid, overnightBars)).toThrow("天数须为 1 至 60 的整数");
+  });
+});
+
+describe("开仓侧截止时间平仓规则", () => {
+  const bars: PricePoint[] = [
+    { time: "12/01 09:45", price: "10", volume: "100" },
+    { time: "12/01 10:00", price: "9.8", volume: "200" },
+    { time: "12/01 14:44", price: "9.9", volume: "100" },
+    { time: "12/01 14:45", price: "9.95", volume: "100" },
+  ];
+  const deadlineCfg = (deadline = "14:45", name?: string) =>
+    cfg({
+      direction: "forward",
+      movePercent: "50",
+      maxCycles: 1,
+      rules: {
+        change: false,
+        changeThreshold: "0",
+        volume: false,
+        volumeMultiple: "0",
+        deviation: false,
+        groups: [
+          {
+            logic: "or",
+            rules: [
+              { kind: "change", threshold: "1.5" },
+              { kind: "deadline", deadline, ...(name ? { name } : {}) },
+            ],
+          },
+        ],
+      },
+    });
+
+  it("到达截止时间且平仓规则未命中时按收盘价平仓", () => {
+    const r = runAutoT(deadlineCfg(), bars);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeTime).toBe("12/01 14:45");
+    expect(r.cycles[0].closePrice).toBe("9.95");
+    expect(r.cycles[0].closeReason).toBe("到达截止时间平仓");
+    expect(r.diagnostics[3].detail).toContain("截止时间 14:45 ✓");
+    expect(r.notes.some((n) => n.includes("开仓侧截止时间规则"))).toBe(true);
+  });
+
+  it("平仓规则先命中时不再触发截止时间平仓", () => {
+    const config = deadlineCfg();
+    config.exitGroups = [{ logic: "or", rules: [{ kind: "move", threshold: "1" }] }];
+    const r = runAutoT(config, bars);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeTime).toBe("12/01 14:44");
+    expect(r.cycles[0].closeReason).toContain("达到涨跌幅度");
+  });
+
+  it("子规则自定义名称进入平仓理由，时间格式错误给出校验提示", () => {
+    const r = runAutoT(deadlineCfg("14:45", "尾盘强平"), bars);
+    expect(r.cycles[0].closeReason).toBe("到达截止时间平仓（尾盘强平）");
+    expect(() => runAutoT(deadlineCfg("收盘"), bars)).toThrow("截止时间须为 HH:MM 格式");
   });
 });

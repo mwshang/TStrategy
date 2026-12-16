@@ -399,3 +399,109 @@ describe("组名与收缩状态的持久化", () => {
     ).not.toContain('"name"');
   });
 });
+
+describe("组合规则与子规则的类型、名称持久化", () => {
+  it("统一编解码保留组合与子规则的名称、类型，默认类型不冗余写入", () => {
+    const groups = [
+      {
+        logic: "and" as const,
+        name: "通用组合",
+        type: "both" as const,
+        rules: [
+          { kind: "change" as const, name: "快速拉升", type: "entry" as const, threshold: "1.5" },
+          { kind: "volume" as const, threshold: "2" },
+          { kind: "move" as const, threshold: "1.2" },
+          { kind: "exitTime" as const, windows: "14:45~-" },
+        ],
+      },
+    ];
+    const encoded = encodeRuleGroups(groups);
+    expect(encoded).toContain('"name":"通用组合","type":"both"');
+    expect(encoded).toContain('"name":"快速拉升","type":"entry"');
+    expect(parseRuleGroups(encoded)).toEqual(groups);
+
+    // 平仓面板默认类型为 exit：组合不写 type，显式限定为 exit 的通用子规则保留 type。
+    const exitGroups = [
+      {
+        logic: "or" as const,
+        name: "平仓组合",
+        rules: [
+          { kind: "move" as const, threshold: "1.5" },
+          { kind: "change" as const, type: "exit" as const, threshold: "1", name: "冲高" },
+        ],
+      },
+    ];
+    const encodedExit = encodeExitGroups(exitGroups);
+    expect(encodedExit).toContain('"logic":"or","name":"平仓组合","rules"');
+    expect(encodedExit).toContain('"name":"冲高","type":"exit","threshold":"1"');
+    expect(parseExitGroups(encodedExit)).toEqual(exitGroups);
+  });
+});
+
+describe("跨面板组合类型与旧存档兼容", () => {
+  it("开仓存档可保存 exit/both 类型组合并原样还原", () => {
+    const groups = [
+      {
+        logic: "or" as const,
+        type: "exit" as const,
+        rules: [{ kind: "move" as const, threshold: "2" }],
+      },
+      {
+        logic: "and" as const,
+        type: "both" as const,
+        rules: [{ kind: "time" as const, windows: "10:00~14:30" }],
+      },
+    ];
+    const encoded = encodeRuleGroups(groups);
+    expect(encoded).toContain('"type":"exit"');
+    expect(encoded).toContain('"type":"both"');
+    expect(parseRuleGroups(encoded)).toEqual(groups);
+  });
+
+  it("旧平仓存档（无名称/类型字段）与空数组都能正确解析", () => {
+    expect(
+      parseExitGroups(
+        '[{"logic":"or","rules":[{"kind":"move","threshold":"1.5"},{"kind":"stop","threshold":"1"}]}]',
+      ),
+    ).toEqual([
+      {
+        logic: "or",
+        rules: [
+          { kind: "move", threshold: "1.5" },
+          { kind: "stop", threshold: "1" },
+        ],
+      },
+    ]);
+    expect(parseExitGroups("[]")).toEqual([]);
+  });
+
+  it("时间平仓（天）规则默认 5 天，编解码保留天数", () => {
+    expect(parseExitGroups('[{"logic":"or","rules":[{"kind":"holdDays"}]}]')).toEqual([
+      { logic: "or", rules: [{ kind: "holdDays", bars: 5 }] },
+    ]);
+    const groups = [
+      {
+        logic: "or" as const,
+        rules: [{ kind: "holdDays" as const, bars: 8, name: "满一周" }],
+      },
+    ];
+    const encoded = encodeExitGroups(groups);
+    expect(encoded).toContain('"kind":"holdDays","name":"满一周","bars":8');
+    expect(parseExitGroups(encoded)).toEqual(groups);
+  });
+
+  it("截止时间平仓规则默认 14:45，编解码保留时刻与名称", () => {
+    expect(parseRuleGroups('[{"logic":"or","rules":[{"kind":"deadline"}]}]')).toEqual([
+      { logic: "or", rules: [{ kind: "deadline", deadline: "14:45" }] },
+    ]);
+    const groups = [
+      {
+        logic: "or" as const,
+        rules: [{ kind: "deadline" as const, deadline: "14:50", name: "尾盘强平" }],
+      },
+    ];
+    const encoded = encodeRuleGroups(groups);
+    expect(encoded).toContain('"kind":"deadline","name":"尾盘强平","deadline":"14:50"');
+    expect(parseRuleGroups(encoded)).toEqual(groups);
+  });
+});

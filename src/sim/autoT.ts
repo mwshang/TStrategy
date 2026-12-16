@@ -27,27 +27,46 @@ export interface PricePoint {
 
 export type AutoTDirection = "both" | "forward" | "reverse";
 
-export type AutoRuleKind = "change" | "volume" | "deviation" | "time" | "streak";
+export type AutoRuleScope = "entry" | "exit" | "both";
+export type AutoEntryRuleKind = "change" | "volume" | "deviation" | "time" | "streak" | "deadline";
+export type AutoExitRuleKind = "move" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
+export type AutoRuleKind = AutoEntryRuleKind | AutoExitRuleKind;
 
-/** One independent rule with its own parameters. */
+const ENTRY_RULE_KINDS: AutoRuleKind[] = ["change", "volume", "deviation", "time", "streak", "deadline"];
+const EXIT_RULE_KINDS: AutoRuleKind[] = ["move", "exitTime", "stagnation", "stop", "hold", "holdDays"];
+const ALL_RULE_KINDS: AutoRuleKind[] = [...ENTRY_RULE_KINDS, ...EXIT_RULE_KINDS];
+const RULE_SCOPES: AutoRuleScope[] = ["entry", "exit", "both"];
+
+/** One independent sub-rule with its own name, applicability and parameters. */
 export interface AutoRuleDef {
   kind: AutoRuleKind;
-  /** Percent for change/deviation/streak, multiple for volume. */
+  /** Optional display name; defaults to the kind label. */
+  name?: string;
+  /** Where this sub-rule applies; exit-only kinds are always exit. */
+  type?: AutoRuleScope;
+  /** Percent for change/deviation/streak/move/stop, multiple for volume. */
   threshold?: string;
-  /** Encoded windows for the time rule ("HH:MM~HH:MM;..."). */
+  /** Encoded windows for time/exitTime ("HH:MM~HH:MM;..."). */
   windows?: string;
-  /** Consecutive bars required by the streak rule. */
+  /** Consecutive bars for streak/stagnation/hold, or calendar days for holdDays. */
   bars?: number;
+  /** First bar (after the open) at which stagnation starts counting. */
+  startBar?: number;
   /** K-line period for the streak rule; absent means the main series. */
   period?: string;
+  /** "HH:MM" deadline for the entry-side rule: force-close an open leg at this
+   * clock time when no exit rule has fired yet. */
+  deadline?: string;
 }
 
-/** One custom rule group. Groups are OR'ed; rules inside a group use `logic`.
- * `rules` is the current format; the three booleans are legacy compatibility. */
+/** One composite rule (formerly rule group). Composites are OR'ed within the
+ * same context; rules inside a composite use `logic`. */
 export interface AutoTRuleGroup {
   logic: "and" | "or";
   /** Optional display name; defaults to the combination of its rules. */
   name?: string;
+  /** Where this composite applies; defaults to entry in `rules.groups` and exit in `exitGroups`. */
+  type?: AutoRuleScope;
   rules?: AutoRuleDef[];
   change?: boolean;
   volume?: boolean;
@@ -55,25 +74,37 @@ export interface AutoTRuleGroup {
   time?: boolean;
 }
 
-/** Independent exit rule kinds, each carrying its own parameters. */
-export type AutoExitRuleKind = "move" | "exitTime" | "stagnation" | "stop" | "hold";
+export type AutoExitRuleDef = AutoRuleDef;
 
-export interface AutoExitRuleDef {
-  kind: AutoExitRuleKind;
-  /** Percent for move (take-profit) / stop (adverse stop). */
-  threshold?: string;
-  /** Encoded close windows for exitTime. */
-  windows?: string;
-  /** First bar (after the open) at which stagnation starts counting. */
-  startBar?: number;
-  /** Consecutive bars for stagnation, or held bars for hold. */
-  bars?: number;
-}
-
-/** Exit rule group. Groups are OR'ed; rules inside use `logic`. */
+/** Exit composite rule; kept as a distinct name for readability. */
 export interface AutoExitRuleGroup {
   logic: "and" | "or";
-  rules: AutoExitRuleDef[];
+  name?: string;
+  type?: AutoRuleScope;
+  rules: AutoRuleDef[];
+}
+
+interface CompiledRule {
+  kind: AutoRuleKind;
+  name?: string;
+  scope: AutoRuleScope;
+  threshold: Decimal | null;
+  windows: string;
+  ranges: WindowRange[];
+  bars: number;
+  startBar: number;
+  period?: string;
+  deadlineMinute: number;
+  raw: AutoRuleDef;
+}
+
+interface CompiledGroup {
+  logic: "and" | "or";
+  name?: string;
+  scope: AutoRuleScope;
+  rules: CompiledRule[];
+  source: "entry" | "exit";
+  index: number;
 }
 
 /** Selectable entry rules. Enabled signal rules are combined by `logic`,
@@ -166,6 +197,12 @@ export interface AutoTConfig {
    */
   exitGroups?: AutoExitRuleGroup[];
   /**
+   * True when the caller manages exit conditions only through composite rules.
+   * With no exit composite configured only the session-end force-close applies,
+   * instead of falling back to the legacy stop/movePercent switches.
+   */
+  exitComposite?: boolean;
+  /**
    * Extra K-line series keyed by period (as in KLINE_PERIODS), used by streak
    * rules that specify their own period. Each main bar is aligned to the last
    * already-closed bar of that period to avoid look-ahead bias.
@@ -196,6 +233,22 @@ export interface SimCycle {
   fees: string;
   net: string;
   closeReason: string;
+}
+
+/** Still-open T leg at the end of a run (multi-day holdings are possible). */
+export interface OpenPosition {
+  cycle: number;
+  type: "forward" | "reverse";
+  quantity: string;
+  openTime: string;
+  openPrice: string;
+  lastTime: string;
+  lastPrice: string;
+  /** Floating P&L of this leg at the last price, before exit fees. */
+  floating: string;
+  /** Calendar days between opening and the last price point. */
+  calendarDays: number;
+  reason: string;
 }
 
 export interface EquityPoint {
@@ -267,6 +320,8 @@ export interface AutoTResult {
   avgLine: string[];
   trades: SimTrade[];
   cycles: SimCycle[];
+  /** Unclosed leg at the end of the run; null when flat. */
+  openPosition: OpenPosition | null;
   equity: EquityPoint[];
   summary: AutoTSummary;
   notes: string[];
@@ -301,6 +356,28 @@ function barClock(time: string): number | null {
   if (h > 23 || min > 59) return null;
   return h * 60 + min;
 }
+/** Day-of-year (leap years ignored) parsed from "MM/DD HH:MM" or "YYYY-MM-DD HH:MM". */
+function calendarDay(time: string): number | null {
+  const iso = /(?:^|\s)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s|$)/.exec(time);
+  const md = /(?:^|\s)(\d{1,2})[/-](\d{1,2})(?:\s|$)/.exec(time);
+  const month = Number(iso ? iso[2] : md?.[1]);
+  const day = Number(iso ? iso[3] : md?.[2]);
+  if (!Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const daysBefore = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  return daysBefore[month - 1] + day;
+}
+/** Elapsed calendar days between two bar times; handles the year rollover. */
+function elapsedCalendarDays(openTime: string, nowTime: string): number {
+  const from = calendarDay(openTime);
+  const to = calendarDay(nowTime);
+  if (from === null || to === null) return 0;
+  let diff = to - from;
+  if (diff < -180) diff += 365;
+  else if (diff > 180) diff -= 365;
+  return Math.max(0, diff);
+}
+
 function inEntryWindow(time: string, from: number, to: number): boolean {
   const t = barClock(time);
   // Daily bars (and synthetic "T1" style times) carry no time of day: skip.
@@ -475,6 +552,122 @@ function exitTargetPrice(
   return (roundUp ? units.ceil() : units.floor()).mul(tick);
 }
 
+function entryCapableKind(kind: AutoRuleKind): boolean {
+  return ENTRY_RULE_KINDS.includes(kind);
+}
+/** Sub-rule applicability: exit-only kinds are always exit; universal kinds
+ * default to both so they work wherever their composite applies. */
+function effectiveRuleScope(rule: AutoRuleDef): AutoRuleScope {
+  if (!entryCapableKind(rule.kind)) return "exit";
+  return rule.type === "entry" || rule.type === "exit" || rule.type === "both"
+    ? rule.type
+    : "both";
+}
+function scopeAllows(scope: AutoRuleScope, context: "entry" | "exit"): boolean {
+  return scope === "both" || scope === context;
+}
+
+function validateRuleDef(rule: AutoRuleDef, label: string): void {
+  if (!rule || !ALL_RULE_KINDS.includes(rule.kind))
+    throw new Error(`${label}类型无效`);
+  if (rule.type !== undefined && !RULE_SCOPES.includes(rule.type))
+    throw new Error(`${label}适用类型无效`);
+  if (rule.kind === "deadline") {
+    clockMinutes(rule.deadline, "14:45", `${label}截止时间`);
+    return;
+  }
+  if (rule.kind === "time" || rule.kind === "exitTime") {
+    timeWindowRanges(rule.windows ?? "", `${label}${rule.kind === "time" ? "开仓时间" : "平仓时间"}`);
+    return;
+  }
+  if (rule.kind === "stagnation" || rule.kind === "hold" || rule.kind === "holdDays") {
+    const bars =
+      rule.kind === "hold" ? (rule.bars ?? 4)
+      : rule.kind === "holdDays" ? (rule.bars ?? 5)
+      : (rule.bars ?? 3);
+    if (!Number.isInteger(bars) || bars < 1 || (rule.kind === "holdDays" && bars > 60))
+      throw new Error(
+        rule.kind === "holdDays"
+          ? `${label}天数须为 1 至 60 的整数`
+          : `${label}根数须为不小于1的整数`,
+      );
+    if (rule.kind === "stagnation") {
+      const startBar = rule.startBar ?? 1;
+      if (!Number.isInteger(startBar) || startBar < 1)
+        throw new Error(`${label}起始根数须为不小于1的整数`);
+    }
+    return;
+  }
+  const value = num(rule.threshold ?? "", `${label}参数`);
+  if (value.lt(0)) throw new Error(`${label}参数不能为负`);
+  if (
+    (rule.kind === "change" || rule.kind === "streak" || rule.kind === "move" || rule.kind === "stop") &&
+    value.gt(50)
+  )
+    throw new Error(
+      `${label}${rule.kind === "move" || rule.kind === "stop" ? "浮度" : "涨跌幅"}须在 0 至 50 之间`,
+    );
+  if (rule.kind === "deviation" && value.gt(20))
+    throw new Error(`${label}偏离须在 0 至 20 之间`);
+  if (rule.kind === "stop" && value.lte(0))
+    throw new Error(`${label}止损浮度须大于 0`);
+  if (rule.kind === "streak") {
+    const bars = rule.bars ?? 3;
+    if (!Number.isInteger(bars) || bars < 1 || bars > 16)
+      throw new Error(`${label}连续根数须为 1 至 16 的整数`);
+    if (rule.period && !STREAK_PERIODS[rule.period])
+      throw new Error(`${label}K线周期无效`);
+  }
+}
+
+function validateCompositeArray(
+  groups: AutoTRuleGroup[] | undefined,
+  options: {
+    arrayLabel: string;
+    groupLabel: (index: number) => string;
+    defaultScope: "entry" | "exit";
+    requireRules: boolean;
+  },
+): void {
+  if (!groups) return;
+  if (!Array.isArray(groups) || groups.length > 8)
+    throw new Error(options.arrayLabel);
+  groups.forEach((group, index) => {
+    const label = options.groupLabel(index);
+    if (!group || (group.logic !== "and" && group.logic !== "or"))
+      throw new Error(`${label}的组合只能是 且 或 或`);
+    if (group.type !== undefined && !RULE_SCOPES.includes(group.type))
+      throw new Error(`${label}类型无效`);
+    const hasRules = Array.isArray(group.rules) && group.rules.length > 0;
+    if (hasRules) {
+      if (group.rules!.length > 8)
+        throw new Error(
+          options.defaultScope === "entry" ? `${label}最多 8 条规则` : `${label}须有 1 至 8 条规则`,
+        );
+      group.rules!.forEach((rule, ruleIndex) =>
+        validateRuleDef(rule, `${label}规则${ruleIndex + 1}`),
+      );
+      const scope = group.type ?? options.defaultScope;
+      const context = scope === "entry" ? "entry" : "exit";
+      const applicable = group.rules!.some(
+        (rule) =>
+          // The entry-side deadline only participates in the entry context;
+          // its presence alone is enough to make a composite usable there.
+          (rule.kind === "deadline" && scope !== "exit") ||
+          (rule.kind !== "deadline" && scopeAllows(effectiveRuleScope(rule), context)),
+      );
+      if (!applicable)
+        throw new Error(
+          `${label}至少要有一条适用于${scope === "entry" ? "开仓" : scope === "exit" ? "平仓" : "开仓或平仓"}的规则`,
+        );
+    } else if (options.requireRules) {
+      throw new Error(`${label}须有 1 至 8 条规则`);
+    } else if (!(group.change || group.volume || group.deviation || group.time)) {
+      throw new Error(`${label}至少要选择一条规则`);
+    }
+  });
+}
+
 function validateConfig(config: AutoTConfig): void {
   validateFees(config.fees);
   const qty = quantityInput(config.quantity);
@@ -507,40 +700,12 @@ function validateConfig(config: AutoTConfig): void {
       throw new Error("至少要启用一种做T规则");
     if (config.rules.logic && config.rules.logic !== "and" && config.rules.logic !== "or")
       throw new Error("规则组合只能是 且(and) 或 或(or)");
-    if (groups) {
-      if (!Array.isArray(groups) || groups.length > 8)
-        throw new Error("规则组最多 8 组");
-      groups.forEach((group, index) => {
-        if (!group || (group.logic !== "and" && group.logic !== "or"))
-          throw new Error(`规则组${index + 1}的组合只能是 且 或 或`);
-        if (group.rules?.length) {
-          if (group.rules.length > 8) throw new Error(`规则组${index + 1}最多 8 条规则`);
-          group.rules.forEach((rule, ruleIndex) => {
-            const label = `规则组${index + 1}规则${ruleIndex + 1}`;
-            if (!rule || !["change", "volume", "deviation", "time", "streak"].includes(rule.kind))
-              throw new Error(`${label}类型无效`);
-            if (rule.kind === "time") {
-              timeWindowRanges(rule.windows ?? "", `${label}开仓时间`);
-            } else {
-              const value = num(rule.threshold ?? "", `${label}参数`);
-              if (value.lt(0)) throw new Error(`${label}参数不能为负`);
-              if ((rule.kind === "change" || rule.kind === "streak") && value.gt(50))
-                throw new Error(`${label}涨跌幅须在 0 至 50 之间`);
-              if (rule.kind === "deviation" && value.gt(20))
-                throw new Error(`${label}偏离须在 0 至 20 之间`);
-              if (rule.kind === "streak") {
-                const bars = rule.bars ?? 3;
-                if (!Number.isInteger(bars) || bars < 1 || bars > 16)
-                  throw new Error(`${label}连续根数须为 1 至 16 的整数`);
-                if (rule.period && !STREAK_PERIODS[rule.period])
-                  throw new Error(`${label}K线周期无效`);
-              }
-            }
-          });
-        } else if (!group.change && !group.volume && !group.deviation && !group.time)
-          throw new Error(`规则组${index + 1}至少要选择一条规则`);
-      });
-    }
+    validateCompositeArray(groups, {
+      arrayLabel: "规则组最多 8 组",
+      groupLabel: (index) => `规则组${index + 1}`,
+      defaultScope: "entry",
+      requireRules: false,
+    });
     if (config.rules.change) {
       const pct = num(config.rules.changeThreshold, "单根涨跌幅阈值");
       if (pct.lt(0) || pct.gt(50)) throw new Error("单根涨跌幅阈值须在 0 至 50 之间");
@@ -565,35 +730,11 @@ function validateConfig(config: AutoTConfig): void {
     }
   }
   if (config.exitGroups) {
-    if (!Array.isArray(config.exitGroups) || config.exitGroups.length > 8)
-      throw new Error("平仓规则组最多 8 组");
-    config.exitGroups.forEach((group, index) => {
-      const label = `平仓规则组${index + 1}`;
-      if (!group || (group.logic !== "and" && group.logic !== "or"))
-        throw new Error(`${label}的组合只能是 且 或 或`);
-      if (!Array.isArray(group.rules) || !group.rules.length || group.rules.length > 8)
-        throw new Error(`${label}须有 1 至 8 条规则`);
-      group.rules.forEach((rule, ruleIndex) => {
-        const name = `${label}规则${ruleIndex + 1}`;
-        if (!rule || !["move", "exitTime", "stagnation", "stop", "hold"].includes(rule.kind))
-          throw new Error(`${name}类型无效`);
-        if (rule.kind === "move" || rule.kind === "stop") {
-          const value = num(rule.threshold ?? "", `${name}浮度`);
-          if (value.lt(0) || value.gt(50)) throw new Error(`${name}浮度须在 0 至 50 之间`);
-          if (rule.kind === "stop" && value.lte(0)) throw new Error(`${name}止损浮度须大于 0`);
-        } else if (rule.kind === "exitTime") {
-          timeWindowRanges(rule.windows ?? "", `${name}平仓时间`);
-        } else {
-          const bars = rule.bars ?? 1;
-          if (!Number.isInteger(bars) || bars < 1)
-            throw new Error(`${name}根数须为不小于1的整数`);
-          if (rule.kind === "stagnation") {
-            const startBar = rule.startBar ?? 1;
-            if (!Number.isInteger(startBar) || startBar < 1)
-              throw new Error(`${name}起始根数须为不小于1的整数`);
-          }
-        }
-      });
+    validateCompositeArray(config.exitGroups, {
+      arrayLabel: "平仓规则组最多 8 组",
+      groupLabel: (index) => `平仓规则组${index + 1}`,
+      defaultScope: "exit",
+      requireRules: true,
     });
   }
   timeWindowRanges(config.entryWindows ?? "", "开仓时间段");
@@ -876,7 +1017,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     avg: Decimal,
   ): string[] | null => {
     // Legacy global windows gate every mode; rule definitions carry their own.
-    if (!compiledGroups.length && entryRanges.length && !inWindows(points[i].time, entryRanges, true))
+    if (!entryCompositeMode && entryRanges.length && !inWindows(points[i].time, entryRanges, true))
       return null;
     const change = barChangePct(i);
     const times = barVolumeTimes(i);
@@ -907,7 +1048,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     // Legacy-switch checks are not the signal source when independent rule
     // groups exist; they were kept only for the old path below. Do NOT bail out
     // here: the UI disables all legacy switches once groups are used.
-    if (!compiledGroups.length && !allChecks.length) return null;
+    if (!entryCompositeMode && !allChecks.length) return null;
 
     const volumeDirectionOk =
       !!change && (type === "forward" ? change.lt(0) : change.gt(0));
@@ -927,13 +1068,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       return (logic === "and" ? checks : passed).map((c) => c.reason);
     };
 
-    if (compiledGroups.length) {
-      const labels: Record<AutoRuleKind, string> = {
+    if (entryCompositeMode) {
+      const labels: Record<AutoEntryRuleKind, string> = {
         change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
-        streak: "连续涨跌",
+        streak: "连续涨跌", deadline: "截止时间",
       };
-      for (const group of compiledGroups) {
-        const checks = group.rules.map((rule) => {
+      for (const group of entryGroups) {
+        const groupRules = entryRulesOf(group);
+        const checks = groupRules.map((rule) => {
           if (rule.kind === "change") {
             const move = change ? (type === "forward" ? change.neg() : change) : null;
             return {
@@ -959,7 +1101,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             };
           }
           if (rule.kind === "streak") {
-            const bars = rule.bars ?? 3;
+            const bars = rule.bars || 3;
             const info = streakInfo(i, bars, rule.period);
             // 连续上涨 → 反T（先卖后买）；连续下跌 → 正T（先买后卖）。
             const directionOk = type === "forward" ? info?.down : info?.up;
@@ -985,10 +1127,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           if (!volumeDirectionOk) continue;
           passed[passed.length - 1].reason += type === "forward" ? "·当根下跌" : "·当根上涨";
         }
-        const defaultName = group.rules
-          .map((rule) =>
-            `${labels[rule.kind]}${rule.threshold ? ` ${rule.threshold}` : ""}${rule.kind === "streak" ? `/${rule.bars ?? 3}根·${streakPeriodLabel(rule.period)}` : ""}`,
-          )
+        const defaultName = groupRules
+          .map((rule) => {
+            const short =
+              rule.name?.trim() ||
+              labels[rule.kind as AutoEntryRuleKind] ||
+              rule.kind;
+            return `${short}${rule.threshold ? ` ${rule.threshold}` : ""}${rule.kind === "streak" ? `/${rule.bars || 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
+          })
           .join(group.logic === "and" ? "且" : "或");
         const name = group.name?.trim() || defaultName;
         return [`组[${name}]`, ...(group.logic === "and" ? checks : passed).map((c) => c.reason)];
@@ -1034,48 +1180,104 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     return evaluate(allChecks, (rules.logic ?? "and") === "or" ? "or" : "and");
   };
 
-  /** Rule definitions compiled once with their own thresholds/windows. */
-  const compiledGroups = (rules.groups ?? [])
-    .filter((group) => group?.rules?.length)
-    .map((group) => ({
-      logic: group.logic,
-      name: group.name,
-      rules: group.rules!.map((rule, index) => ({
-        kind: rule.kind,
-        threshold:
-          rule.kind === "time" ? null : num(rule.threshold ?? "", `规则组参数${index + 1}`),
-        windows: rule.windows ?? "",
-        bars: rule.kind === "streak" ? (rule.bars ?? 3) : 0,
-        period: rule.kind === "streak" ? rule.period : undefined,
-        ranges:
-          rule.kind === "time"
-            ? timeWindowRanges(rule.windows ?? "", `规则组开仓时间${index + 1}`)
+  /** Composite rules compiled once from both entry and exit sources. */
+  const compiledGroupsAll: CompiledGroup[] = [
+    ...(rules.groups ?? []).map((group, index) => ({ group, source: "entry" as const, index })),
+    ...(config.exitGroups ?? []).map((group, index) => ({ group, source: "exit" as const, index })),
+  ]
+    .filter(({ group }) => group?.rules?.length)
+    .map(({ group, source, index }) => {
+      const rules: CompiledRule[] = group.rules!.map((rule, ruleIndex) => {
+        const label =
+          source === "entry"
+            ? `规则组${index + 1}规则${ruleIndex + 1}`
+            : `平仓规则组${index + 1}规则${ruleIndex + 1}`;
+        const isTime = rule.kind === "time" || rule.kind === "exitTime";
+        const numeric =
+          rule.kind === "change" ||
+          rule.kind === "volume" ||
+          rule.kind === "deviation" ||
+          rule.kind === "streak" ||
+          rule.kind === "move" ||
+          rule.kind === "stop";
+        const defaultBars = rule.kind === "hold" ? 4 : rule.kind === "holdDays" ? 5 : 3;
+        return {
+          kind: rule.kind,
+          name: rule.name?.trim() || undefined,
+          scope: effectiveRuleScope(rule),
+          threshold: numeric ? num(rule.threshold ?? "", `${label}参数`) : null,
+          windows: rule.windows ?? "",
+          ranges: isTime
+            ? timeWindowRanges(
+                rule.windows ?? "",
+                `${label}${rule.kind === "time" ? "开仓时间" : "平仓时间"}`,
+              )
             : [],
-      })),
-    }));
-
-  /** Exit rule definitions compiled once with their own parameters. */
-  const compiledExitGroups = (config.exitGroups ?? [])
-    .filter((group) => group?.rules?.length)
-    .map((group, gi) => ({
-      logic: group.logic,
-      rules: group.rules.map((rule, ri) => ({
-        kind: rule.kind,
-        threshold:
-          rule.kind === "move" || rule.kind === "stop"
-            ? num(rule.threshold ?? "", `平仓规则组${gi + 1}规则${ri + 1}浮度`)
-            : null,
-        windows: rule.windows ?? "",
-        ranges:
-          rule.kind === "exitTime"
-            ? timeWindowRanges(rule.windows ?? "", `平仓规则组${gi + 1}规则${ri + 1}平仓时间`)
-            : [],
-        startBar: rule.kind === "stagnation" ? (rule.startBar ?? 1) : 0,
-        bars: rule.kind === "stagnation" || rule.kind === "hold" ? (rule.bars ?? 1) : 0,
-      })),
-    }));
+          bars:
+            rule.kind === "streak" || rule.kind === "stagnation" ||
+            rule.kind === "hold" || rule.kind === "holdDays"
+              ? (rule.bars ?? defaultBars)
+              : 0,
+          startBar: rule.kind === "stagnation" ? (rule.startBar ?? 1) : 0,
+          period: rule.kind === "streak" ? rule.period : undefined,
+          deadlineMinute:
+            rule.kind === "deadline"
+              ? clockMinutes(rule.deadline, "14:45", `${label}截止时间`)
+              : 0,
+          raw: rule,
+        };
+      });
+      return {
+        logic: group.logic,
+        name: group.name?.trim() || undefined,
+        scope: (group.type ?? (source === "entry" ? "entry" : "exit")) as AutoRuleScope,
+        rules,
+        source,
+        index,
+      };
+    });
+  // The entry-side deadline is a meta rule: it never votes on an entry signal,
+  // it only sets the clock time by which an open leg must be closed.
+  const entryRulesOf = (group: CompiledGroup): CompiledRule[] =>
+    group.rules.filter(
+      (rule) =>
+        rule.kind !== "deadline" && scopeAllows(rule.scope, "entry") && entryCapableKind(rule.kind),
+    );
+  const exitRulesOf = (group: CompiledGroup): CompiledRule[] =>
+    group.rules.filter((rule) => rule.kind !== "deadline" && scopeAllows(rule.scope, "exit"));
+  const entryGroups = compiledGroupsAll.filter(
+    (group) => scopeAllows(group.scope, "entry") && entryRulesOf(group).length > 0,
+  );
+  const exitGroups = compiledGroupsAll.filter(
+    (group) => scopeAllows(group.scope, "exit") && exitRulesOf(group).length > 0,
+  );
+  const entryCompositeMode =
+    (rules.groups ?? []).some((group) => group?.rules?.length) ||
+    (config.exitGroups ?? []).some(
+      (group) => group?.rules?.length && scopeAllows(group.type ?? "exit", "entry"),
+    );
+  /** Entry-side "force close by this clock time" rules; the earliest wins. */
+  const deadlineRules = compiledGroupsAll
+    .filter((group) => scopeAllows(group.scope, "entry"))
+    .flatMap((group) => group.rules)
+    .filter((rule) => rule.kind === "deadline");
+  const deadlineMinute = deadlineRules.length
+    ? Math.min(...deadlineRules.map((rule) => rule.deadlineMinute))
+    : null;
+  const exitCompositeMode =
+    config.exitComposite === true ||
+    exitGroups.length > 0 ||
+    (config.exitGroups ?? []).some((group) => group?.rules?.length) ||
+    (rules.groups ?? []).some(
+      (group) => group?.rules?.length && scopeAllows(group.type ?? "entry", "exit"),
+    );
   /** Per-rule stagnation state, reset whenever a new leg opens. */
   const exitStates = new Map<object, { seen: boolean; count: number }>();
+  /** A configured calendar-day exit replaces the session-end force-close,
+   * allowing an open leg to be carried over trading days (overnight). */
+  const overnightExit = exitGroups.some((group) =>
+    exitRulesOf(group).some((rule) => rule.kind === "holdDays"),
+  );
 
   const live = config.forceCloseAtEnd === false;
   const multiSession = sessionEndList.length > 1;
@@ -1107,32 +1309,34 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const detailParts: string[] = [];
     /** Neutral rule values all pass, but no allowed direction has a signal. */
     let directionMiss = false;
-    if (compiledGroups.length) {
-      const labels: Record<AutoRuleKind, string> = {
-        change: "涨跌", volume: "量", deviation: "偏离", time: "时间", streak: "连续",
-      };
-      const groupDetails = compiledGroups.map((group) => {
-        const checks = group.rules.map((rule) => {
+    if (entryCompositeMode) {
+        const labels: Record<AutoEntryRuleKind, string> = {
+          change: "涨跌", volume: "量", deviation: "偏离", time: "时间", streak: "连续",
+          deadline: "截止时间",
+        };
+      const groupDetails = entryGroups.map((group) => {
+        const checks = entryRulesOf(group).map((rule) => {
           let ok: boolean;
           let text: string;
+          const name = rule.name || labels[rule.kind as AutoEntryRuleKind] || rule.kind;
           if (rule.kind === "change") {
             ok = change !== null && change.abs().gte(rule.threshold!);
             // Keep the sign so the log shows whether the bar rose or fell.
-            text = `${labels.change}${change ? `${change.gt(0) ? "+" : ""}${change.toFixed(2)}` : "无"}%/${rule.threshold}%`;
+            text = `${name}${change ? `${change.gt(0) ? "+" : ""}${change.toFixed(2)}` : "无"}%/${rule.threshold}%`;
           } else if (rule.kind === "volume") {
             ok = times !== null && times.gte(rule.threshold!);
-            text = `${labels.volume}${times ? times.toFixed(2) : "无"}/${rule.threshold}倍`;
+            text = `${name}${times ? times.toFixed(2) : "无"}/${rule.threshold}倍`;
           } else if (rule.kind === "deviation") {
             ok = deviationPct.abs().gte(rule.threshold!);
-            text = `${labels.deviation}${deviationPct.toFixed(2)}%/${rule.threshold}%`;
+            text = `${name}${deviationPct.toFixed(2)}%/${rule.threshold}%`;
           } else if (rule.kind === "streak") {
-            const bars = rule.bars ?? 3;
+            const bars = rule.bars || 3;
             const info = streakInfo(i, bars, rule.period);
             ok = !!info && (info.up || info.down) && info.pct.abs().gte(rule.threshold!);
-            text = `${labels.streak}${info ? (info.up ? "涨" : info.down ? "跌" : "—") + info.pct.toFixed(2) : "无"}%/${rule.threshold}%/${bars}根·${streakPeriodLabel(rule.period)}`;
+            text = `${name}${info ? (info.up ? "涨" : info.down ? "跌" : "—") + info.pct.toFixed(2) : "无"}%/${rule.threshold}%/${bars}根·${streakPeriodLabel(rule.period)}`;
           } else {
             ok = inWindows(p.time, rule.ranges, true);
-            text = `${labels.time}${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
+            text = `${name}${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
           }
           return `${text}${ok ? "✓" : "✗"}`;
         });
@@ -1141,7 +1345,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           : checks.some((c) => c.endsWith("✓"));
         return { text: `${checks.join(group.logic === "and" ? "且" : "或")}=>${ok ? "✓" : "✗"}`, ok };
       });
-      detailParts.push(`规则组 ${groupDetails.map((g) => g.text).join(" | ")} 任一组命中`);
+      detailParts.push(
+        groupDetails.length
+          ? `规则组 ${groupDetails.map((g) => g.text).join(" | ")} 任一组命中`
+          : "规则组无可用规则",
+      );
       // The log's ✓ above is a direction-free value check; the real signal is
       // directional (change rule needs a falling bar for 正T, rising for 反T).
       const allowed = (["forward", "reverse"] as const).filter(
@@ -1149,7 +1357,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       );
       const hits = allowed.filter((type) => !!entrySignal(type, i, price, avg));
       const dirText = config.direction === "both" ? "双向" : config.direction === "forward" ? "仅正T" : "仅反T";
-      const hasStreak = compiledGroups.some((g) => g.rules.some((r) => r.kind === "streak"));
+      const hasStreak = entryGroups.some((g) =>
+        entryRulesOf(g).some((r) => r.kind === "streak"),
+      );
       detailParts.push(
         `方向[${dirText}] ${allowed.map((type) => `${type === "forward" ? "正T" : "反T"}${hits.includes(type) ? "✓" : "✗"}`).join("/") || "无"} · 涨跌规则带方向：正T需当根下跌、反T需当根上涨${hasStreak ? "；连续涨跌同理（连跌→正T、连涨→反T）" : ""}`,
       );
@@ -1206,6 +1416,19 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       detailParts.push(
         `开仓时段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join(",") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`} ${inWindows(p.time, entryRanges, true) ? "✓" : "✗"}`,
       );
+    const barClockMinutes = barClock(p.time);
+    const deadlineHit =
+      deadlineMinute !== null && barClockMinutes !== null && barClockMinutes >= deadlineMinute;
+    const deadlineRule = deadlineHit
+      ? deadlineRules.find((rule) => rule.deadlineMinute === deadlineMinute)
+      : undefined;
+    const deadlineReason = deadlineHit
+      ? deadlineRule?.name
+        ? `到达截止时间平仓（${deadlineRule.name}）`
+        : "到达截止时间平仓"
+      : null;
+    if (deadlineMinute !== null)
+      detailParts.push(`截止时间 ${formatClock(deadlineMinute)} ${deadlineHit ? "✓" : "✗"}`);
     if (!detailParts.length) detailParts.push("未启用规则");
     let action = "";
     let closed: string | null = null;
@@ -1273,16 +1496,18 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       // the session-end force-close stays a global hard condition.
       let groupReason: string | null = null;
       let groupExitPrice: string | null = null;
-      if (compiledExitGroups.length) {
+      if (exitCompositeMode) {
         const digits = config.asset === "stock" ? 2 : 3;
-        const labels: Record<AutoExitRuleKind, string> = {
+        const labels: Record<AutoRuleKind, string> = {
+          change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
+          time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓",
           move: "达到涨跌幅度", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
-          stop: "达到逆向止损", hold: "时间止损",
+          stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
         };
         const detailGroups: string[] = [];
-        for (let gi = 0; gi < compiledExitGroups.length; gi++) {
-          const group = compiledExitGroups[gi];
-          const checks = group.rules.map((rule) => {
+        for (let gi = 0; gi < exitGroups.length; gi++) {
+          const group = exitGroups[gi];
+          const checks = exitRulesOf(group).map((rule) => {
             let ok = false;
             let stopFill: string | null = null;
             let moveFill: string | null = null;
@@ -1304,12 +1529,38 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset, true);
               if (ok) stopFill = tgt.toFixed(digits);
               text = `止损${movePct(adverse).toFixed(2)}%/-${need}%`;
-            } else if (rule.kind === "exitTime") {
+            } else if (rule.kind === "exitTime" || rule.kind === "time") {
               ok = inWindows(p.time, rule.ranges, false);
               text = `时间${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
             } else if (rule.kind === "hold") {
               ok = held >= rule.bars;
               text = `持有${held}/${rule.bars}根`;
+            } else if (rule.kind === "holdDays") {
+              const days = elapsedCalendarDays(open!.time, p.time);
+              ok = days >= rule.bars;
+              text = `持有${days}/${rule.bars}天`;
+            } else if (rule.kind === "change") {
+              const barMove = change ? (open!.type === "forward" ? change : change.neg()) : null;
+              const need = rule.threshold!;
+              ok = barMove !== null && barMove.gte(need);
+              text = `涨跌${change ? change.abs().toFixed(2) : "无"}%/${need}%`;
+            } else if (rule.kind === "volume") {
+              const need = rule.threshold!;
+              ok = times !== null && times.gte(need);
+              text = `量${times ? times.toFixed(2) : "无"}/${need}倍`;
+            } else if (rule.kind === "deviation") {
+              const need = rule.threshold!;
+              const devMove = open!.type === "forward" ? deviationPct : deviationPct.neg();
+              ok = devMove.gte(need);
+              text = `偏离${deviationPct.toFixed(2)}%/${need}%`;
+            } else if (rule.kind === "streak") {
+              const bars = rule.bars || 3;
+              const info = streakInfo(i, bars, rule.period);
+              const need = rule.threshold!;
+              // Exit on a favourable streak: up closes a long, down closes a short.
+              const directionOk = open!.type === "forward" ? info?.up : info?.down;
+              ok = !!directionOk && info!.pct.abs().gte(need);
+              text = `连续${open!.type === "forward" ? "涨" : "跌"}${bars}根${info ? info.pct.toFixed(2) : "无"}%/${need}%`;
             } else {
               const state = exitStates.get(rule) ?? { seen: false, count: 0 };
               if (held >= rule.startBar) {
@@ -1323,7 +1574,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               exitStates.set(rule, state);
               text = `盈利回落${state.count}/${rule.bars}${state.seen ? "" : "（未出现盈利价）"}`;
             }
-            return { rule, ok, text, stopFill, moveFill, label: labels[rule.kind] };
+            return {
+              rule,
+              ok,
+              text,
+              stopFill,
+              moveFill,
+              label: rule.name || labels[rule.kind],
+            };
           });
           const passed = checks.filter((c) => c.ok);
           const hit = group.logic === "and" ? passed.length === checks.length : passed.length > 0;
@@ -1332,7 +1590,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           );
           if (hit && !groupReason) {
             const shown = group.logic === "and" ? checks : passed;
-            groupReason = `组${gi + 1}[${shown.map((c) => c.label).join(group.logic === "and" ? "且" : "或")}]`;
+            const groupPrefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
+            groupReason = `${groupPrefix}[${shown.map((c) => c.label).join(group.logic === "and" ? "且" : "或")}]`;
             // Worst-case fill first: a stop target beats an intrabar profit target.
             groupExitPrice = passed.find((c) => c.stopFill)?.stopFill
               ?? passed.find((c) => c.moveFill)?.moveFill
@@ -1355,11 +1614,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         exitPrice = filled.toFixed(config.asset === "stock" ? 2 : 3);
       }
 
-      if (compiledExitGroups.length) exitPrice = groupExitPrice ?? p.price;
+      if (exitCompositeMode) exitPrice = groupExitPrice ?? p.price;
 
       const exitWindowHit = inWindows(p.time, exitRanges, false) && !thresholdHit && !stopHit;
       const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
-      const atEnd = isSessionEnd[i] && !live;
+      const atEnd = isSessionEnd[i] && !live && !overnightExit;
       const legacyReason = stopHit
         ? "达到逆向止损"
         : thresholdHit
@@ -1372,11 +1631,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             ? `盈利回落平仓（连续${stagnation!.bars}根未达浮度）`
             : timeStop
               ? "时间止损"
-              : atEnd
-                ? closeAtDayEnd
-                : null;
-      const reason = compiledExitGroups.length
-        ? groupReason ?? (atEnd ? closeAtDayEnd : null)
+              : deadlineReason
+                ? deadlineReason
+                : atEnd
+                  ? closeAtDayEnd
+                  : null;
+      const reason = exitCompositeMode
+        ? groupReason ?? deadlineReason ?? (atEnd ? closeAtDayEnd : null)
         : legacyReason;
       if (reason) {
         closeLeg(p, i, avgText, reason, exitPrice);
@@ -1497,6 +1758,28 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     ? D(lastEquity.cumulativeWithFloating)
     : cumulativeNet;
 
+  const lastPoint = points[points.length - 1];
+  const openPosition: OpenPosition | null = open
+    ? {
+        cycle: open.cycle,
+        type: open.type,
+        quantity: config.quantity,
+        openTime: open.time,
+        openPrice: open.price,
+        lastTime: lastPoint.time,
+        lastPrice: lastPoint.price,
+        floating: floatingNet.toFixed(2),
+        calendarDays: elapsedCalendarDays(open.time, lastPoint.time),
+        reason: live
+          ? "实时模拟中，等待平仓规则"
+          : overnightExit
+            ? "时间平仓可过夜，持有满规则天数前不平仓"
+            : config.lastSessionOpen
+              ? "最新交易日尚未收盘，继续持有"
+              : "尚未触发平仓规则",
+      }
+    : null;
+
   if (multiSession)
     notes.push(
       `多日日内回测：共 ${sessionEndList.length} 个交易日，每个已收盘交易日末根K线按收盘价强制平掉未平仓腿，隔夜不持仓；做T池次日按 T+1 恢复。`,
@@ -1511,16 +1794,17 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     notes.push(
       `开仓时间段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join("、") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`}（含端点），只有时段内的K线允许开仓；结束为空或 - 表示到收盘。`,
     );
-  if (compiledGroups.length) {
-    const labels: Record<AutoRuleKind, string> = {
+  if (entryGroups.length) {
+    const labels: Record<AutoEntryRuleKind, string> = {
       change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
-      streak: "连续涨跌",
+      streak: "连续涨跌", deadline: "截止时间平仓",
     };
-    const text = compiledGroups
+    const text = entryGroups
       .map((group, index) => {
-        const parts = group.rules.map((rule) => {
+        const parts = entryRulesOf(group).map((rule) => {
+          const label = rule.name || labels[rule.kind as AutoEntryRuleKind] || rule.kind;
           const suffix = rule.threshold ? ` ${rule.threshold}${rule.kind === "volume" ? "倍" : "%"}` : "";
-          return `${labels[rule.kind]}${suffix}${rule.kind === "streak" ? `/${rule.bars ?? 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
+          return `${label}${suffix}${rule.kind === "streak" ? `/${rule.bars || 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
         });
         return `组${index + 1}${group.name ? `「${group.name}」` : ""}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
       })
@@ -1528,7 +1812,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     notes.push(
       `多规则组合：${text}。组间为「或」，任一组命中即开仓；组内按各自「且/或」判断；开仓时间作为普通规则参与组合，尾盘禁开仍为全局硬条件；仅量比/时间触发时仍要求当根价格方向正确。`,
     );
-    const streakRules = compiledGroups.flatMap((g) => g.rules.filter((r) => r.kind === "streak"));
+    const streakRules = entryGroups.flatMap((g) =>
+      entryRulesOf(g).filter((r) => r.kind === "streak"),
+    );
     if (streakRules.length) {
       notes.push(
         "连续涨跌规则：在规则指定的K线周期上，从当前K线往前数 X 根的收盘价须逐根同向（全涨或全跌，不跨交易日），且这段累计幅度达到设定百分比；连续上涨触发反T（先卖后买），连续下跌触发正T（先买后卖）。主周期不同时按已收盘的该周期K线对齐，不使用未来数据。",
@@ -1559,49 +1845,62 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       );
     }
   }
-  if (!compiledGroups.length && rules.logic === "or")
+  if (deadlineMinute !== null)
+    notes.push(
+      `开仓侧截止时间规则：到达 ${formatClock(deadlineMinute)} 后，若当日未平仓腿仍未命中任何平仓规则，则按该K线收盘价强制平仓；平仓规则先命中则以其为准。多个截止时间取最早的一个。`,
+    );
+  if (!entryCompositeMode && (rules.groups?.length ?? 0) === 0 && rules.logic === "or")
     notes.push("规则组合为「或」：任一启用的信号规则满足即可开仓；仅量比触发时仍要求当根价格方向正确。");
-  if (compiledExitGroups.length) {
-    const labels: Record<AutoExitRuleKind, string> = {
+  if (exitGroups.length) {
+    const labels: Record<AutoRuleKind, string> = {
+      change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
+      time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓",
       move: "达到涨跌幅度", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
-      stop: "达到逆向止损", hold: "时间止损",
+      stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
     };
-    const text = compiledExitGroups
+    const text = exitGroups
       .map((group, index) => {
-        const parts = group.rules.map((rule) => {
-          if (rule.kind === "move" || rule.kind === "stop")
-            return `${labels[rule.kind]} ${rule.threshold}%`;
-          if (rule.kind === "exitTime")
-            return `${labels[rule.kind]} ${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
-          if (rule.kind === "hold") return `${labels[rule.kind]} ${rule.bars}根`;
-          return `${labels[rule.kind]} 第${rule.startBar}根起/${rule.bars}根`;
+        const parts = exitRulesOf(group).map((rule) => {
+          const label = rule.name || labels[rule.kind] || rule.kind;
+          if (rule.kind === "change" || rule.kind === "deviation" || rule.kind === "streak" || rule.kind === "move" || rule.kind === "stop")
+            return `${label} ${rule.threshold}%${rule.kind === "streak" ? `/${rule.bars || 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
+          if (rule.kind === "volume") return `${label} ${rule.threshold}倍`;
+          if (rule.kind === "time" || rule.kind === "exitTime")
+            return `${label} ${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
+          if (rule.kind === "hold") return `${label} ${rule.bars}根`;
+          if (rule.kind === "holdDays") return `${label} ${rule.bars}天`;
+          return `${label} 第${rule.startBar}根起/${rule.bars}根`;
         });
-        return `组${index + 1}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
+        return `组${index + 1}${group.name ? `「${group.name}」` : ""}：${parts.join(group.logic === "and" ? " 且 " : " 或 ")}`;
       })
       .join("；");
     notes.push(
-      `平仓规则组：${text}。组间为「或」，任一组命中即按该组规则平仓；组内按各自「且/或」判断；逆向止损与盘中触价按目标价成交，其余按收盘价；收盘强平仍为全局硬条件。`,
+      `平仓规则组：${text}。组间为「或」，任一组命中即按该组规则平仓；组内按各自「且/或」判断；逆向止损与盘中触价按目标价成交，其余按收盘价；${
+        overnightExit ? "时间平仓规则启用后可跨夜持仓，交易日末不再强制平仓" : "收盘强平仍为全局硬条件"
+      }。`,
     );
   }
-  if (!compiledExitGroups.length && stopEnabled && stopPct.gt(0))
+  if (!exitCompositeMode && stopEnabled && stopPct.gt(0))
     notes.push(
       `逆向止损：未平仓腿逆向浮动达到 ${stopPct}% 时，按开仓价往不利方向取整的目标价平仓；盘中最低/最高价触及即成交，且优先于盈利触价和平仓时间。`,
     );
   if (lateBars > 0 && !live)
     notes.push(`尾盘禁开：每个交易日最后 ${lateBars} 根K线内不再新开仓，避免被收盘强平随机决定盈亏。`);
-  if (!compiledExitGroups.length && exitRanges.length)
+  if (!exitCompositeMode && exitRanges.length)
     notes.push(
       `平仓时间段 ${parseTimeWindows(config.exitWindows!).map(timeWindowLabel).join("、")}（含端点）：未平仓腿在该时段内按当前K线收盘价强制平仓。`,
     );
-  if (!compiledExitGroups.length && stagnation)
+  if (!exitCompositeMode && stagnation)
     notes.push(
       `盈利回落平仓：开仓后从第 ${stagnation.startBar} 根起，盘中出现过优于开仓价的价格后，连续 ${stagnation.bars} 根K线未达单股浮动条件即按收盘价平仓。`,
     );
   if (open && !live) {
     notes.push(
-      config.lastSessionOpen
-        ? "当前交易日尚未收盘：最后一根K线不是收盘价，未平仓腿继续持有，其浮动盈亏已计入做T累计收益"
-        : "价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓",
+      overnightExit
+        ? `价格序列结束时仍有未平仓腿；已启用时间平仓（可过夜），持有满规则天数前不按交易日末强平，浮动盈亏已计入做T累计收益`
+        : config.lastSessionOpen
+          ? "当前交易日尚未收盘：最后一根K线不是收盘价，未平仓腿继续持有，其浮动盈亏已计入做T累计收益"
+          : "价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓",
     );
   } else if (open) {
     notes.push("当前仍有未平仓腿，实时模拟继续等待下一次报价平仓");
@@ -1626,6 +1925,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     avgLine,
     trades,
     cycles,
+    openPosition,
     equity,
     sessionEnds: breaks,
     diagnostics,

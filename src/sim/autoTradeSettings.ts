@@ -45,25 +45,62 @@ export interface AutoTradeSettings {
   seed: string;
 }
 
-export type RuleKindConfig = "change" | "volume" | "deviation" | "time" | "streak";
+export type RuleScopeConfig = "entry" | "exit" | "both";
+export type EntryRuleKindConfig = "change" | "volume" | "deviation" | "time" | "streak" | "deadline";
+export type ExitRuleKindConfig = "move" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
+export type RuleKindConfig = EntryRuleKindConfig | ExitRuleKindConfig;
+export const RULE_KINDS: RuleKindConfig[] = [
+  "change", "volume", "deviation", "time", "streak", "deadline",
+  "move", "exitTime", "stagnation", "stop", "hold", "holdDays",
+];
+const EXIT_ONLY_KINDS: RuleKindConfig[] = ["move", "exitTime", "stagnation", "stop", "hold", "holdDays"];
+const RULE_SCOPES: RuleScopeConfig[] = ["entry", "exit", "both"];
+export function isExitOnlyKind(kind: RuleKindConfig): boolean {
+  return EXIT_ONLY_KINDS.includes(kind);
+}
+export function ruleKindScope(kind: RuleKindConfig): "both" | "exit" {
+  return isExitOnlyKind(kind) ? "exit" : "both";
+}
+/** A sub-rule's effective applicability; exit-only kinds are always exit. */
+export function ruleTypeOf(rule: RuleDefConfig): RuleScopeConfig {
+  if (isExitOnlyKind(rule.kind)) return "exit";
+  return rule.type === "entry" || rule.type === "exit" || rule.type === "both"
+    ? rule.type
+    : "both";
+}
+function isRuleKind(value: string): value is RuleKindConfig {
+  return (RULE_KINDS as string[]).includes(value);
+}
 export interface RuleDefConfig {
   kind: RuleKindConfig;
-  /** Percent for change/deviation/streak, multiple for volume. */
+  /** Optional display name; empty means the kind's default label. */
+  name?: string;
+  /** Where this sub-rule applies: entry, exit, or both. */
+  type?: RuleScopeConfig;
+  /** Percent for change/deviation/streak/move/stop, multiple for volume. */
   threshold?: string;
   windows?: string;
-  /** Consecutive bars for the streak rule. */
+  /** Consecutive bars for streak/stagnation/hold, or calendar days for holdDays. */
   bars?: number;
   /** K-line period used by the streak rule; absent means the active period. */
   period?: string;
+  /** First bar after opening at which stagnation starts counting. */
+  startBar?: number;
+  /** "HH:MM" force-close deadline for the entry-side deadline rule. */
+  deadline?: string;
 }
 export interface RuleGroupConfig {
   logic: "and" | "or";
-  /** Custom display name; empty means "combination of the group's rules". */
+  /** Custom display name; empty means "combination of the composite's rules". */
   name?: string;
+  /** Where this composite rule applies: entry, exit, or both. */
+  type?: RuleScopeConfig;
   /** UI-only fold state; persisted with the scoped params. */
   collapsed?: boolean;
   rules: RuleDefConfig[];
 }
+export type ExitRuleDefConfig = RuleDefConfig;
+export type ExitGroupConfig = RuleGroupConfig;
 
 /** Fresh installs start with one AND group: single-bar change + volume. */
 export function defaultRuleGroups(): RuleGroupConfig[] {
@@ -78,26 +115,58 @@ export function defaultRuleGroups(): RuleGroupConfig[] {
   ];
 }
 
-/** Rule groups are stored as compact JSON in settings/param maps. */
-export function encodeRuleGroups(groups: RuleGroupConfig[]): string {
+function encodeRuleDef(rule: RuleDefConfig): Record<string, unknown> {
+  const kindDefault = ruleKindScope(rule.kind);
+  const type = ruleTypeOf(rule);
+  return {
+    kind: rule.kind,
+    ...(rule.name?.trim() ? { name: rule.name.trim() } : {}),
+    ...(type !== kindDefault ? { type } : {}),
+    ...(rule.kind === "time" || rule.kind === "exitTime"
+      ? { windows: rule.windows ?? (rule.kind === "exitTime" ? "14:45~-" : "09:38~-") }
+      : rule.kind === "deadline"
+        ? { deadline: rule.deadline ?? "14:45" }
+        : rule.kind === "stagnation"
+        ? { startBar: rule.startBar ?? 1, bars: rule.bars ?? 3 }
+        : rule.kind === "hold"
+          ? { bars: rule.bars ?? 4 }
+          : rule.kind === "holdDays"
+            ? { bars: rule.bars ?? 5 }
+          : rule.kind === "streak"
+            ? {
+                threshold: rule.threshold ?? "",
+                bars: rule.bars ?? 3,
+                ...(rule.period ? { period: rule.period } : {}),
+              }
+            : { threshold: rule.threshold ?? "" }),
+  };
+}
+
+function encodeGroupList(
+  groups: RuleGroupConfig[],
+  defaultContext: "entry" | "exit",
+): string {
   return JSON.stringify(
-    groups.slice(0, 8).map((group) => ({
-      logic: group.logic === "or" ? "or" : "and",
-      ...(group.name?.trim() ? { name: group.name.trim() } : {}),
-      ...(group.collapsed ? { collapsed: true } : {}),
-      rules: (group.rules ?? [])
-        .slice(0, 8)
-        .filter((rule) => ["change", "volume", "deviation", "time", "streak"].includes(rule.kind))
-        .map((rule) => ({
-          kind: rule.kind,
-          ...(rule.kind === "time"
-            ? { windows: rule.windows ?? "09:38~-" }
-            : rule.kind === "streak"
-              ? { threshold: rule.threshold ?? "", bars: rule.bars ?? 3, ...(rule.period ? { period: rule.period } : {}) }
-              : { threshold: rule.threshold ?? "" }),
-        })),
-    })),
+    groups.slice(0, 8).map((group) => {
+      const type =
+        group.type && RULE_SCOPES.includes(group.type) ? group.type : defaultContext;
+      return {
+        logic: group.logic === "or" ? "or" : "and",
+        ...(group.name?.trim() ? { name: group.name.trim() } : {}),
+        ...(type !== defaultContext ? { type } : {}),
+        ...(group.collapsed ? { collapsed: true } : {}),
+        rules: (group.rules ?? [])
+          .slice(0, 8)
+          .filter((rule) => isRuleKind(rule.kind))
+          .map(encodeRuleDef),
+      };
+    }),
   );
+}
+
+/** Composite rule groups are stored as compact JSON in settings/param maps. */
+export function encodeRuleGroups(groups: RuleGroupConfig[]): string {
+  return encodeGroupList(groups, "entry");
 }
 
 type LegacyRuleValues = {
@@ -136,7 +205,71 @@ function legacyGroups(text: string, values: LegacyRuleValues): RuleGroupConfig[]
   return groups;
 }
 
-/** Decode rule groups, accepting both the new JSON format and the older
+function parseRuleDef(raw: unknown): RuleDefConfig | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rule = raw as Record<string, unknown>;
+  const kind = String(rule.kind);
+  if (!isRuleKind(kind)) return null;
+  const parsed: RuleDefConfig = { kind };
+  if (typeof rule.name === "string" && rule.name.trim()) parsed.name = rule.name.trim();
+  if (rule.type === "entry" || rule.type === "exit" || rule.type === "both")
+    parsed.type = rule.type;
+  if (kind === "time") parsed.windows = String(rule.windows ?? "09:38~-");
+  else if (kind === "exitTime") parsed.windows = String(rule.windows ?? "14:45~-");
+  else if (kind === "deadline") parsed.deadline = String(rule.deadline ?? "14:45");
+  else if (kind === "streak") {
+    parsed.threshold = String(rule.threshold ?? "5");
+    parsed.bars = Number(rule.bars) || 3;
+    if (typeof rule.period === "string" && rule.period) parsed.period = rule.period;
+  } else if (kind === "stagnation") {
+    parsed.startBar = Number(rule.startBar) || 1;
+    parsed.bars = Number(rule.bars) || 3;
+  } else if (kind === "hold") {
+    parsed.bars = Number(rule.bars) || 4;
+  } else if (kind === "holdDays") {
+    parsed.bars = Number(rule.bars) || 5;
+  } else {
+    parsed.threshold = String(rule.threshold ?? "");
+  }
+  return parsed;
+}
+
+function parseGroupArray(text: string): RuleGroupConfig[] | null {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const groups: RuleGroupConfig[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const candidate = item as Record<string, unknown>;
+      const rules: RuleDefConfig[] = [];
+      if (Array.isArray(candidate.rules)) {
+        for (const raw of candidate.rules) {
+          const rule = parseRuleDef(raw);
+          if (rule) rules.push(rule);
+          if (rules.length >= 8) break;
+        }
+      }
+      if (!rules.length) continue;
+      const group: RuleGroupConfig = {
+        logic: candidate.logic === "or" ? "or" : "and",
+        rules,
+      };
+      if (typeof candidate.name === "string" && candidate.name.trim())
+        group.name = candidate.name;
+      if (candidate.type === "entry" || candidate.type === "exit" || candidate.type === "both")
+        group.type = candidate.type;
+      if (candidate.collapsed === true) group.collapsed = true;
+      groups.push(group);
+      if (groups.length >= 8) break;
+    }
+    return groups;
+  } catch {
+    return null;
+  }
+}
+
+/** Decode composite rules, accepting both the new JSON format and the older
  * compact "and:c,v|or:d" format (migrated with the saved threshold values). */
 export function parseRuleGroups(
   text: string,
@@ -147,62 +280,8 @@ export function parseRuleGroups(
     const migrated = legacyGroups(text, legacy);
     return migrated.length ? migrated : defaultRuleGroups();
   }
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (!Array.isArray(parsed)) return defaultRuleGroups();
-    const groups: RuleGroupConfig[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== "object") continue;
-      const candidate = item as Record<string, unknown>;
-      const logic = candidate.logic === "or" ? "or" : "and";
-      const name = typeof candidate.name === "string" ? candidate.name : undefined;
-      const collapsed = candidate.collapsed === true;
-      const rules: RuleDefConfig[] = [];
-      if (Array.isArray(candidate.rules)) {
-        for (const raw of candidate.rules) {
-          if (!raw || typeof raw !== "object") continue;
-          const rule = raw as Record<string, unknown>;
-          if (!["change", "volume", "deviation", "time", "streak"].includes(String(rule.kind))) continue;
-          const kind = rule.kind as RuleKindConfig;
-          rules.push(
-            kind === "time"
-              ? { kind, windows: String(rule.windows ?? "09:38~-") }
-              : kind === "streak"
-                ? {
-                    kind,
-                    threshold: String(rule.threshold ?? "5"),
-                    bars: Number(rule.bars) || 3,
-                    ...(typeof rule.period === "string" ? { period: rule.period } : {}),
-                  }
-                : { kind, threshold: String(rule.threshold ?? "") },
-          );
-          if (rules.length >= 8) break;
-        }
-      }
-      if (rules.length) groups.push({ logic, ...(name ? { name } : {}), ...(collapsed ? { collapsed } : {}), rules });
-      if (groups.length >= 8) break;
-    }
-    return groups;
-  } catch {
-    return defaultRuleGroups();
-  }
-}
-
-export type ExitRuleKindConfig = "move" | "exitTime" | "stagnation" | "stop" | "hold";
-export interface ExitRuleDefConfig {
-  kind: ExitRuleKindConfig;
-  threshold?: string;
-  windows?: string;
-  startBar?: number;
-  bars?: number;
-}
-export interface ExitGroupConfig {
-  logic: "and" | "or";
-  /** Custom display name; empty means "combination of the group's rules". */
-  name?: string;
-  /** UI-only fold state; persisted with the scoped params. */
-  collapsed?: boolean;
-  rules: ExitRuleDefConfig[];
+  const parsed = parseGroupArray(text);
+  return parsed ?? defaultRuleGroups();
 }
 
 /** Legacy exit switches used to seed the first exit-rule group on migration. */
@@ -231,26 +310,7 @@ export function defaultExitGroups(): ExitGroupConfig[] {
 }
 
 export function encodeExitGroups(groups: ExitGroupConfig[]): string {
-  return JSON.stringify(
-    groups.slice(0, 8).map((group) => ({
-      logic: group.logic === "or" ? "or" : "and",
-      ...(group.name?.trim() ? { name: group.name.trim() } : {}),
-      ...(group.collapsed ? { collapsed: true } : {}),
-      rules: (group.rules ?? [])
-        .slice(0, 8)
-        .filter((rule) => ["move", "exitTime", "stagnation", "stop", "hold"].includes(rule.kind))
-        .map((rule) => ({
-          kind: rule.kind,
-          ...(rule.kind === "exitTime"
-            ? { windows: rule.windows ?? "14:45~-" }
-            : rule.kind === "stagnation"
-              ? { startBar: rule.startBar ?? 1, bars: rule.bars ?? 3 }
-              : rule.kind === "hold"
-                ? { bars: rule.bars ?? 4 }
-                : { threshold: rule.threshold ?? "" }),
-        })),
-    })),
-  );
+  return encodeGroupList(groups, "exit");
 }
 
 function legacyExitGroups(values: ExitLegacyValues): ExitGroupConfig[] {
@@ -271,56 +331,16 @@ function legacyExitGroups(values: ExitLegacyValues): ExitGroupConfig[] {
   return [{ logic: "or", rules }];
 }
 
-/** Decode exit rule groups; empty text migrates the legacy exit switches. */
+/** Decode exit composite rules; empty/malformed text migrates legacy switches.
+ * An explicit empty array ("[]") stays empty (the user removed every rule). */
 export function parseExitGroups(
   text: string,
   legacy: ExitLegacyValues = {},
 ): ExitGroupConfig[] {
   if (!text) return legacyExitGroups(legacy);
   if (!text.trim().startsWith("[")) return legacyExitGroups(legacy);
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (!Array.isArray(parsed)) return legacyExitGroups(legacy);
-    const groups: ExitGroupConfig[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== "object") continue;
-      const candidate = item as Record<string, unknown>;
-      const name = typeof candidate.name === "string" ? candidate.name : undefined;
-      const collapsed = candidate.collapsed === true;
-      const rules: ExitRuleDefConfig[] = [];
-      if (Array.isArray(candidate.rules)) {
-        for (const raw of candidate.rules) {
-          if (!raw || typeof raw !== "object") continue;
-          const rule = raw as Record<string, unknown>;
-          const kind = String(rule.kind);
-          if (!["move", "exitTime", "stagnation", "stop", "hold"].includes(kind)) continue;
-          if (kind === "exitTime")
-            rules.push({ kind: "exitTime", windows: String(rule.windows ?? "14:45~-") });
-          else if (kind === "stagnation")
-            rules.push({
-              kind: "stagnation",
-              startBar: Number(rule.startBar) || 1,
-              bars: Number(rule.bars) || 3,
-            });
-          else if (kind === "hold")
-            rules.push({ kind: "hold", bars: Number(rule.bars) || 4 });
-          else rules.push({ kind: kind as ExitRuleKindConfig, threshold: String(rule.threshold ?? "") });
-          if (rules.length >= 8) break;
-        }
-      }
-      if (rules.length)
-        groups.push({
-          logic: candidate.logic === "or" ? "or" : "and",
-          ...(name ? { name } : {}),
-          ...(collapsed ? { collapsed } : {}),
-          rules,
-        });
-      if (groups.length >= 8) break;
-    }
-    return groups.length ? groups : legacyExitGroups(legacy);
-  } catch {
-    return legacyExitGroups(legacy);
-  }
+  const parsed = parseGroupArray(text);
+  return parsed ?? legacyExitGroups(legacy);
 }
 
 const KEY = "t-calculator.autotrade.v1";

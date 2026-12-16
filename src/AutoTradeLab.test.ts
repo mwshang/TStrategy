@@ -1,6 +1,8 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import { nextTick } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 import AutoTradeLab from "./AutoTradeLab.vue";
+import { runAutoT, type AutoTResult } from "./sim/autoT";
 import { newAccount } from "./sim/ledger";
 import { defaults } from "./core/calculator";
 import type { Account } from "./sim/model";
@@ -236,9 +238,9 @@ describe("规则勾选状态", () => {
     expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(2);
 
     // 默认组里加一条规则并改成盈利回落，摘要应同步
-    await wrapper.find(".lab-exit-group .lab-group-body > .lab-add-row").trigger("click");
+    await wrapper.find(".lab-exit-group .lab-subrules-box > .lab-add-row").trigger("click");
     expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(3);
-    await wrapper.findAll(".lab-exit-rule-head select")[2].setValue("stagnation");
+    await wrapper.findAll(".lab-exit-rule-row .lab-rule-kind")[2].setValue("stagnation");
     expect(exitBtn.text()).toContain("盈利回落");
 
     // 删除后摘要移除所述规则
@@ -271,9 +273,85 @@ describe("回测结果展示", () => {
 
     const headers = wrapper.findAll(".lab-table-scroll th").map((th) => th.text());
     expect(headers).toContain("开仓数量");
+    const tradeHeaders = wrapper
+      .findAll(".lab-trades .lab-table-scroll th")
+      .map((th) => th.text());
+    expect(tradeHeaders).toContain("平仓时间");
     expect(wrapper.text()).toContain("做T累计收益（含浮动）");
     expect(wrapper.text()).toContain("相对持有超额 = 配对净收益");
     expect(wrapper.find(".lab-error").exists()).toBe(false);
+  });
+
+  it("配对明细的平仓时间列显示实际平仓时刻", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const engineResult = runAutoT(
+      {
+        asset: "stock",
+        fees: defaults.stock,
+        quantity: "100",
+        baseQuantity: "1000",
+        cash: "50000",
+        deviation: "0.5",
+        movePercent: "2",
+        direction: "forward",
+        maxCycles: 0,
+        maxHoldBars: 0,
+      },
+      [
+        { time: "T0", price: "10" },
+        { time: "T1", price: "9.8" },
+        { time: "T2", price: "10.2" },
+      ],
+    );
+    expect(engineResult.cycles).toHaveLength(1);
+    (wrapper.vm as unknown as { result: AutoTResult | null }).result = engineResult;
+    await nextTick();
+
+    const row = wrapper.find(".lab-trades tbody tr");
+    expect(row.exists()).toBe(true);
+    const cells = row.findAll("td").map((td) => td.text());
+    expect(cells[3]).toBe("T1");
+    expect(cells[5]).toBe("T2");
+    expect(cells[6]).toBe("10.2");
+  });
+
+  it("未平仓持仓面板显示序列结束时仍未平仓的腿", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const engineResult = runAutoT(
+      {
+        asset: "stock",
+        fees: defaults.stock,
+        quantity: "100",
+        baseQuantity: "1000",
+        cash: "50000",
+        deviation: "0.5",
+        movePercent: "50",
+        direction: "forward",
+        maxCycles: 0,
+        maxHoldBars: 0,
+        forceCloseAtEnd: false,
+      },
+      [
+        { time: "T0", price: "10" },
+        { time: "T1", price: "9.8" },
+        { time: "T2", price: "10" },
+      ],
+    );
+    expect(engineResult.openPosition).not.toBeNull();
+    (wrapper.vm as unknown as { result: AutoTResult | null }).result = engineResult;
+    await nextTick();
+
+    const panel = wrapper.find(".lab-open-position");
+    expect(panel.exists()).toBe(true);
+    expect(panel.text()).toContain("未平仓持仓");
+    expect(panel.text()).toContain("9.8");
+    expect(panel.text()).toContain("20.00");
+    expect(panel.findAll("th").map((th) => th.text())).toContain("持有天数");
+    expect(panel.text()).toContain("不在「配对明细」里");
   });
 
   it("回测后显示逐根K线信号诊断与生效参数", async () => {
@@ -340,13 +418,13 @@ describe("回测结果展示", () => {
     await exitBtn.trigger("click");
     // 默认平仓规则组：达到涨跌幅度 + 逆向止损
     expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(2);
-    await wrapper.find(".lab-exit-group .lab-group-body > .lab-add-row").trigger("click");
-    await wrapper.findAll(".lab-exit-rule-head select")[2].setValue("exitTime");
+    await wrapper.find(".lab-exit-group .lab-subrules-box > .lab-add-row").trigger("click");
+    await wrapper.findAll(".lab-exit-rule-row .lab-rule-kind")[2].setValue("exitTime");
     expect(wrapper.findAll(".lab-exit-rules .lab-window-row")).toHaveLength(1);
     await wrapper.find(".lab-exit-rules .lab-rule-windows .lab-add-row").trigger("click");
     expect(wrapper.findAll(".lab-exit-rules .lab-window-row")).toHaveLength(2);
-    await wrapper.find(".lab-exit-group .lab-group-body > .lab-add-row").trigger("click");
-    await wrapper.findAll(".lab-exit-rule-head select")[3].setValue("stagnation");
+    await wrapper.find(".lab-exit-group .lab-subrules-box > .lab-add-row").trigger("click");
+    await wrapper.findAll(".lab-exit-rule-row .lab-rule-kind")[3].setValue("stagnation");
     expect(exitBtn.text()).toContain("盈利回落");
 
     const sourceSelect = wrapper
@@ -357,7 +435,7 @@ describe("回测结果展示", () => {
     await flushPromises();
     expect(wrapper.find(".lab-error").exists()).toBe(false);
     const params = wrapper.find(".lab-signal-params").text();
-    expect(params).toContain("平仓规则组[");
+    expect(params).toContain("平仓组合规则[");
     expect(params).toContain("盈利回落");
   });
 
@@ -370,10 +448,10 @@ describe("回测结果展示", () => {
       .findAll(".lab-collapse-toggle")
       .find((t) => t.text().includes("做T触发规则"))!;
     await rulesBtn.trigger("click");
-    const logicSelect = wrapper.find(".lab-rule-group select");
+    const logicSelect = wrapper.find(".lab-rule-group .lab-group-logic");
     expect((logicSelect.element as HTMLSelectElement).value).toBe("and");
     await logicSelect.setValue("or");
-    expect(wrapper.text()).toContain("组1[涨跌 1.2或量倍数 2]");
+    expect(wrapper.text()).toContain("组合1[涨跌 1.2%或量倍数 2倍]");
 
     const lateCheck = wrapper
       .findAll(".lab-rules .lab-check")
@@ -386,7 +464,7 @@ describe("回测结果展示", () => {
       .findAll(".lab-collapse-toggle")
       .find((t) => t.text().includes("平仓规则与平仓时间"))!;
     await exitBtn.trigger("click");
-    const exitLogic = wrapper.find(".lab-exit-group .lab-group-row select");
+    const exitLogic = wrapper.find(".lab-exit-group .lab-group-logic");
     expect((exitLogic.element as HTMLSelectElement).value).toBe("or");
     expect(exitBtn.text()).toContain("达到逆向止损 1%");
     // 删掉默认的逆向止损规则，摘要与生效参数都不再出现
@@ -402,8 +480,8 @@ describe("回测结果展示", () => {
     await flushPromises();
     expect(wrapper.find(".lab-error").exists()).toBe(false);
     const params = wrapper.find(".lab-signal-params").text();
-    expect(params).toContain("组1[涨跌 1.2或量倍数 2]");
-    expect(params).toContain("平仓规则组[");
+    expect(params).toContain("组合1[涨跌 1.2%或量倍数 2倍]");
+    expect(params).toContain("平仓组合规则[");
     expect(params).not.toContain("达到逆向止损");
   });
 
@@ -432,7 +510,7 @@ describe("回测结果展示", () => {
     await wrapper.find(".lab-group-title button").trigger("click");
     expect(wrapper.findAll(".lab-rule-group")).toHaveLength(2);
     const second = wrapper.findAll(".lab-rule-group")[1];
-    await second.find("select").setValue("or");
+    await second.find(".lab-group-logic").setValue("or");
     await second.find(".lab-rule-row select").setValue("deviation");
     await second.find(".lab-rule-param input").setValue("0.8");
     expect(wrapper.text()).toContain("均价线偏离 0.8");
@@ -445,7 +523,7 @@ describe("回测结果展示", () => {
     expect(wrapper.findAll(".lab-rule-group")).toHaveLength(2);
     expect(wrapper.text()).toContain("均价线偏离 0.8");
 
-    await wrapper.findAll(".lab-rule-group")[1].findAll(".lab-rule-row button")[0].trigger("click");
+    await wrapper.findAll(".lab-rule-group")[1].find(".lab-rule-row .lab-rule-remove").trigger("click");
     expect(wrapper.findAll(".lab-rule-group")).toHaveLength(2);
     expect(wrapper.findAll(".lab-rule-group")[1].findAll(".lab-rule-row")).toHaveLength(1);
   });
@@ -464,7 +542,7 @@ describe("连续涨跌规则界面", () => {
     await row.find("select").setValue("streak");
     const params = wrapper.findAll(".lab-rule-row .lab-rule-param");
     // 默认规则组还有第二条「成交量放大倍数」规则
-    expect(params.map((p) => p.find("span").text())).toEqual(["幅度 %", "连续根数", "倍数"]);
+    expect(params.map((p) => p.find("span").text())).toEqual(["幅度 %", "连续根数", "周期", "倍数"]);
     expect((params[0].find("input").element as HTMLInputElement).value).toBe("5");
     expect((params[1].find("input").element as HTMLInputElement).value).toBe("3");
     expect(wrapper.find(".lab-rule-row").text()).toContain("连涨触发反T");
@@ -490,7 +568,7 @@ describe("规则组命名、收缩与连续涨跌周期", () => {
     const nameInput = group.find(".lab-group-name");
     expect((nameInput.element as HTMLInputElement).value).toBe("涨跌1.2且量倍数2");
     await nameInput.setValue("早盘信号");
-    expect(rulesBtn.text()).toContain("组1「早盘信号」");
+    expect(rulesBtn.text()).toContain("组合1「早盘信号」");
 
     await group.find(".lab-group-toggle").trigger("click");
     expect(hidden(".lab-group-body")).toBe(true);
@@ -507,5 +585,217 @@ describe("规则组命名、收缩与连续涨跌周期", () => {
     const saved = JSON.parse(localStorage.getItem("t-calculator.autotrade.v1") ?? "{}");
     expect(saved.ruleGroups).toContain('"name":"早盘信号"');
     expect(saved.ruleGroups).toContain('"period":"15"');
+  });
+});
+
+describe("组合规则适用类型与子规则命名", () => {
+  const toggleRules = async () => {
+    const rulesBtn = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("做T触发规则"))!;
+    await rulesBtn.trigger("click");
+    return rulesBtn;
+  };
+  const toggleExit = async () => {
+    const exitBtn = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("平仓规则与平仓时间"))!;
+    await exitBtn.trigger("click");
+    return exitBtn;
+  };
+  const savedSettings = () =>
+    JSON.parse(localStorage.getItem("t-calculator.autotrade.v1") ?? "{}");
+
+  it("组合可设为两者都适用：同时出现在开仓与平仓面板，改为仅平仓后移出开仓面板", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await toggleRules();
+    await toggleExit();
+    expect(wrapper.findAll(".lab-rule-group")).toHaveLength(1);
+    expect(wrapper.findAll(".lab-exit-group")).toHaveLength(1);
+
+    const typeSelect = wrapper.find(".lab-rule-group .lab-group-type");
+    expect((typeSelect.element as HTMLSelectElement).value).toBe("entry");
+    await typeSelect.setValue("both");
+    await flushPromises();
+    expect(wrapper.findAll(".lab-rule-group")).toHaveLength(1);
+    expect(wrapper.findAll(".lab-exit-group")).toHaveLength(2);
+    expect(savedSettings().ruleGroups).toContain('"type":"both"');
+    expect(savedSettings().exitRuleGroups).not.toContain('"type":"both"');
+
+    await wrapper.find(".lab-rule-group .lab-group-type").setValue("exit");
+    await flushPromises();
+    expect(wrapper.findAll(".lab-rule-group")).toHaveLength(0);
+    expect(wrapper.findAll(".lab-exit-group")).toHaveLength(2);
+    expect(savedSettings().ruleGroups).toBe("[]");
+    expect(savedSettings().exitRuleGroups).toContain('"kind":"change"');
+  });
+
+  it("子规则不再显示名称与类型，参数框按内容长度自适应；子规则选项按组合类型筛选，切换组合类型会清理不适用规则", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await toggleRules();
+    const row = wrapper.find(".lab-rule-row");
+    // 名称已在子规则下拉框中显示，无需再单独输入
+    expect(row.find(".lab-rule-name").exists()).toBe(false);
+    expect(row.find(".lab-rule-kind").attributes("value")).toBe("change");
+    expect(row.find(".lab-rule-type").exists()).toBe(false);
+    expect(savedSettings().ruleGroups).not.toContain('"type":"entry"');
+
+    // 参数最短 60px，内容变长时随之变宽
+    const param = row.find(".lab-rule-param input");
+    expect(param.attributes("style")).toContain("width: 60px");
+    await param.setValue("1234567890");
+    await flushPromises();
+    expect(wrapper.find(".lab-rule-row .lab-rule-param input").attributes("style")).toContain(
+      "width: 102px",
+    );
+
+    // 组合布局从上到下：类型 -> 子规则关系 -> 带标题的子规则框
+    const group = wrapper.find(".lab-rule-group");
+    const config = group.find(".lab-group-config");
+    expect(config.find(".lab-group-type").exists()).toBe(true);
+    expect(config.find(".lab-group-logic").exists()).toBe(true);
+    const box = group.find(".lab-subrules-box");
+    expect(box.exists()).toBe(true);
+    expect(box.find("legend").text()).toContain("子规则");
+    expect(box.find(".lab-rule-kind").exists()).toBe(true);
+
+    // 开仓组合只提供通用规则，不能选择仅平仓规则
+    const entryOptions = row
+      .find(".lab-rule-kind")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(entryOptions).toEqual(["change", "volume", "deviation", "time", "streak", "deadline"]);
+
+    // 平仓组合提供通用 + 仅平仓规则
+    await toggleExit();
+    const exitKind = wrapper.find(".lab-exit-rule-row .lab-rule-kind");
+    const exitOptions = exitKind.findAll("option").map((o) => o.attributes("value"));
+    expect(exitOptions).toEqual([
+      "change", "volume", "deviation", "time", "streak",
+      "move", "stop", "exitTime", "stagnation", "hold", "holdDays",
+    ]);
+    expect(wrapper.find(".lab-exit-rule-row .lab-rule-type").exists()).toBe(false);
+
+    // 平仓组合改为两者都适用时，仅平仓规则被清理并回退为通用规则
+    await wrapper.find(".lab-exit-group .lab-group-type").setValue("both");
+    await flushPromises();
+    expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(1);
+    expect(wrapper.find(".lab-exit-rule-row .lab-rule-kind").attributes("value")).toBe("change");
+    const bothOptions = wrapper
+      .find(".lab-exit-rule-row .lab-rule-kind")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(bothOptions).toEqual(["change", "volume", "deviation", "time", "streak"]);
+  });
+
+  it("开仓组合可添加截止时间平仓子规则，默认 14:45 并写入存档", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const rulesBtn = await toggleRules();
+    const row = wrapper.find(".lab-rule-row");
+    await row.find(".lab-rule-kind").setValue("deadline");
+    await flushPromises();
+    const input = wrapper.find(".lab-rule-row .lab-rule-param input");
+    expect((input.element as HTMLInputElement).value).toBe("14:45");
+    expect(rulesBtn.text()).toContain("截止时间平仓 14:45");
+    await input.setValue("14:50");
+    await flushPromises();
+    expect(savedSettings().ruleGroups).toContain('"kind":"deadline","deadline":"14:50"');
+    const exitOptions = wrapper
+      .find(".lab-exit-rule-row .lab-rule-kind")
+      .findAll("option")
+      .map((o) => o.attributes("value"));
+    expect(exitOptions).not.toContain("deadline");
+  });
+
+  it("做T交易管理区可展开并手动开仓", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const toggle = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("做T交易管理"))!;
+    expect(toggle.text()).toContain("手动开仓");
+    expect(hidden(".lab-trade-manager")).toBe(true);
+    await toggle.trigger("click");
+    expect(hidden(".lab-trade-manager")).toBe(false);
+    expect(wrapper.find(".tm-primary").text()).toContain("手动开仓做T");
+  });
+
+  it("平仓面板选择时间窗口子规则时默认从 14:45 起，子标题带完整悬停提示", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await toggleRules();
+    await toggleExit();
+    await wrapper.find(".lab-exit-rule-row .lab-rule-kind").setValue("time");
+    await flushPromises();
+    expect(savedSettings().exitRuleGroups).toContain('"windows":"14:45~-"');
+
+    const entryTitle = wrapper.find(".lab-rules .lab-rules-title");
+    expect(entryTitle.find(".lab-rules-sub").text()).toBe(entryTitle.attributes("title"));
+    expect(entryTitle.attributes("title")).toContain("组合1");
+    const exitTitle = wrapper.find(".lab-exit-rules .lab-rules-title");
+    expect(exitTitle.find(".lab-rules-sub").text()).toBe(exitTitle.attributes("title"));
+    expect(exitTitle.attributes("title")).toContain("平仓时间 14:45–15:00");
+  });
+});
+
+describe("子规则 ? 说明按钮", () => {
+  it("每条子规则右上角有 ?，点击显示该规则说明，再点收起", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const entryToggle = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("做T触发规则"))!;
+    await entryToggle.trigger("click");
+    const help = wrapper.findAll(".lab-rule-row .lab-rule-help");
+    expect(help.length).toBeGreaterThan(0);
+    expect(wrapper.find(".lab-rule-help-pop").exists()).toBe(false);
+
+    await help[0].trigger("click");
+    const pop = wrapper.find(".lab-rule-row .lab-rule-help-pop");
+    expect(pop.exists()).toBe(true);
+    expect(pop.text()).toContain("当前配置");
+    expect(pop.text()).toContain("涨跌幅");
+    expect(pop.text()).toContain("正T要求下跌");
+    expect(wrapper.findAll(".lab-rule-help.active")).toHaveLength(1);
+
+    await help[0].trigger("click");
+    expect(wrapper.find(".lab-rule-help-pop").exists()).toBe(false);
+  });
+
+  it("说明随该规则配置变化，且同时只展开一条", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const entryToggle = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("做T触发规则"))!;
+    const exitToggle = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("平仓规则与平仓时间"))!;
+    await entryToggle.trigger("click");
+    await exitToggle.trigger("click");
+    await wrapper.find(".lab-rule-row .lab-rule-kind").setValue("deadline");
+    await wrapper.find(".lab-exit-rule-row .lab-rule-kind").setValue("holdDays");
+    await flushPromises();
+
+    await wrapper.find(".lab-rule-row .lab-rule-help").trigger("click");
+    let pop = wrapper.find(".lab-rule-row .lab-rule-help-pop");
+    expect(pop.text()).toContain("截止时间平仓 14:45");
+    expect(pop.text()).toContain("若平仓规则未命中则按当根收盘价平仓");
+
+    await wrapper.find(".lab-exit-rule-row .lab-rule-help").trigger("click");
+    expect(wrapper.find(".lab-rule-row .lab-rule-help-pop").exists()).toBe(false);
+    pop = wrapper.find(".lab-exit-rule-row .lab-rule-help-pop");
+    expect(pop.text()).toContain("时间平仓 5天");
+    expect(pop.text()).toContain("可跨夜");
   });
 });
