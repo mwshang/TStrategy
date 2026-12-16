@@ -616,10 +616,13 @@ function clearResults(message: string) {
   liveResult.value = null;
   error.value = "";
   status.value = message;
+  restoreLiveSession();
+  if (!livePoints.value.length) status.value = message;
 }
 
 function onPeriodChange(next: KlinePeriod) {
   if (next === period.value) return;
+  parkLiveSession();
   saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings));
   applyingScope = true;
   period.value = next;
@@ -638,6 +641,7 @@ function onPeriodChange(next: KlinePeriod) {
 
 function onSecurityChange(next: string) {
   if (next === settings.securityId) return;
+  parkLiveSession();
   const previous = settings.securityId;
   // 默认/已移除的证券不必产生空存档；真实参数在输入时已持续写入。
   if (securities.value.some((s) => s.id === previous))
@@ -881,6 +885,110 @@ const liveResult = ref<AutoTResult | null>(null);
 let liveTimer: ReturnType<typeof setInterval> | undefined;
 let liveCursor = 0;
 const liveFeed = ref<"quote" | "replay">("replay");
+const LIVE_KEY = "t-calculator.autotrade.live.v1";
+let restoringLive = false;
+
+interface LiveSession {
+  mode: "backtest" | "live";
+  feed: "quote" | "replay";
+  running: boolean;
+  cursor: number;
+  points: PricePoint[];
+}
+
+function liveScopeKey(securityId = settings.securityId, scopePeriod = period.value) {
+  return `${securityId}|${scopePeriod}`;
+}
+
+function readLiveMap(): Record<string, LiveSession> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LIVE_KEY) ?? "{}") as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    return raw as Record<string, LiveSession>;
+  } catch {
+    return {};
+  }
+}
+
+function validLivePoints(value: unknown): PricePoint[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (point): point is PricePoint =>
+        !!point &&
+        typeof point === "object" &&
+        typeof (point as PricePoint).time === "string" &&
+        typeof (point as PricePoint).price === "string",
+    )
+    .slice(-500);
+}
+
+function persistLiveSession(securityId = settings.securityId, scopePeriod = period.value) {
+  if (restoringLive) return;
+  try {
+    const map = readLiveMap();
+    const key = liveScopeKey(securityId, scopePeriod);
+    if (!livePoints.value.length && !running.value) {
+      delete map[key];
+    } else {
+      map[key] = {
+        mode: mode.value,
+        feed: liveFeed.value,
+        running: running.value,
+        cursor: liveCursor,
+        points: livePoints.value.slice(-500),
+      };
+    }
+    localStorage.setItem(LIVE_KEY, JSON.stringify(map));
+  } catch {
+    /* 本地存储不可用时，实时模拟只保留在当前页面。 */
+  }
+}
+
+function stopLiveTimer() {
+  if (liveTimer) clearInterval(liveTimer);
+  liveTimer = undefined;
+}
+
+function recomputeLiveResult() {
+  if (!config.value || !livePoints.value.length) {
+    liveResult.value = null;
+    return;
+  }
+  try {
+    liveResult.value = runAutoT(
+      { ...config.value, forceCloseAtEnd: false },
+      livePoints.value,
+    );
+  } catch (e) {
+    liveResult.value = null;
+    error.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+function restoreLiveSession() {
+  restoringLive = true;
+  stopLiveTimer();
+  running.value = false;
+  const saved = readLiveMap()[liveScopeKey()];
+  const points = validLivePoints(saved?.points);
+  liveFeed.value = saved?.feed === "quote" ? "quote" : "replay";
+  liveCursor = Number.isFinite(saved?.cursor) ? Number(saved?.cursor) : 0;
+  livePoints.value = points;
+  if (saved?.mode === "live") mode.value = "live";
+  recomputeLiveResult();
+  restoringLive = false;
+  if (saved?.running && points.length) startLive();
+  else if (points.length) {
+    status.value = `实时模拟已恢复 · 已接收 ${points.length} 个报价点`;
+  }
+}
+
+function parkLiveSession() {
+  persistLiveSession();
+  stopLiveTimer();
+  running.value = false;
+}
 
 function stepLive(price?: string) {
   if (!config.value) return;
@@ -897,11 +1005,9 @@ function stepLive(price?: string) {
   });
   livePoints.value.push({ time, price: p });
   if (livePoints.value.length > 500) livePoints.value.shift();
-  liveResult.value = runAutoT(
-    { ...config.value, forceCloseAtEnd: false },
-    livePoints.value,
-  );
+  recomputeLiveResult();
   status.value = `实时模拟 · 已接收 ${livePoints.value.length} 个报价点`;
+  persistLiveSession();
 }
 
 function startLive() {
@@ -915,6 +1021,11 @@ function startLive() {
     liveCursor = 0;
     stepLive(quote.value?.latest);
   }
+  if (error.value) {
+    running.value = false;
+    persistLiveSession();
+    return;
+  }
   running.value = true;
   status.value = "实时模拟运行中";
   if (liveFeed.value === "replay") {
@@ -927,21 +1038,24 @@ function startLive() {
     }
     liveTimer = setInterval(() => stepLive(quote.value?.latest), 3000);
   }
+  persistLiveSession();
 }
 
 function stopLive() {
   running.value = false;
-  if (liveTimer) clearInterval(liveTimer);
-  liveTimer = undefined;
+  stopLiveTimer();
   status.value = "实时模拟已暂停";
+  persistLiveSession();
 }
 
 function resetLive() {
-  stopLive();
+  stopLiveTimer();
+  running.value = false;
   livePoints.value = [];
   liveResult.value = null;
   liveCursor = 0;
   status.value = "实时模拟已重置";
+  persistLiveSession();
 }
 
 onMounted(() => {
@@ -950,16 +1064,198 @@ onMounted(() => {
     !securities.value.some((s) => s.id === settings.securityId)
   )
     onSecurityChange(securities.value[0].id);
+  else restoreLiveSession();
 });
 
 onBeforeUnmount(() => {
-  if (liveTimer) clearInterval(liveTimer);
+  persistLiveSession();
+  stopLiveTimer();
+  stopLiveKlineTimer();
+  liveKlineSeq += 1;
 });
 
 watch(mode, () => {
   result.value = null;
   error.value = "";
-  status.value = mode.value === "backtest" ? "选择参数后运行回测" : "配置后启动实时模拟";
+  if (mode.value === "live" && livePoints.value.length) {
+    status.value = running.value
+      ? `实时模拟运行中 · 已接收 ${livePoints.value.length} 个报价点`
+      : `实时模拟已暂停 · 已接收 ${livePoints.value.length} 个报价点`;
+  } else if (!restoringLive) {
+    status.value = mode.value === "backtest" ? "选择参数后运行回测" : "配置后启动实时模拟";
+  }
+  persistLiveSession();
+  syncLiveKlineView();
+});
+
+watch(liveFeed, () => persistLiveSession());
+
+watch(
+  [() => settings.securityId, period],
+  () => {
+    if (mode.value === "live") void refreshLiveKline();
+  },
+);
+
+watch(
+  config,
+  () => {
+    if (mode.value === "live") recomputeLiveKlineResult();
+  },
+  { deep: true },
+);
+
+const liveKlinePoints = ref<PricePoint[]>([]);
+const liveKlineResult = ref<AutoTResult | null>(null);
+const liveKlineWindow = ref<KlineWindow | null>(null);
+const liveKlineSeed = ref<string | undefined>(undefined);
+const liveKlineStreak = ref<Record<string, PricePoint[]>>({});
+const liveKlineLabel = ref("");
+const liveKlineError = ref("");
+const liveKlineNote = ref("");
+const liveKlineLoading = ref(false);
+let liveKlineSeq = 0;
+let liveKlineScope = "";
+let liveKlineTimer: ReturnType<typeof setInterval> | undefined;
+
+function stopLiveKlineTimer() {
+  if (liveKlineTimer) clearInterval(liveKlineTimer);
+  liveKlineTimer = undefined;
+}
+
+function syncLiveKlineView() {
+  stopLiveKlineTimer();
+  if (mode.value !== "live") return;
+  void refreshLiveKline();
+  liveKlineTimer = setInterval(() => void refreshLiveKline(), 15000);
+}
+
+/** 连续涨跌规则按自己的周期取真实K线；取不到时，日线才退回用主周期合成。 */
+async function fetchLiveStreakSeries(
+  mainPoints: PricePoint[],
+  market: string,
+  code: string,
+): Promise<Record<string, PricePoint[]>> {
+  const needed = new Set<string>();
+  for (const group of ruleGroups.value) {
+    if (group.enabled === false) continue;
+    for (const rule of group.rules)
+      if (rule.kind === "streak" && rule.period) needed.add(rule.period);
+  }
+  const series: Record<string, PricePoint[]> = {};
+  if (needed.has(period.value)) series[period.value] = mainPoints;
+  const missing: string[] = [];
+  for (const p of needed) {
+    if (p === period.value) continue;
+    try {
+      const fetched = await fetchKlineWithSource(market, code, p as KlinePeriod, {
+        allSessions: true,
+      });
+      series[p] = fetched.points;
+    } catch {
+      missing.push(klinePeriodLabel(p as KlinePeriod));
+      if (p === "day" && period.value !== "day") series.day = dailyBarsFrom(mainPoints);
+    }
+  }
+  liveKlineNote.value = missing.length
+    ? `${missing.join("、")}K线未取到，连续涨跌暂按已有序列比较。`
+    : "";
+  return series;
+}
+
+function recomputeLiveKlineResult() {
+  if (liveKlineScope !== liveScopeKey() || !config.value || !liveKlinePoints.value.length) {
+    if (liveKlineScope !== liveScopeKey()) liveKlineResult.value = null;
+    return;
+  }
+  try {
+    liveKlineResult.value = runAutoT(
+      {
+        ...config.value,
+        forceCloseAtEnd: false,
+        seed: liveKlineSeed.value ? { price: liveKlineSeed.value } : undefined,
+        sessionEnds: liveKlineWindow.value?.sessionEnds ?? [],
+        lastSessionOpen: liveKlineWindow.value?.lastSessionComplete === false,
+        streakSeries: liveKlineStreak.value,
+      },
+      liveKlinePoints.value,
+    );
+    liveKlineError.value = "";
+  } catch (e) {
+    liveKlineResult.value = null;
+    liveKlineError.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function refreshLiveKline() {
+  if (mode.value !== "live" || !selected.value) return;
+  const scope = liveScopeKey();
+  const seq = ++liveKlineSeq;
+  if (liveKlineScope !== scope) {
+    liveKlinePoints.value = [];
+    liveKlineResult.value = null;
+    liveKlineWindow.value = null;
+    liveKlineSeed.value = undefined;
+    liveKlineStreak.value = {};
+    liveKlineLabel.value = "";
+    liveKlineNote.value = "";
+  }
+  liveKlineLoading.value = true;
+  try {
+    const fetched = await fetchKlineWithSource(
+      selected.value.market,
+      selected.value.code,
+      period.value,
+      { allSessions: true },
+    );
+    if (seq !== liveKlineSeq || mode.value !== "live" || liveScopeKey() !== scope) return;
+    const streakSeries = await fetchLiveStreakSeries(
+      fetched.points,
+      selected.value.market,
+      selected.value.code,
+    );
+    if (seq !== liveKlineSeq || mode.value !== "live" || liveScopeKey() !== scope) return;
+    liveKlineScope = scope;
+    liveKlinePoints.value = fetched.points;
+    liveKlineWindow.value = fetched.window;
+    liveKlineSeed.value = fetched.seed?.price;
+    liveKlineStreak.value = streakSeries;
+    liveKlineLabel.value = `${klinePeriodLabel(period.value)} · ${klineSourceLabel(fetched.source)}`;
+    recomputeLiveKlineResult();
+  } catch (e) {
+    if (seq !== liveKlineSeq || mode.value !== "live") return;
+    liveKlineError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    if (seq === liveKlineSeq) liveKlineLoading.value = false;
+  }
+}
+
+const liveLatestBar = computed(() => {
+  const points = liveKlinePoints.value;
+  if (!points.length) return null;
+  const index = points.length - 1;
+  const bar = ohlcvAt(points, index, liveKlineSeed.value);
+  if (!bar) return null;
+  const diagnosed = liveKlineResult.value?.diagnostics?.[index]?.changePct;
+  const prevText = index > 0 ? points[index - 1]?.price : liveKlineSeed.value;
+  const prev = Number(prevText);
+  const close = Number(bar.close);
+  const changePct =
+    diagnosed ??
+    (Number.isFinite(close) && Number.isFinite(prev) && prev > 0
+      ? (((close - prev) / prev) * 100).toFixed(2)
+      : null);
+  return {
+    ...bar,
+    changePct,
+    changeLabel: signedChangeLabel(changePct),
+    changeTone: changeTone(changePct),
+  };
+});
+
+const liveLatestDiagnosis = computed(() => {
+  const rows = liveKlineResult.value?.diagnostics;
+  return rows?.length ? rows[rows.length - 1] : null;
 });
 
 const shown = computed(() => (mode.value === "backtest" ? result.value : liveResult.value));
@@ -982,12 +1278,12 @@ const RULE_EXPLAIN: Record<RuleKindConfig, string> = {
 };
 
 /** OHLCV of one bar. Sources may omit open/high/low or store cumulative volume only. */
-function ohlcvAt(points: PricePoint[], i: number) {
+function ohlcvAt(points: PricePoint[], i: number, seedPrice = seed.value?.price) {
   const p = points[i];
   if (!p) return null;
   const prev = i > 0 ? points[i - 1] : null;
   const close = p.price;
-  const open = p.open ?? prev?.price ?? seed.value?.price ?? close;
+  const open = p.open ?? prev?.price ?? seedPrice ?? close;
   const high = p.high ?? String(Math.max(Number(open), Number(close)));
   const low = p.low ?? String(Math.min(Number(open), Number(close)));
   const dayKey = (t: string) => (t.includes("/") ? t.slice(0, 5) : "single");
@@ -1843,7 +2139,7 @@ const stepChart = computed(() => {
           相对持有超额 = 配对净收益 − 买入持有净收益（整个回测区间首根买入、末根卖出，含往返费用，按底仓+可做T总量计算）；为正说明做T跑赢了什么都不做。做T累计收益 = 已配对净收益 + 当前未平仓腿的浮动盈亏（浮动未扣退出费用，仅供观察）。
         </p>
 
-        <div v-if="dataWindow" class="lab-panel lab-window">
+        <div v-if="mode === 'backtest' && dataWindow" class="lab-panel lab-window">
           <div class="section-heading"><h3>历史数据范围</h3></div>
           <div class="lab-window-grid">
             <div><span>数据源返回</span><b>{{ dataWindow.totalBars }} 根 · {{ dataWindow.sessions }} 个交易日</b></div>
@@ -1855,6 +2151,70 @@ const stepChart = computed(() => {
           <p class="lab-footnote">
             数据源一次取回最近约 320 根K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：已收盘交易日的末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。<strong v-if="!dataWindow.lastSessionComplete">最新交易日尚未收盘（末根 {{ dataWindow.usedTo }}），该日不强制平仓，未平仓腿按最新价计入浮动盈亏。</strong>
           </p>
+        </div>
+
+        <div v-if="mode === 'live'" class="lab-panel lab-live-kline">
+          <div class="section-heading">
+            <h3>最新K线与规则比较</h3>
+            <button type="button" class="lab-live-refresh" :disabled="liveKlineLoading" @click="refreshLiveKline">
+              {{ liveKlineLoading ? "读取中…" : "刷新" }}
+            </button>
+          </div>
+          <p v-if="liveKlineError" class="lab-error">{{ liveKlineError }}</p>
+          <p v-if="liveKlineLoading && !liveLatestBar" class="lab-empty">正在读取当前证券、当前周期的最新K线…</p>
+          <template v-if="liveLatestBar">
+            <div class="lab-window-grid">
+              <div><span>周期 / 数据源</span><b>{{ liveKlineLabel || klinePeriodLabel(period) }}</b></div>
+              <div><span>K线时间</span><b class="mono">{{ liveLatestBar.time }}</b></div>
+              <div>
+                <span>K线状态</span>
+                <b>{{ liveKlineWindow?.lastSessionComplete === false ? "最新交易日未收盘" : "最新交易日已收盘" }}</b>
+              </div>
+            </div>
+            <div class="lab-step-ohlcv">
+              <div><span>开盘</span><b class="mono">{{ fmt(liveLatestBar.open) }}</b></div>
+              <div><span>最高</span><b class="mono up">{{ fmt(liveLatestBar.high) }}</b></div>
+              <div><span>最低</span><b class="mono down">{{ fmt(liveLatestBar.low) }}</b></div>
+              <div><span>收盘</span><b class="mono">{{ fmt(liveLatestBar.close) }}</b></div>
+              <div>
+                <span>涨跌幅</span>
+                <b class="mono" :class="liveLatestBar.changeTone">{{ liveLatestBar.changeLabel }}</b>
+              </div>
+              <div><span>成交量(手)</span><b class="mono">{{ fmt(liveLatestBar.volume, 0) }}</b></div>
+              <div><span>成交额(元)</span><b class="mono">{{ liveLatestBar.amount == null ? "—" : fmt(liveLatestBar.amount, 0) }}</b></div>
+            </div>
+            <div class="lab-step-log">
+              <div class="section-heading"><h3>规则比较结果</h3></div>
+              <dl v-if="liveLatestDiagnosis">
+                <div><dt>时间</dt><dd>{{ liveLatestDiagnosis.time }}</dd></div>
+                <div>
+                  <dt>涨跌幅</dt>
+                  <dd>
+                    {{ liveLatestDiagnosis.changePct == null ? "—" : signedChangeLabel(liveLatestDiagnosis.changePct) }}
+                    <small>基准 {{ liveLatestDiagnosis.changeBase }}</small>
+                  </dd>
+                </div>
+                <div>
+                  <dt>量倍数</dt>
+                  <dd>
+                    {{ signedTimes(liveLatestDiagnosis.volumeTimes) }}
+                    <small>基准 {{ liveLatestDiagnosis.volumeBase }}</small>
+                  </dd>
+                </div>
+                <div><dt>均价偏离</dt><dd>{{ liveLatestDiagnosis.deviationPct }}%</dd></div>
+                <div><dt>规则判定</dt><dd>{{ liveLatestDiagnosis.detail || "—" }}</dd></div>
+                <div v-if="liveLatestDiagnosis.exitDetail"><dt>平仓判定</dt><dd>{{ liveLatestDiagnosis.exitDetail }}</dd></div>
+                <div><dt>结果</dt><dd>{{ diagnosisResult(liveLatestDiagnosis) }}</dd></div>
+                <div v-if="liveLatestDiagnosis.blocked"><dt>未开仓</dt><dd>{{ liveLatestDiagnosis.blocked }}</dd></div>
+              </dl>
+              <p v-else class="lab-step-detail">当前K线暂无规则比较结果。</p>
+            </div>
+            <p class="lab-footnote">
+              按当前证券与当前K线周期各自的参数，比较最新一根K线。盘中未收盘的K线按已经出现的最高价、最低价判断。
+              <template v-if="liveKlineNote">{{ liveKlineNote }}</template>
+            </p>
+          </template>
+          <p v-else-if="!liveKlineLoading && !liveKlineError" class="lab-empty">还没有最新K线。点「刷新」重新读取。</p>
         </div>
 
         <div v-if="mode === 'backtest' && backtestPoints.length && stepBar" class="lab-panel lab-step-panel">

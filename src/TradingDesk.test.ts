@@ -109,6 +109,41 @@ describe("重构工作台集成", () => {
     expect(wrapper.find(".pnl-analysis").exists()).toBe(false);
     expect(button("资金流水").classes()).toContain("active");
   });
+  it("实时模拟启动后切换页标签再回来，报价点和运行状态仍在", async () => {
+    localStorage.clear();
+    vi.useFakeTimers();
+    try {
+    await start();
+    await button("自动做T模拟").trigger("click");
+    await flushPromises();
+    const security = wrapper
+      .get(".auto-lab")
+      .findAll("select")
+      .find((item) => item.findAll("option").some((option) => option.attributes("value") === "sh600519"))!;
+    await security.setValue("sh600519");
+    await wrapper.get(".auto-lab .segmented button:nth-child(2)").trigger("click");
+    await wrapper.get(".auto-lab .lab-actions .primary").trigger("click");
+    await vi.advanceTimersByTimeAsync(2500);
+    await flushPromises();
+    const status = wrapper.get(".auto-lab .lab-status").text();
+    const points = Number(/已接收 (\d+)/.exec(status)?.[1] ?? "0");
+    expect(points).toBeGreaterThan(1);
+    await button("设置").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".auto-lab").isVisible()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    await button("自动做T模拟").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".auto-lab").isVisible()).toBe(true);
+    expect(wrapper.get(".auto-lab .lab-actions").text()).toContain("暂停");
+    const resumed = Number(
+      /已接收 (\d+)/.exec(wrapper.get(".auto-lab .lab-status").text())?.[1] ?? "0",
+    );
+    expect(resumed).toBeGreaterThan(points);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it.each(["all", "holdings"])(
     "%s 切换股票在保存期间保持导航可用，连续选择按顺序保存",
     async (view) => {

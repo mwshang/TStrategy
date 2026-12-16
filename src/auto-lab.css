@@ -764,6 +764,25 @@ button.wide {
   font-weight: 600;
   color: #3c4d61;
 }
+.lab-live-kline .section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lab-live-refresh {
+  border: 1px solid #d5dde8;
+  border-radius: 6px;
+  background: #fff;
+  color: #3c4d61;
+  font-size: 12px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.lab-live-refresh:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
 .gain {
   color: #c6414b !important;
 }

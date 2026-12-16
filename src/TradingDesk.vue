@@ -1920,13 +1920,6 @@ onBeforeUnmount(() => {
     <section v-else-if="page === 'analysis'" class="desk-page">
       <PnlAnalysis :account="account" />
     </section>
-    <section v-else-if="page === 'autotrade'" class="desk-page">
-      <AutoTradeLab
-        :account="account"
-        :symbol="selected"
-        :quotes="marketQuotes"
-      />
-    </section>
     <section v-else-if="page === 'backup'" class="desk-page">
       <RecoveryCenter
         :account="account"
@@ -1936,7 +1929,10 @@ onBeforeUnmount(() => {
       /><button class="clear-cache" @click="clearCache">仅清理行情缓存</button>
       <FloatingNotice :message="marketStatus.cacheError" kind="warning" />
     </section>
-    <section v-else class="desk-page">
+    <section
+      v-else-if="page === 'trades' || page === 'cash'"
+      class="desk-page"
+    >
       <header class="page-heading">
         <h2>
           {{
@@ -1965,6 +1961,13 @@ onBeforeUnmount(() => {
         :symbol="selected"
         :snapshot="snapshot"
         @saved="saved"
+      />
+    </section>
+    <section v-show="page === 'autotrade'" class="desk-page">
+      <AutoTradeLab
+        :account="account"
+        :symbol="selected"
+        :quotes="marketQuotes"
       />
     </section>
     <footer class="desk-footer">

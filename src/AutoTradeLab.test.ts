@@ -18,6 +18,15 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
+const fetchKlineWithSource = vi.fn();
+vi.mock("./kline", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./kline")>();
+  return {
+    ...actual,
+    fetchKlineWithSource: (...args: unknown[]) => fetchKlineWithSource(...args),
+  };
+});
+
 function makeAccount(withSecond = false): Account {
   return {
     ...newAccount(),
@@ -53,7 +62,11 @@ function makeAccount(withSecond = false): Account {
 }
 
 let wrapper: ReturnType<typeof mount>;
-beforeEach(() => localStorage.clear());
+beforeEach(() => {
+  localStorage.clear();
+  fetchKlineWithSource.mockReset();
+  fetchKlineWithSource.mockRejectedValue(new Error("测试环境未提供K线"));
+});
 afterEach(() => wrapper?.unmount());
 
 const hidden = (sel: string) =>
@@ -980,5 +993,154 @@ describe("组合规则启用开关", () => {
     await flushPromises();
     expect(wrapper.find(".lab-error").exists()).toBe(false);
     expect(wrapper.find(".lab-trades tbody tr").exists()).toBe(false);
+  });
+});
+
+describe("实时模拟会话保留", () => {
+  it("启动后重新挂载会恢复报价点和运行状态，重置后不再恢复", async () => {
+    vi.useFakeTimers();
+    try {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+    await wrapper.get(".lab-actions .primary").trigger("click");
+    await vi.advanceTimersByTimeAsync(2500);
+    await nextTick();
+    const status = wrapper.get(".lab-status").text();
+    expect(status).toContain("已接收");
+    const points = Number(/已接收 (\d+)/.exec(status)?.[1] ?? "0");
+    expect(points).toBeGreaterThan(1);
+    expect(wrapper.get(".lab-actions").text()).toContain("暂停");
+    wrapper.unmount();
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await nextTick();
+    expect(wrapper.get(".segmented button:nth-child(2)").classes()).toContain("active");
+    expect(wrapper.get(".lab-status").text()).toContain(`已接收 ${points}`);
+    expect(wrapper.get(".lab-actions").text()).toContain("暂停");
+
+    const reset = wrapper.findAll(".lab-actions button").find((btn) => btn.text() === "重置")!;
+    await reset.trigger("click");
+    wrapper.unmount();
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await nextTick();
+    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+    expect(wrapper.get(".lab-actions").text()).toContain("启动");
+    expect(wrapper.get(".lab-status").text()).not.toContain("已接收");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+function klineFixture(periodBars: Array<{ time: string; price: string; high: string; low: string }>) {
+  const points = periodBars.map((bar, index) => ({
+    time: bar.time,
+    price: bar.price,
+    open: index === 0 ? bar.price : periodBars[index - 1].price,
+    high: bar.high,
+    low: bar.low,
+    volume: String((index + 1) * 1000),
+    barVolume: "800",
+    amount: String((index + 1) * 20000),
+    barAmount: "16000",
+  }));
+  return {
+    points,
+    source: "eastmoney" as const,
+    seed: { price: "10.00", volume: "500" },
+    window: {
+      totalBars: points.length,
+      sessions: 1,
+      from: points[0].time,
+      to: points[points.length - 1].time,
+      usedBars: points.length,
+      usedFrom: points[0].time,
+      usedTo: points[points.length - 1].time,
+      usedSessions: 1,
+      sessionEnds: [],
+      lastSessionComplete: false,
+    },
+  };
+}
+
+describe("实时模式最新K线与规则比较", () => {
+  it("回测显示历史数据范围，切到实时模式后改为最新K线和规则比较结果", async () => {
+    const fixture = klineFixture([
+      { time: "12/16 09:45", price: "10.10", high: "10.20", low: "10.00" },
+      { time: "12/16 10:00", price: "10.40", high: "10.55", low: "10.08" },
+    ]);
+    fetchKlineWithSource.mockResolvedValue(fixture);
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await flushPromises();
+    await wrapper.find("button.primary.wide").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".lab-window").text()).toContain("历史数据范围");
+    expect(wrapper.find(".lab-live-kline").exists()).toBe(false);
+
+    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".lab-window").exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("历史数据范围");
+    const panel = wrapper.get(".lab-live-kline").text();
+    expect(panel).toContain("最新K线与规则比较");
+    expect(panel).toContain("12/16 10:00");
+    expect(panel).toContain("10.55");
+    expect(panel).toContain("10.08");
+    expect(panel).toContain("10.40");
+    expect(panel).toContain("规则比较结果");
+    expect(panel).toContain("规则判定");
+    expect(panel).toMatch(/规则判定\s*\S/);
+    expect(fetchKlineWithSource).toHaveBeenCalledWith("sh", "600519", "5", {
+      allSessions: true,
+    });
+
+    await wrapper.get(".segmented button:nth-child(1)").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".lab-window").text()).toContain("历史数据范围");
+    expect(wrapper.find(".lab-live-kline").exists()).toBe(false);
+  });
+
+  it("实时模式切换K线周期后，按新周期重新读取最新K线", async () => {
+    fetchKlineWithSource.mockImplementation(async (_market: string, _code: string, period: string) =>
+      klineFixture([
+        {
+          time: period === "day" ? "12/16" : "12/16 10:00",
+          price: period === "day" ? "11.00" : "10.40",
+          high: period === "day" ? "11.20" : "10.55",
+          low: period === "day" ? "10.80" : "10.08",
+        },
+      ]),
+    );
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await flushPromises();
+    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+    await flushPromises();
+    expect(wrapper.get(".lab-live-kline").text()).toContain("10.40");
+
+    const basics = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((btn) => btn.text().includes("交易基础设置"))!;
+    await basics.trigger("click");
+    const periodSelect = wrapper
+      .findAll(".lab-basics select")
+      .find((select) => select.findAll("option").some((option) => option.attributes("value") === "day"))!;
+    await periodSelect.setValue("day");
+    await flushPromises();
+    const panel = wrapper.get(".lab-live-kline").text();
+    expect(panel).toContain("日线");
+    expect(panel).toContain("12/16");
+    expect(panel).toContain("11.00");
+    expect(fetchKlineWithSource).toHaveBeenCalledWith("sh", "600519", "day", {
+      allSessions: true,
+    });
   });
 });
