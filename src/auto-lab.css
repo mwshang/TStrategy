@@ -831,6 +831,248 @@ button.wide {
   font-family: "SF Mono", monospace;
 }
 
+/* Backtest stepping: K-line chart plus the current bar's OHLCV readout. */
+.lab-step-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: #7b8a9c;
+}
+.lab-step-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.lab-step-controls button {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid #cbd7e6;
+  border-radius: 5px;
+  background: #f4f7fb;
+  color: #3c5878;
+  font-size: 11px;
+  cursor: pointer;
+}
+.lab-step-controls button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.lab-step-controls .lab-step-next {
+  border-color: #3268cf;
+  background: #3268cf;
+  color: #fff;
+}
+.lab-step-range {
+  flex: 1 1 180px;
+  min-width: 120px;
+  accent-color: #3268cf;
+}
+.lab-step-ohlcv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+.lab-step-ohlcv > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid #e4eaf2;
+  border-radius: 6px;
+  background: #f8fafc;
+  white-space: nowrap;
+}
+.lab-step-ohlcv span {
+  font-size: 11px;
+  color: #7b8a9c;
+}
+.lab-step-ohlcv b {
+  font-size: 12px;
+  color: #223348;
+}
+.lab-step-ohlcv b.up {
+  color: #c0392b;
+}
+.lab-step-ohlcv b.down {
+  color: #2e8b57;
+}
+.lab-step-chart-wrap {
+  position: relative;
+  margin-top: 10px;
+}
+.lab-step-chart {
+  width: 100%;
+  height: 320px;
+  display: block;
+}
+.lab-step-hit {
+  fill: transparent;
+  cursor: crosshair;
+}
+.lab-step-cross {
+  stroke: #8aa0b8;
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+.lab-candle-body.hovered {
+  stroke: #3268cf;
+  stroke-width: 1.5;
+}
+.lab-step-hover {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  min-width: 196px;
+  max-width: 280px;
+  padding: 8px 10px;
+  border: 1px solid #d5dde8;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 6px 16px rgba(30, 50, 80, 0.12);
+  font-size: 11px;
+  line-height: 1.55;
+  color: #3c4d61;
+}
+.lab-step-hover b {
+  display: block;
+  margin-bottom: 2px;
+  color: #1d2b3a;
+}
+.lab-step-hover .up {
+  color: #c0392b;
+}
+.lab-step-hover .down {
+  color: #2e8b57;
+}
+.lab-step-hover-detail {
+  color: #5b6b7d;
+}
+.lab-step-log {
+  margin-top: 10px;
+  padding: 8px 10px 10px;
+  border: 1px solid #e4eaf2;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.lab-step-log .section-heading {
+  margin-bottom: 6px;
+}
+.lab-step-log h3 {
+  font-size: 12px;
+}
+.lab-step-log dl {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+}
+.lab-step-log dl > div {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+.lab-step-log dt {
+  font-size: 11px;
+  color: #7b8a9c;
+}
+.lab-step-log dd {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #223348;
+  word-break: break-word;
+}
+.lab-step-log dd small {
+  margin-left: 6px;
+  color: #7b8a9c;
+}
+.lab-step-axis {
+  stroke: #d5dde8;
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.lab-candle-wick {
+  stroke-width: 1;
+}
+.lab-candle-wick.up {
+  stroke: #c0392b;
+}
+.lab-candle-wick.down {
+  stroke: #2e8b57;
+}
+.lab-candle-body.up {
+  fill: #c0392b;
+}
+.lab-candle-body.down {
+  fill: #2e8b57;
+}
+.lab-candle-body.current {
+  stroke: #223348;
+  stroke-width: 1.5;
+}
+.lab-step-volume.up {
+  fill: rgba(192, 57, 43, 0.35);
+}
+.lab-step-volume.down {
+  fill: rgba(46, 139, 87, 0.35);
+}
+.lab-step-detail {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: #7d8b9c;
+}
+.lab-step-time,
+.lab-step-change {
+  font-size: 8px;
+  font-family: "SF Mono", monospace;
+  fill: #5b6b7d;
+}
+.lab-step-change.up {
+  fill: #c0392b;
+}
+.lab-step-change.down {
+  fill: #2e8b57;
+}
+.lab-trade-close {
+  fill: #d97706;
+}
+.lab-trade-open {
+  fill: #3268cf;
+}
+.lab-trade-label {
+  font-size: 9px;
+  font-weight: 700;
+  text-anchor: middle;
+}
+.lab-trade-label.close {
+  fill: #b45309;
+}
+.lab-trade-label.open {
+  fill: #1d4ed8;
+}
+.lab-step-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: #7d8b9c;
+}
+.lab-trade-legend.open {
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.lab-trade-legend.close {
+  color: #b45309;
+  font-weight: 600;
+}
+
 .lab-table-scroll {
   margin-top: 10px;
   max-height: 280px;

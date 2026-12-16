@@ -44,6 +44,7 @@ import {
   timeWindowLabel,
   type AutoTConfig,
   type AutoTResult,
+  type BarDiagnostic,
   type PricePoint,
   type EquityPoint,
   type TimeWindowText,
@@ -72,6 +73,9 @@ const running = ref(false);
 const status = ref("选择证券与参数后运行回测");
 const error = ref("");
 const result = ref<AutoTResult | null>(null);
+/** K-lines kept after a backtest for the forward/backward bar-stepping view. */
+const backtestPoints = ref<PricePoint[]>([]);
+const stepIndex = ref(0);
 const chartLoading = ref(false);
 const LEFT_WIDTH_KEY = "t-calculator.autotrade.left-width.v1";
 function loadLeftWidth(): number {
@@ -607,6 +611,8 @@ watch(
 
 function clearResults(message: string) {
   result.value = null;
+  backtestPoints.value = [];
+  stepIndex.value = 0;
   liveResult.value = null;
   error.value = "";
   status.value = message;
@@ -802,6 +808,8 @@ async function fetchStreakSeries(mainPoints: PricePoint[]): Promise<Record<strin
 async function runBacktest() {
   error.value = "";
   result.value = null;
+  backtestPoints.value = [];
+  stepIndex.value = 0;
   if (!config.value) {
     error.value = "请选择证券并确认费率";
     return;
@@ -821,6 +829,8 @@ async function runBacktest() {
       },
       points,
     );
+    backtestPoints.value = points;
+    stepIndex.value = 0;
     const days = result.value.summary.sessions;
     status.value =
       `回测完成 · ${label} · ${points.length} 个采样点 · ${days} 个交易日` +
@@ -947,13 +957,13 @@ const effectiveParams = computed(() => {
 
 /** Plain-language meaning of every rule kind, shown by the 规则明细 button. */
 const RULE_EXPLAIN: Record<RuleKindConfig, string> = {
-  change: "当根K线相对上一收盘的涨跌幅达到阈值；正T要求下跌、反T要求上涨。",
+  change: "按盘中最高/最低价相对上一收盘的涨跌幅判断；正T要求下跌（看最低价跌幅），反T要求上涨（看最高价涨幅），触及阈值即按触发价开仓。",
   volume: "成交量达到近期均量的设定倍数；单独使用时还要求当根K线方向正确。",
   deviation: "价格偏离均价线达到阈值；正T要求低于均价线、反T要求高于均价线。",
   time: "仅在该时间窗口内允许开仓。",
   streak: "连续N根同向涨跌且幅度达标；连跌触发正T、连涨触发反T，可指定K线周期。",
   deadline: "开仓后到达该时刻，若平仓规则未命中则按当根收盘价平仓（不是开仓信号）。",
-  move: "持仓浮盈达到单股浮度阈值；盘中触及目标价即成交。",
+  move: "持仓浮盈达到单股浮度阈值；盘中触及目标价即按目标价成交，不用收盘价。",
   stop: "持仓浮亏达到逆向止损阈值即平仓，优先于盈利条件。",
   exitTime: "进入平仓时间窗口后按当根收盘价平仓。",
   stagnation: "出现过更有利价格后，连续N根K线未达浮度即平仓。",
@@ -997,6 +1007,263 @@ const geometry = computed(() =>
     ? chartGeometry(shown.value.equity, shown.value.sessionEnds)
     : null,
 );
+
+/** OHLCV of one bar. Sources may omit open/high/low or store cumulative volume only. */
+function ohlcvAt(points: PricePoint[], i: number) {
+  const p = points[i];
+  if (!p) return null;
+  const prev = i > 0 ? points[i - 1] : null;
+  const close = p.price;
+  const open = p.open ?? prev?.price ?? seed.value?.price ?? close;
+  const high = p.high ?? String(Math.max(Number(open), Number(close)));
+  const low = p.low ?? String(Math.min(Number(open), Number(close)));
+  const dayKey = (t: string) => (t.includes("/") ? t.slice(0, 5) : "single");
+  const sameDay = !!prev && dayKey(p.time) === dayKey(prev.time);
+  const volume =
+    p.barVolume ??
+    (sameDay ? String(Math.max(0, Number(p.volume ?? 0) - Number(prev!.volume ?? 0))) : p.volume ?? "0");
+  const amount =
+    p.barAmount ??
+    (sameDay && p.amount != null && prev!.amount != null
+      ? (Number(p.amount) - Number(prev!.amount)).toFixed(2)
+      : p.amount ?? null);
+  return { index: i, time: p.time, open, high, low, close, volume, amount };
+}
+const STEP_WINDOW = 60;
+const stepBar = computed(() => backtestPoints.value[stepIndex.value] ?? null);
+/** Clock text for a bar: "12/14 10:45" → "10:45"; daily bars keep MM/DD. */
+function barTimeLabel(time: string) {
+  const clock = /(?:^|\s)(\d{1,2}:\d{2})(?::\d{2})?$/.exec(time);
+  if (!clock) return time;
+  return clock[1].length === 4 ? `0${clock[1]}` : clock[1];
+}
+function signedChangeLabel(pct: string | null | undefined) {
+  if (pct == null || pct === "") return "—";
+  const n = Number(pct);
+  if (!Number.isFinite(n)) return "—";
+  return `${n > 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+function changeTone(pct: string | null | undefined) {
+  if (pct == null || pct === "") return "";
+  const n = Number(pct);
+  if (!Number.isFinite(n) || n === 0) return "";
+  return n > 0 ? "up" : "down";
+}
+/** Engine diagnosis first (昨收/上一根口径); fallback to the previous close. */
+function barChangePct(i: number): string | null {
+  const diagnosed = result.value?.diagnostics?.[i]?.changePct;
+  if (diagnosed != null) return diagnosed;
+  const points = backtestPoints.value;
+  const cur = Number(points[i]?.price);
+  const prevText =
+    i > 0 ? points[i - 1]?.price : seed.value?.price;
+  const prev = Number(prevText);
+  if (!Number.isFinite(cur) || !Number.isFinite(prev) || prev <= 0) return null;
+  return (((cur - prev) / prev) * 100).toFixed(2);
+}
+const stepOhlcv = computed(() => {
+  const bar = ohlcvAt(backtestPoints.value, stepIndex.value);
+  if (!bar) return null;
+  const changePct = barChangePct(stepIndex.value);
+  return {
+    ...bar,
+    timeLabel: barTimeLabel(bar.time),
+    changePct,
+    changeLabel: signedChangeLabel(changePct),
+    changeTone: changeTone(changePct),
+  };
+});
+const stepWindow = computed(() => {
+  const pts = backtestPoints.value;
+  const start = Math.max(0, stepIndex.value - STEP_WINDOW + 1);
+  const bars: Array<
+    NonNullable<ReturnType<typeof ohlcvAt>> & {
+      timeLabel: string;
+      changePct: string | null;
+      changeLabel: string;
+      changeTone: string;
+    }
+  > = [];
+  for (let i = start; i <= stepIndex.value; i++) {
+    const bar = ohlcvAt(pts, i);
+    if (!bar) continue;
+    const changePct = barChangePct(i);
+    bars.push({
+      ...bar,
+      timeLabel: barTimeLabel(bar.time),
+      changePct,
+      changeLabel: signedChangeLabel(changePct),
+      changeTone: changeTone(changePct),
+    });
+  }
+  return bars;
+});
+const stepDiagnosis = computed(() => shown.value?.diagnostics?.[stepIndex.value] ?? null);
+function stepPrev() {
+  if (stepIndex.value > 0) stepIndex.value -= 1;
+}
+function stepNext() {
+  if (stepIndex.value < backtestPoints.value.length - 1) stepIndex.value += 1;
+}
+function diagnosisResult(d: BarDiagnostic | null | undefined) {
+  if (!d) return "无诊断";
+  if (d.action && d.closed) return `${d.action}；平仓：${d.closed}`;
+  if (d.action) return d.action;
+  if (d.closed) return `平仓：${d.closed}`;
+  return d.blocked || "无开平仓";
+}
+function signedTimes(times: string | null | undefined) {
+  return times == null || times === "" ? "—" : `${times}×`;
+}
+
+const hoverIndex = ref<number | null>(null);
+const hoverPos = ref({ left: 12, top: 12 });
+function setHover(index: number, event?: MouseEvent) {
+  hoverIndex.value = index;
+  if (!event) return;
+  const wrap = (event.currentTarget as Element | null)?.closest(".lab-step-chart-wrap");
+  if (!wrap) return;
+  const rect = wrap.getBoundingClientRect();
+  const left = Math.min(Math.max(8, event.clientX - rect.left + 14), Math.max(8, rect.width - 230));
+  const top = Math.min(Math.max(8, event.clientY - rect.top + 14), Math.max(8, rect.height - 168));
+  hoverPos.value = { left, top };
+}
+function clearHover() {
+  hoverIndex.value = null;
+}
+watch(stepIndex, (index) => {
+  if (hoverIndex.value != null && hoverIndex.value > index) hoverIndex.value = null;
+});
+const hoverBar = computed(() => {
+  const index = hoverIndex.value;
+  if (index == null) return null;
+  const bar = ohlcvAt(backtestPoints.value, index);
+  if (!bar) return null;
+  const changePct = barChangePct(index);
+  const diagnosis = result.value?.diagnostics?.[index] ?? null;
+  const marks = tradeMarksUpTo(stepIndex.value).filter((m) => m.index === index);
+  return {
+    ...bar,
+    changeLabel: signedChangeLabel(changePct),
+    changeTone: changeTone(changePct),
+    diagnosis,
+    result: diagnosisResult(diagnosis),
+    openMark: marks.find((m) => m.kind === "open") ?? null,
+    closeMark: marks.find((m) => m.kind === "close") ?? null,
+  };
+});
+
+type StepTradeMark = {
+  index: number;
+  kind: "open" | "close";
+  side: "buy" | "sell";
+  price: string;
+  reason: string;
+  cycle: number;
+};
+/** First fill of a cycle is the open; the later fill is the close. */
+function tradeMarksUpTo(step: number): StepTradeMark[] {
+  const trades = result.value?.trades ?? [];
+  const opened = new Set<number>();
+  const marks: StepTradeMark[] = [];
+  for (const trade of trades) {
+    if (trade.index > step) break;
+    const kind = opened.has(trade.cycle) ? "close" : "open";
+    opened.add(trade.cycle);
+    marks.push({
+      index: trade.index,
+      kind,
+      side: trade.side,
+      price: trade.price,
+      reason: trade.reason,
+      cycle: trade.cycle,
+    });
+  }
+  return marks;
+}
+
+/** Candlestick + volume geometry for the last STEP_WINDOW bars up to stepIndex. */
+const stepChart = computed(() => {
+  const bars = stepWindow.value;
+  if (!bars.length) return null;
+  const width = 720;
+  const height = 320;
+  const pad = { l: 36, r: 12, t: 26, b: 58 };
+  const priceH = 132;
+  const markerBand = 22;
+  const volumeTop = pad.t + priceH + markerBand;
+  const volumeH = 40;
+  const labelTop = volumeTop + volumeH + 12;
+  const values = bars.flatMap((b) => [Number(b.high), Number(b.low)]);
+  const maxPrice = Math.max(...values);
+  const minPrice = Math.min(...values);
+  const span = maxPrice - minPrice || 1;
+  const priceY = (v: number) => pad.t + ((maxPrice - v) / span) * priceH;
+  const slot = (width - pad.l - pad.r) / bars.length;
+  const bodyW = Math.max(2, Math.min(10, slot * 0.62));
+  const maxVolume = Math.max(1, ...bars.map((b) => Number(b.volume) || 0));
+  const rotateLabels = slot < 36;
+  const marks = tradeMarksUpTo(stepIndex.value);
+  const marksByIndex = new Map<number, StepTradeMark[]>();
+  for (const mark of marks) {
+    const list = marksByIndex.get(mark.index) ?? [];
+    list.push(mark);
+    marksByIndex.set(mark.index, list);
+  }
+  const candles = bars.map((bar, k) => {
+    const x = pad.l + k * slot + slot / 2;
+    const up = Number(bar.close) >= Number(bar.open);
+    const barVolH = ((Number(bar.volume) || 0) / maxVolume) * volumeH;
+    const wickTop = priceY(Number(bar.high));
+    const wickBottom = priceY(Number(bar.low));
+    const barMarks = marksByIndex.get(bar.index) ?? [];
+    const openMark = barMarks.find((m) => m.kind === "open") ?? null;
+    const closeMark = barMarks.find((m) => m.kind === "close") ?? null;
+    const closeY = Math.max(pad.t + 2, wickTop - 14);
+    const openY = Math.min(volumeTop - 14, wickBottom + 12);
+    return {
+      key: bar.index,
+      x,
+      wickTop,
+      wickBottom,
+      bodyTop: priceY(Math.max(Number(bar.open), Number(bar.close))),
+      bodyH: Math.max(1, Math.abs(priceY(Number(bar.open)) - priceY(Number(bar.close)))),
+      up,
+      volumeTop: volumeTop + volumeH - barVolH,
+      volumeH: barVolH,
+      current: bar.index === stepIndex.value,
+      hovered: bar.index === hoverIndex.value,
+      timeLabel: bar.timeLabel,
+      changeLabel: bar.changeLabel,
+      changeTone: bar.changeTone,
+      openMark,
+      closeMark,
+      closeY,
+      openY,
+      closePoints: closeMark
+        ? `${x},${closeY + 6} ${x - 5},${closeY} ${x + 5},${closeY}`
+        : "",
+      openPoints: openMark
+        ? `${x},${openY - 6} ${x - 5},${openY} ${x + 5},${openY}`
+        : "",
+    };
+  });
+  return {
+    width,
+    height,
+    pad,
+    slot,
+    bodyW,
+    volumeTop,
+    volumeH,
+    priceBottom: pad.t + priceH,
+    labelTop,
+    rotateLabels,
+    candles,
+    maxPrice,
+    minPrice,
+  };
+});
 </script>
 
 <template>
@@ -1638,7 +1905,7 @@ const geometry = computed(() =>
             </table>
           </div>
           <p class="lab-footnote">
-            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较；勾选多条规则时须在同一根上同时满足。涨跌幅与量倍数只决定<strong>开仓</strong>，平仓规则中的「达到涨跌幅度」决定<strong>平仓</strong>：真实K线带最高/最低价，K线内触及目标价即按目标价平仓（「盘中最高/目标 ✓」），不必等收盘价达标；开仓当根不做盘中判定。已收盘交易日的末根不允许开新仓；当日未收盘时不强制平仓；启用「开仓时间段」后还需落在任一时段内（结束为空或 - 即到收盘）。平仓时间到点按收盘价强平；「盈利回落平仓」在盘中出现过盈利价后连续 X 根未达浮度时平仓，两者都不影响涨跌幅度触价优先。
+            只有每个交易日的<strong>第一根K线</strong>用昨收与昨日末根量作基准，其余K线都与<strong>上一根</strong>比较。模拟实盘时，开仓看盘中最高/最低价相对前收的涨跌幅，触及阈值即按触发价成交，不用等收盘价；开盘已越过阈值则按开盘价。平仓规则中的「达到涨跌幅度」同样在盘中触及目标价时按目标价成交。开仓当根不做盘中平仓判定。已收盘交易日的末根不允许开新仓；当日未收盘时不强制平仓。平仓时间到点按收盘价强平；「盈利回落平仓」在盘中出现过盈利价后连续 X 根未达浮度时平仓。
           </p>
         </div>
 
@@ -1674,6 +1941,166 @@ const geometry = computed(() =>
             </text>
           </svg>
           <p class="lab-footnote">配对净利只统计已完成的配对；累计收益（含浮动）另加当前未平仓腿按最新价的浮动盈亏，未扣退出费用。价格与收益用不同纵轴，仅看相对走势；灰色竖虚线为交易日分隔。</p>
+        </div>
+
+        <div v-if="mode === 'backtest' && backtestPoints.length && stepBar" class="lab-panel lab-step-panel">
+          <div class="section-heading">
+            <h3>回测步进 · K线明细</h3>
+            <span class="lab-step-count">第 {{ stepIndex + 1 }} / {{ backtestPoints.length }} 根 · {{ stepBar.time }}</span>
+          </div>
+          <div class="lab-step-controls">
+            <button :disabled="stepIndex === 0" @click="stepIndex = 0">回到开头</button>
+            <button :disabled="stepIndex === 0" @click="stepPrev">← 上一根</button>
+            <button class="lab-step-next" :disabled="stepIndex >= backtestPoints.length - 1" @click="stepNext">下一根 →</button>
+            <button :disabled="stepIndex >= backtestPoints.length - 1" @click="stepIndex = backtestPoints.length - 1">到末尾</button>
+            <input
+              class="lab-step-range"
+              type="range"
+              min="0"
+              :max="Math.max(0, backtestPoints.length - 1)"
+              v-model.number="stepIndex"
+            />
+          </div>
+          <div v-if="stepOhlcv" class="lab-step-ohlcv">
+            <div><span>时间</span><b class="mono">{{ stepOhlcv.time }}</b></div>
+            <div><span>开盘</span><b class="mono">{{ fmt(stepOhlcv.open) }}</b></div>
+            <div><span>最高</span><b class="mono up">{{ fmt(stepOhlcv.high) }}</b></div>
+            <div><span>最低</span><b class="mono down">{{ fmt(stepOhlcv.low) }}</b></div>
+            <div><span>收盘</span><b class="mono">{{ fmt(stepOhlcv.close) }}</b></div>
+            <div>
+              <span>涨跌幅</span>
+              <b class="mono" :class="stepOhlcv.changeTone">{{ stepOhlcv.changeLabel }}</b>
+            </div>
+            <div><span>成交量(手)</span><b class="mono">{{ fmt(stepOhlcv.volume, 0) }}</b></div>
+            <div><span>成交额(元)</span><b class="mono">{{ stepOhlcv.amount == null ? "—" : fmt(stepOhlcv.amount, 0) }}</b></div>
+          </div>
+          <div class="lab-step-chart-wrap" @mouseleave="clearHover">
+          <svg v-if="stepChart" :viewBox="`0 0 ${stepChart.width} ${stepChart.height}`" preserveAspectRatio="xMidYMid meet" class="lab-step-chart">
+            <line
+              :x1="stepChart.pad.l" :x2="stepChart.width - stepChart.pad.r"
+              :y1="stepChart.volumeTop + stepChart.volumeH" :y2="stepChart.volumeTop + stepChart.volumeH"
+              class="lab-step-axis"
+            />
+            <g v-for="c in stepChart.candles" :key="c.key">
+              <line
+                v-if="c.hovered"
+                :x1="c.x" :x2="c.x" :y1="stepChart.pad.t" :y2="stepChart.volumeTop + stepChart.volumeH"
+                class="lab-step-cross"
+              />
+              <line
+                :x1="c.x" :x2="c.x" :y1="c.wickTop" :y2="c.wickBottom"
+                class="lab-candle-wick" :class="{ up: c.up, down: !c.up, current: c.current, hovered: c.hovered }"
+              />
+              <rect
+                :x="c.x - stepChart.bodyW / 2" :y="c.bodyTop"
+                :width="stepChart.bodyW" :height="c.bodyH"
+                class="lab-candle-body" :class="{ up: c.up, down: !c.up, current: c.current, hovered: c.hovered }"
+              />
+              <rect
+                :x="c.x - stepChart.bodyW / 2" :y="c.volumeTop"
+                :width="stepChart.bodyW" :height="c.volumeH"
+                class="lab-step-volume" :class="{ up: c.up, down: !c.up }"
+              />
+              <g v-if="c.closeMark" class="lab-trade-mark close">
+                <polygon :points="c.closePoints" class="lab-trade-close" />
+                <text :x="c.x" :y="c.closeY - 4" class="lab-trade-label close">平</text>
+                <title>平仓 {{ c.closeMark.reason }} · {{ c.closeMark.price }}</title>
+              </g>
+              <g v-if="c.openMark" class="lab-trade-mark open">
+                <polygon :points="c.openPoints" class="lab-trade-open" />
+                <text :x="c.x" :y="c.openY + 14" class="lab-trade-label open">开</text>
+                <title>开仓 {{ c.openMark.reason }} · {{ c.openMark.price }}</title>
+              </g>
+              <g
+                class="lab-step-bar-meta"
+                :transform="stepChart.rotateLabels
+                  ? `translate(${c.x},${stepChart.labelTop}) rotate(-55)`
+                  : `translate(${c.x},${stepChart.labelTop})`"
+              >
+                <text
+                  class="lab-step-time"
+                  :text-anchor="stepChart.rotateLabels ? 'end' : 'middle'"
+                  x="0"
+                  y="0"
+                >{{ c.timeLabel }}</text>
+                <text
+                  class="lab-step-change"
+                  :class="c.changeTone"
+                  :text-anchor="stepChart.rotateLabels ? 'end' : 'middle'"
+                  x="0"
+                  y="11"
+                >{{ c.changeLabel }}</text>
+              </g>
+            </g>
+            <text :x="4" :y="stepChart.pad.t + 10" class="lab-axis">{{ fmt(stepChart.maxPrice, 2) }}</text>
+            <text :x="4" :y="stepChart.priceBottom" class="lab-axis">{{ fmt(stepChart.minPrice, 2) }}</text>
+            <rect
+              v-for="c in stepChart.candles"
+              :key="`hit-${c.key}`"
+              class="lab-step-hit"
+              :x="c.x - stepChart.slot / 2"
+              y="0"
+              :width="stepChart.slot"
+              :height="stepChart.height"
+              @mouseenter="setHover(c.key, $event)"
+              @mousemove="setHover(c.key, $event)"
+            />
+          </svg>
+          <div
+            v-if="hoverBar"
+            class="lab-step-hover"
+            :style="{ left: hoverPos.left + 'px', top: hoverPos.top + 'px' }"
+          >
+            <b>{{ hoverBar.time }}</b>
+            <div>开 {{ fmt(hoverBar.open) }} · 高 {{ fmt(hoverBar.high) }} · 低 {{ fmt(hoverBar.low) }} · 收 {{ fmt(hoverBar.close) }}</div>
+            <div>
+              涨跌幅
+              <span :class="hoverBar.changeTone">{{ hoverBar.changeLabel }}</span>
+              · 量 {{ fmt(hoverBar.volume, 0) }} 手
+            </div>
+            <div>判断：{{ hoverBar.result }}</div>
+            <div v-if="hoverBar.diagnosis?.detail" class="lab-step-hover-detail">{{ hoverBar.diagnosis.detail }}</div>
+            <div v-if="hoverBar.diagnosis?.exitDetail" class="lab-step-hover-detail">{{ hoverBar.diagnosis.exitDetail }}</div>
+            <div v-if="hoverBar.openMark">开仓 {{ hoverBar.openMark.reason }} · {{ hoverBar.openMark.price }}</div>
+            <div v-if="hoverBar.closeMark">平仓 {{ hoverBar.closeMark.reason }} · {{ hoverBar.closeMark.price }}</div>
+          </div>
+          </div>
+          <div class="lab-step-legend">
+            <span class="lab-trade-legend open">▲ 开仓</span>
+            <span class="lab-trade-legend close">▼ 平仓</span>
+            <span>每根K线下方显示时间与相对上一收盘的涨跌幅；步进只显示截至当前根已发生的开平仓。</span>
+          </div>
+          <div class="lab-step-log">
+            <div class="section-heading"><h3>当前K线判断日志</h3></div>
+            <dl v-if="stepDiagnosis">
+              <div><dt>时间</dt><dd>{{ stepDiagnosis.time }}</dd></div>
+              <div>
+                <dt>涨跌幅</dt>
+                <dd>
+                  {{ stepDiagnosis.changePct == null ? "—" : signedChangeLabel(stepDiagnosis.changePct) }}
+                  <small>基准 {{ stepDiagnosis.changeBase }}</small>
+                </dd>
+              </div>
+              <div>
+                <dt>量倍数</dt>
+                <dd>
+                  {{ signedTimes(stepDiagnosis.volumeTimes) }}
+                  <small>基准 {{ stepDiagnosis.volumeBase }}</small>
+                </dd>
+              </div>
+              <div><dt>均价偏离</dt><dd>{{ stepDiagnosis.deviationPct }}%</dd></div>
+              <div><dt>规则判定</dt><dd>{{ stepDiagnosis.detail || "—" }}</dd></div>
+              <div v-if="stepDiagnosis.exitDetail"><dt>平仓判定</dt><dd>{{ stepDiagnosis.exitDetail }}</dd></div>
+              <div><dt>结果</dt><dd>{{ diagnosisResult(stepDiagnosis) }}</dd></div>
+            </dl>
+            <p v-else class="lab-step-detail">当前K线暂无诊断日志。</p>
+          </div>
+          <p class="lab-step-detail">
+            当前K线信号：{{ stepDiagnosis?.action || "无" }}
+            <template v-if="stepDiagnosis?.closed"> · 平仓：{{ stepDiagnosis.closed }}</template>
+            <template v-if="stepDiagnosis?.blocked"> · 未开仓原因：{{ stepDiagnosis.blocked }}</template>
+            · 红涨绿跌，成交量与K线同色；显示最近 {{ Math.min(stepIndex + 1, 60) }} 根。鼠标移到K线上可查看该根信息。
+          </p>
         </div>
 
         <div v-if="shown?.openPosition" class="lab-panel lab-open-position">

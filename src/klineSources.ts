@@ -133,6 +133,7 @@ function barsToPoints(
   let activeDay = "";
   for (const bar of bars) {
     const time = bar[0];
+    const open = numeric(bar[1]);
     const close = numeric(bar[2]);
     const high = numeric(bar[3]);
     const low = numeric(bar[4]);
@@ -153,6 +154,9 @@ function barsToPoints(
       price: close,
       high: high ?? undefined,
       low: low ?? undefined,
+      open: open ?? undefined,
+      barVolume: String(Number(Number(volume).toFixed(2))),
+      ...(reported ? { barAmount: Number(reported).toFixed(2) } : {}),
       volume: String(Number(cumVolume.toFixed(2))),
       amount: cumAmount.toFixed(2),
     });

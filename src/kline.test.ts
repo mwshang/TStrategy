@@ -131,8 +131,8 @@ describe("K线周期", () => {
     });
     const points = parseKlinePayload("eastmoney", text, symbol, "15");
     expect(points).toHaveLength(2);
-    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", high: "10.3", low: "10.1", volume: "100", amount: "102000.00" });
-    expect(points[1]).toMatchObject({ price: "10.4", volume: "300", amount: "310000.00" });
+    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", high: "10.3", low: "10.1", open: "10", barVolume: "100", barAmount: "102000.00", volume: "100", amount: "102000.00" });
+    expect(points[1]).toMatchObject({ price: "10.4", open: "10.2", barVolume: "200", volume: "300", amount: "310000.00" });
   });
 
   it("新浪JSONP按文本解析，成交量从股换算为手", () => {

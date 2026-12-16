@@ -799,3 +799,125 @@ describe("子规则 ? 说明按钮", () => {
     expect(pop.text()).toContain("可跨夜");
   });
 });
+
+describe("回测步进 K线明细", () => {
+  async function runDemo() {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const sourceSelect = wrapper
+      .findAll("select")
+      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"))!;
+    await sourceSelect.setValue("demo");
+    await wrapper.find("button.primary.wide").trigger("click");
+    await flushPromises();
+    return wrapper.find(".lab-step-panel");
+  }
+
+  it("回测后逐根前进后退，显示当前K线OHLCV与蜡烛图", async () => {
+    const panel = await runDemo();
+    expect(panel.exists()).toBe(true);
+    const countText = panel.find(".lab-step-count").text();
+    const total = Number(/\/ (\d+) 根/.exec(countText)?.[1]);
+    expect(total).toBeGreaterThan(1);
+    expect(countText).toContain(`第 1 / ${total} 根`);
+    const labels = panel.findAll(".lab-step-ohlcv span").map((s) => s.text());
+    expect(labels).toEqual(["时间", "开盘", "最高", "最低", "收盘", "涨跌幅", "成交量(手)", "成交额(元)"]);
+    expect(panel.findAll(".lab-candle-body")).toHaveLength(1);
+    expect(panel.findAll(".lab-step-volume")).toHaveLength(1);
+    expect(panel.findAll(".lab-step-time")).toHaveLength(1);
+    expect(panel.findAll(".lab-step-change")).toHaveLength(1);
+    expect(panel.find(".lab-step-ohlcv").text()).toContain(panel.find(".lab-step-time").text());
+
+    const firstClose = panel.findAll(".lab-step-ohlcv b")[4].text();
+    await panel.find(".lab-step-next").trigger("click");
+    expect(panel.find(".lab-step-count").text()).toContain(`第 2 / ${total} 根`);
+    expect(panel.findAll(".lab-candle-body")).toHaveLength(2);
+    expect(panel.findAll(".lab-step-time")).toHaveLength(2);
+    expect(panel.findAll(".lab-step-change")).toHaveLength(2);
+    const times = panel.findAll(".lab-step-time").map((t) => t.text());
+    expect(new Set(times).size).toBe(2);
+    const secondClose = panel.findAll(".lab-step-ohlcv b")[4].text();
+    expect(secondClose).not.toBe(firstClose);
+
+    await panel.findAll(".lab-step-controls button")[1].trigger("click");
+    expect(panel.find(".lab-step-count").text()).toContain(`第 1 / ${total} 根`);
+
+    await panel.findAll(".lab-step-controls button")[3].trigger("click");
+    expect(panel.find(".lab-step-count").text()).toContain(`第 ${total} / ${total} 根`);
+    expect(panel.findAll(".lab-candle-body")).toHaveLength(Math.min(total, 60));
+    expect((panel.findAll(".lab-step-controls button")[3].element as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("步进面板用当前K线的信号与拦截原因补充说明", async () => {
+    const panel = await runDemo();
+    expect(panel.find(".lab-step-detail").text()).toContain("当前K线信号");
+    expect(panel.find(".lab-step-detail").text()).toContain("红涨绿跌");
+  });
+
+  it("步进时显示当前K线判断日志，下一根后日志随该根诊断更新", async () => {
+    const panel = await runDemo();
+    const log = panel.find(".lab-step-log");
+    expect(log.exists()).toBe(true);
+    expect(log.text()).toContain("当前K线判断日志");
+    expect(log.text()).toContain("规则判定");
+    expect(log.text()).toContain("结果");
+    const firstTime = panel.find(".lab-step-ohlcv b").text();
+    expect(log.text()).toContain(firstTime);
+    await panel.find(".lab-step-next").trigger("click");
+    const secondTime = panel.find(".lab-step-ohlcv b").text();
+    expect(secondTime).not.toBe(firstTime);
+    expect(panel.find(".lab-step-log").text()).toContain(secondTime);
+    expect(panel.find(".lab-step-log").text()).toContain("规则判定");
+  });
+
+  it("鼠标移到K线上时显示该根的时间、涨跌幅与判断信息", async () => {
+    const panel = await runDemo();
+    await panel.find(".lab-step-next").trigger("click");
+    expect(panel.find(".lab-step-hover").exists()).toBe(false);
+    const hits = panel.findAll(".lab-step-hit");
+    expect(hits).toHaveLength(2);
+    await hits[0].trigger("mouseenter");
+    const hover = panel.find(".lab-step-hover");
+    expect(hover.exists()).toBe(true);
+    expect(hover.text()).toContain(panel.findAll(".lab-step-time")[0].text());
+    expect(hover.text()).toContain("涨跌幅");
+    expect(hover.text()).toContain("判断");
+    await hits[1].trigger("mouseenter");
+    expect(panel.find(".lab-step-hover").text()).toContain(panel.findAll(".lab-step-time")[1].text());
+    await panel.find(".lab-step-chart-wrap").trigger("mouseleave");
+    expect(panel.find(".lab-step-hover").exists()).toBe(false);
+  });
+
+  it("每根K线显示时间与涨跌幅，并在K线上标出开仓和平仓", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const rulesBtn = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("做T触发规则"))!;
+    await rulesBtn.trigger("click");
+    const inputs = wrapper.findAll(".lab-rule-param input");
+    await inputs[0].setValue("0.01");
+    await inputs[1].setValue("0.1");
+    const sourceSelect = wrapper
+      .findAll("select")
+      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"))!;
+    await sourceSelect.setValue("demo");
+    await wrapper.find("button.primary.wide").trigger("click");
+    await flushPromises();
+    const panel = wrapper.find(".lab-step-panel");
+    await panel.findAll(".lab-step-controls button")[3].trigger("click");
+    const candleCount = panel.findAll(".lab-candle-body").length;
+    expect(candleCount).toBeGreaterThan(1);
+    expect(panel.findAll(".lab-step-time")).toHaveLength(candleCount);
+    expect(panel.findAll(".lab-step-change")).toHaveLength(candleCount);
+    expect(panel.findAll(".lab-step-change").some((t) => /[+-]\d+\.\d+%/.test(t.text()))).toBe(true);
+    expect(panel.findAll(".lab-trade-open").length).toBeGreaterThan(0);
+    expect(panel.findAll(".lab-trade-close").length).toBeGreaterThan(0);
+    expect(panel.find(".lab-trade-label.open").text()).toBe("开");
+    expect(panel.find(".lab-trade-label.close").text()).toBe("平");
+    expect(panel.find(".lab-step-legend").text()).toContain("开仓");
+    expect(panel.find(".lab-step-legend").text()).toContain("平仓");
+  });
+});
