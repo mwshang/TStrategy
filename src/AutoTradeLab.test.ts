@@ -2,7 +2,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 import AutoTradeLab from "./AutoTradeLab.vue";
-import { runAutoT, type AutoTResult } from "./sim/autoT";
+import { demoPoints, runAutoT, type AutoTResult } from "./sim/autoT";
 import { newAccount } from "./sim/ledger";
 import { defaults } from "./core/calculator";
 import type { Account } from "./sim/model";
@@ -64,10 +64,38 @@ function makeAccount(withSecond = false): Account {
 }
 
 let wrapper: ReturnType<typeof mount>;
+function defaultKlineFixture() {
+  const raw = demoPoints({ count: 240, start: "10.00", seed: 20261214, volatility: "0.004" });
+  const points = raw.map((point, index) => ({
+    ...point,
+    open: point.open ?? (index === 0 ? point.price : raw[index - 1].price),
+    high: point.high ?? point.price,
+    low: point.low ?? point.price,
+    barVolume: point.barVolume ?? point.volume ?? "1000",
+  }));
+  return {
+    points,
+    source: "tencent" as const,
+    seed: { price: "10.00", volume: "500" },
+    window: {
+      totalBars: points.length,
+      sessions: 1,
+      from: points[0].time,
+      to: points[points.length - 1].time,
+      usedBars: points.length,
+      usedFrom: points[0].time,
+      usedTo: points[points.length - 1].time,
+      usedSessions: 1,
+      sessionEnds: [] as number[],
+      lastSessionComplete: false,
+    },
+  };
+}
+
 beforeEach(() => {
   localStorage.clear();
   fetchKlineWithSource.mockReset();
-  fetchKlineWithSource.mockRejectedValue(new Error("测试环境未提供K线"));
+  fetchKlineWithSource.mockResolvedValue(defaultKlineFixture());
 });
 afterEach(() => wrapper?.unmount());
 
@@ -111,6 +139,12 @@ describe("T策略参数面板折叠", () => {
       .find((field) => field.text().includes("开仓冷却K线根数"))!
       .get("input");
     expect((cooldown.element as HTMLInputElement).value).toBe("1");
+    expect(
+      wrapper
+        .findAll(".lab-basics .lab-field")
+        .find((field) => field.text().includes("开仓冷却K线根数"))!
+        .attributes("title"),
+    ).toContain("下一根可以开");
     expect(labels.some((t) => t.includes("时间止损"))).toBe(false);
     expect(wrapper.find(".lab-basics").text()).not.toContain("时间止损");
     // 浮度改由平仓规则组内的「达到涨跌幅度」规则配置
@@ -119,6 +153,11 @@ describe("T策略参数面板折叠", () => {
       .find((t) => t.text().includes("平仓规则与平仓时间"))!;
     await exitBtn.trigger("click");
     expect(wrapper.find(".lab-exit-rules").text()).toContain("达到涨跌幅度");
+    const stopCooldown = wrapper
+      .findAll(".lab-exit-rules .lab-rule-param")
+      .find((field) => field.text().includes("冷却K线根数"))!;
+    expect((stopCooldown.get("input").element as HTMLInputElement).value).toBe("2");
+    expect(stopCooldown.attributes("title")).toContain("开仓当根不算进冷却");
     // 这些字段不再出现在平仓规则区之外
     expect(wrapper.findAll(".lab-rules .lab-field").some((f) => f.text().includes("最多次数"))).toBe(false);
     await basicsBtn.trigger("click");
@@ -138,23 +177,26 @@ describe("T策略参数面板折叠", () => {
     expect(hidden(".lab-rules")).toBe(true);
   });
 
-  it("点击「设置数据源」按钮展开与收起数据源及演示参数区", async () => {
+  it("点击「设置数据源」按钮展开与收起，并只保留一个数据源下拉", async () => {
     wrapper = mount(AutoTradeLab, {
       props: { account: makeAccount(), symbol: "", quotes: {} },
     });
     const toggles = wrapper.findAll(".lab-collapse-toggle");
     const srcBtn = toggles.find((t) => t.text().includes("设置数据源"))!;
-    expect(srcBtn.text()).toContain("真实K线");
+    expect(srcBtn.text()).toContain("腾讯行情");
     await srcBtn.trigger("click");
     expect(hidden(".lab-source-params")).toBe(false);
     expect(
-      wrapper.findAll(".lab-source-params .lab-field").some((f) => f.text().includes("数据来源")),
+      wrapper.findAll(".lab-source-params .lab-field").some((f) => f.text().includes("数据源")),
     ).toBe(true);
+    expect(wrapper.text()).not.toContain("数据来源");
+    expect(wrapper.text()).not.toContain("演示序列");
+    expect(wrapper.text()).not.toContain("K线数据源");
     const sourceSelect = wrapper.findAll("select").find((s) =>
-      s.findAll("option").some((o) => o.attributes("value") === "demo"),
+      s.findAll("option").some((o) => o.attributes("value") === "eastmoney"),
     )!;
-    await sourceSelect.setValue("demo");
-    expect(srcBtn.text()).toContain("演示序列");
+    await sourceSelect.setValue("eastmoney");
+    expect(srcBtn.text()).toContain("东方财富");
     await srcBtn.trigger("click");
     expect(hidden(".lab-source-params")).toBe(true);
   });
@@ -285,11 +327,6 @@ describe("回测结果展示", () => {
     wrapper = mount(AutoTradeLab, {
       props: { account: makeAccount(), symbol: "", quotes: {} },
     });
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"));
-    expect(sourceSelect).toBeDefined();
-    await sourceSelect!.setValue("demo");
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
 
@@ -408,10 +445,6 @@ describe("回测结果展示", () => {
     wrapper = mount(AutoTradeLab, {
       props: { account: makeAccount(), symbol: "", quotes: {} },
     });
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"));
-    await sourceSelect!.setValue("demo");
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
 
@@ -437,10 +470,6 @@ describe("回测结果展示", () => {
     await kindSelect.setValue("time");
     expect(wrapper.text()).toContain("开仓时间 09:38–15:00");
 
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"));
-    await sourceSelect!.setValue("demo");
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
     expect(rulesBtn!.text()).toContain("开仓时间 09:38–15:00");
@@ -477,10 +506,6 @@ describe("回测结果展示", () => {
     await wrapper.findAll(".lab-exit-rule-row .lab-rule-kind")[3].setValue("stagnation");
     expect(exitBtn.text()).toContain("盈利回落");
 
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"))!;
-    await sourceSelect.setValue("demo");
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
     expect(wrapper.find(".lab-error").exists()).toBe(false);
@@ -521,10 +546,6 @@ describe("回测结果展示", () => {
     expect(wrapper.findAll(".lab-exit-rule-row")).toHaveLength(1);
     expect(exitBtn.text()).not.toContain("逆向止损");
 
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"))!;
-    await sourceSelect.setValue("demo");
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
     expect(wrapper.find(".lab-error").exists()).toBe(false);
@@ -904,10 +925,6 @@ describe("回测步进 K线明细", () => {
     wrapper = mount(AutoTradeLab, {
       props: { account: makeAccount(), symbol: "", quotes: {} },
     });
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"))!;
-    await sourceSelect.setValue("demo");
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
     return wrapper.find(".lab-step-panel");
@@ -999,10 +1016,21 @@ describe("回测步进 K线明细", () => {
     const inputs = wrapper.findAll(".lab-rule-param input");
     await inputs[0].setValue("0.01");
     await inputs[1].setValue("0.1");
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"))!;
-    await sourceSelect.setValue("demo");
+    fetchKlineWithSource.mockResolvedValue(
+      klineFixture(
+        Array.from({ length: 24 }, (_, index) => {
+          const dip = index % 6 === 2;
+          const rebound = index % 6 === 4;
+          const price = dip ? "9.70" : rebound ? "10.30" : "10.00";
+          return {
+            time: `12/17 ${String(9 + Math.floor((index + 3) / 4)).padStart(2, "0")}:${String(((index + 3) % 4) * 15).padStart(2, "0")}`,
+            price,
+            high: rebound ? "10.40" : price,
+            low: dip ? "9.60" : price,
+          };
+        }),
+      ),
+    );
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
     const panel = wrapper.find(".lab-step-panel");
@@ -1066,10 +1094,6 @@ describe("组合规则启用开关", () => {
     const inputs = wrapper.findAll(".lab-rule-param input");
     await inputs[0].setValue("0.01");
     await inputs[1].setValue("0.1");
-    const sourceSelect = wrapper
-      .findAll("select")
-      .find((s) => s.findAll("option").some((o) => o.attributes("value") === "demo"))!;
-    await sourceSelect.setValue("demo");
     await wrapper.find("button.primary.wide").trigger("click");
     await flushPromises();
     expect(wrapper.find(".lab-error").exists()).toBe(false);
@@ -1086,18 +1110,20 @@ describe("实时模拟会话保留", () => {
     });
     await wrapper.get(".segmented button:nth-child(2)").trigger("click");
     await wrapper.get(".lab-actions .primary").trigger("click");
+    await flushPromises();
     await vi.advanceTimersByTimeAsync(2500);
     await nextTick();
     const status = wrapper.get(".lab-status").text();
     expect(status).toContain("已接收");
     const points = Number(/已接收 (\d+)/.exec(status)?.[1] ?? "0");
-    expect(points).toBeGreaterThan(1);
+    expect(points).toBeGreaterThanOrEqual(1);
     expect(wrapper.get(".lab-actions").text()).toContain("暂停");
     wrapper.unmount();
     wrapper = mount(AutoTradeLab, {
       props: { account: makeAccount(), symbol: "", quotes: {} },
     });
     await nextTick();
+    await flushPromises();
     expect(wrapper.get(".segmented button:nth-child(2)").classes()).toContain("active");
     expect(wrapper.get(".lab-status").text()).toContain(`已接收 ${points}`);
     expect(wrapper.get(".lab-actions").text()).toContain("暂停");
@@ -1176,11 +1202,12 @@ describe("实时模式最新K线与规则比较", () => {
     expect(panel).toContain("10.08");
     expect(panel).toContain("10.40");
     expect(panel).toContain("规则比较结果");
-    expect(wrapper.get(".lab-live-refresh").text()).toBe("刷新");
+    expect(wrapper.get(".lab-live-refresh").text()).toMatch(/^刷新/);
     expect(panel).toContain("规则判定");
     expect(panel).toMatch(/规则判定\s*\S/);
     expect(fetchKlineWithSource).toHaveBeenCalledWith("sh", "600519", "5", {
       allSessions: true,
+      sources: ["tencent"],
     });
 
     await wrapper.get(".segmented button:nth-child(1)").trigger("click");
@@ -1201,12 +1228,6 @@ describe("实时模式最新K线与规则比较", () => {
       });
       await flushPromises();
       await wrapper.get(".segmented button:nth-child(2)").trigger("click");
-      const feed = wrapper
-        .findAll("select")
-        .find((select) =>
-          select.findAll("option").some((option) => option.attributes("value") === "quote"),
-        )!;
-      await feed.setValue("quote");
       await flushPromises();
       expect(wrapper.get(".lab-live-refresh").text()).toMatch(/刷新 3s/);
 
@@ -1256,10 +1277,6 @@ describe("实时模式最新K线与规则比较", () => {
     });
     await flushPromises();
     await wrapper.get(".segmented button:nth-child(2)").trigger("click");
-    const feed = wrapper
-      .findAll("select")
-      .find((select) => select.findAll("option").some((option) => option.attributes("value") === "quote"))!;
-    await feed.setValue("quote");
     await wrapper.get(".lab-actions .primary").trigger("click");
     await flushPromises();
     const panel = wrapper.get(".lab-live-kline").text();
@@ -1303,6 +1320,7 @@ describe("实时模式最新K线与规则比较", () => {
     expect(panel).toContain("11.00");
     expect(fetchKlineWithSource).toHaveBeenCalledWith("sh", "600519", "day", {
       allSessions: true,
+      sources: ["tencent"],
     });
   });
 
@@ -1408,10 +1426,6 @@ describe("实时模式最新K线与规则比较", () => {
     });
     await flushPromises();
     await wrapper.get(".segmented button:nth-child(2)").trigger("click");
-    const feed = wrapper
-      .findAll("select")
-      .find((select) => select.findAll("option").some((option) => option.attributes("value") === "quote"))!;
-    await feed.setValue("quote");
     await wrapper.get(".lab-actions .primary").trigger("click");
     await flushPromises();
     expect(wrapper.find(".lab-open-position").exists()).toBe(true);

@@ -32,14 +32,15 @@ import {
   klinePeriodLabel,
   klineSourceLabel,
   KLINE_PERIODS,
+  KLINE_SOURCES,
   fetchKlineWithSource,
   type KlinePeriod,
+  type KlineSource,
   type KlineWindow,
 } from "./kline";
 import {
   runAutoT,
   closeOpenLegAtPrice,
-  demoPoints,
   parseTimeWindows,
   encodeTimeWindows,
   timeWindowLabel,
@@ -81,7 +82,7 @@ const groupRows = computed(() => ruleGroups.value.filter((g) => groupType(g) !==
 const exitGroupRows = computed(() => ruleGroups.value.filter((g) => groupType(g) !== "entry"));
 const period = ref<KlinePeriod>(loadActivePeriod() as KlinePeriod);
 const mode = ref<"backtest" | "live">("backtest");
-const source = ref<"demo" | "kline" | "chart">("kline");
+const source = computed(() => (settings.klineProvider === "chart" ? "chart" : "kline"));
 const running = ref(false);
 const backtesting = ref(false);
 const liveStartedIds = ref<string[]>([]);
@@ -259,6 +260,20 @@ function sanitizeGroupRules(group: RuleGroupConfig) {
 function ruleIsTime(rule: RuleDefConfig): boolean {
   return rule.kind === "time" || rule.kind === "exitTime";
 }
+function ruleThresholdHint(rule: RuleDefConfig): string {
+  if (rule.kind === "change")
+    return "单根涨跌幅阈值，单位%。正T看盘中最低价相对上一收盘的跌幅，反T看最高价涨幅；触及后按触发价开仓。";
+  if (rule.kind === "volume")
+    return "当根成交量相对上一根的倍数。单独使用时还要求当根K线方向正确。";
+  if (rule.kind === "deviation")
+    return "价格偏离均价线的幅度，单位%。正T要求低于均价线，反T要求高于均价线。";
+  if (rule.kind === "move")
+    return "持仓浮盈达到该百分比即止盈。盘中触及目标价按目标价成交；开仓当根也可以止盈。";
+  if (rule.kind === "stop")
+    return "逆向止损浮度，单位%。正T跌破开仓价该比例、反T涨破开仓价该比例时止损。默认 1%。";
+  return "该子规则的判断阈值。";
+}
+
 function ruleParamLabel(rule: RuleDefConfig): string {
   if (rule.kind === "volume") return "倍数";
   if (rule.kind === "streak") return "幅度 %";
@@ -293,7 +308,7 @@ function ruleShortName(rule: RuleDefConfig, context: "entry" | "exit" = "entry")
     case "move":
       return `达到涨跌幅度${rule.threshold ?? ""}%`;
     case "stop":
-      return `达到逆向止损${rule.threshold ?? ""}%`;
+      return `达到逆向止损${rule.threshold ?? ""}%/${rule.cooldownBars ?? 2}根冷却`;
     default:
       return `${ruleShortLabels[rule.kind]}${rule.threshold ?? ""}`;
   }
@@ -387,9 +402,26 @@ const directionLabel = computed(() =>
 const basicsSummary = computed(
   () => `${klinePeriodLabel(period.value)} · ${directionLabel.value} · 每次T ${settings.quantity} 股`,
 );
-const sourceLabel = computed(() =>
-  source.value === "demo" ? "演示序列" : source.value === "chart" ? "当日分时" : "真实K线",
-);
+const sourceLabel = computed(() => {
+  if (settings.klineProvider === "chart") return "当日分时";
+  return klineSourceLabel(
+    settings.klineProvider === "eastmoney" ||
+      settings.klineProvider === "sina" ||
+      settings.klineProvider === "tencent"
+      ? settings.klineProvider
+      : "tencent",
+  );
+});
+
+function klineFetchOptions() {
+  const provider =
+    settings.klineProvider === "eastmoney" ||
+    settings.klineProvider === "sina" ||
+    settings.klineProvider === "tencent"
+      ? settings.klineProvider
+      : "tencent";
+  return { allSessions: true as const, sources: [provider] as KlineSource[] };
+}
 
 // 启动时按「当前证券 + 当前周期」载入专属参数；没有则用全局值作种子。
 const initialScopeParams = loadScopeParams(settings.securityId, period.value, "backtest");
@@ -433,7 +465,7 @@ function newRule(kind: RuleKindConfig = "change"): RuleDefConfig {
   if (kind === "deadline") return { kind, deadline: "14:45" };
   if (kind === "streak") return { kind, threshold: "5", bars: 3, period: period.value };
   if (kind === "move") return { kind, threshold: effectiveMovePercent.value };
-  if (kind === "stop") return { kind, threshold: settings.stopPercent || "1" };
+  if (kind === "stop") return { kind, threshold: settings.stopPercent || "1", cooldownBars: 2 };
   if (kind === "hold") return { kind, bars: Number(settings.maxHoldBars) || 4 };
   if (kind === "holdDays") return { kind, bars: 5 };
   if (kind === "stagnation")
@@ -484,10 +516,12 @@ function setRuleBars(rule: RuleDefConfig, value: string) {
 }
 function setRuleNumber(
   rule: RuleDefConfig,
-  field: "threshold" | "startBar" | "bars",
+  field: "threshold" | "startBar" | "bars" | "cooldownBars",
   value: string,
 ) {
   if (field === "threshold") rule.threshold = value;
+  else if (field === "cooldownBars")
+    rule.cooldownBars = Math.min(16, Math.max(0, Number(value) || 2));
   else if (field === "startBar") rule.startBar = Number(value) || 1;
   else if (rule.kind === "streak") setRuleBars(rule, value);
   else if (rule.kind === "holdDays")
@@ -714,7 +748,7 @@ function useQuotePrice() {
 
 async function fetchChartPoints(): Promise<PricePoint[]> {
   if (!selected.value) throw new Error("请先选择证券");
-  if (!isTauri()) throw new Error("当日分时需桌面版行情，请改用真实K线或演示序列");
+  if (!isTauri()) throw new Error("当日分时需桌面版行情，请改选东方财富、新浪或腾讯K线");
   const data = await invoke<ChartData>("fetch_chart", {
     market: selected.value.market,
     code: selected.value.code,
@@ -733,40 +767,6 @@ async function fetchChartPoints(): Promise<PricePoint[]> {
     }));
 }
 
-function fetchDemoPoints(): PricePoint[] {
-  const option = KLINE_PERIODS.find((p) => p.value === period.value);
-  const perDay = option?.barsPerDay ?? 48;
-  const requested = Number(settings.demoCount) || 240;
-  // demoPoints is capped at 240 minutes; derive a period-scaled count.
-  const count = period.value === "day" ? Math.min(requested, 60) : Math.min(requested, 240);
-  const base = demoPoints({
-    count,
-    start: settings.startPrice,
-    seed: Number(settings.seed) || 20261214,
-    volatility: settings.volatility,
-  });
-  if (period.value === "1" || period.value === "day") return base;
-  // Aggregate consecutive minute bars into OHLC-style period bars by close.
-  const step = Math.max(1, Math.round(240 / perDay));
-  const aggregate: PricePoint[] = [];
-  for (let i = 0; i < base.length; i += step) {
-    const slice = base.slice(i, i + step);
-    const last = slice[slice.length - 1];
-    const volume = slice.reduce((sum, p) => sum + Number(p.volume ?? 0), 0);
-    const amount = slice.reduce((sum, p) => sum + Number(p.amount ?? 0), 0);
-    const prices = slice.map((p) => Number(p.price));
-    aggregate.push({
-      time: last.time,
-      price: last.price,
-      high: Decimal.max(...prices).toFixed(2),
-      low: Decimal.min(...prices).toFixed(2),
-      volume: String(volume),
-      amount: amount ? amount.toFixed(2) : undefined,
-    });
-  }
-  return aggregate;
-}
-
 async function resolvePoints(): Promise<{
   points: PricePoint[];
   label: string;
@@ -776,11 +776,9 @@ async function resolvePoints(): Promise<{
   seed.value = undefined;
   dataWindow.value = null;
   sessionEnds.value = [];
-  if (source.value === "demo")
-    return { points: fetchDemoPoints(), label: `演示序列 · ${klinePeriodLabel(period.value)}聚合（非真实行情）`, sessionEnds: [] };
   if (source.value === "chart") {
     if (period.value !== "1")
-      throw new Error("当日分时仅对应1分钟周期；请切换为真实K线或把周期设为1分钟");
+      throw new Error("当日分时仅对应1分钟周期；请把周期设为1分钟，或改选K线数据源");
     return { points: await fetchChartPoints(), label: "当日真实分时 1分钟", sessionEnds: [] };
   }
   if (!selected.value) throw new Error("请先选择证券");
@@ -789,7 +787,7 @@ async function resolvePoints(): Promise<{
       selected.value.market,
       selected.value.code,
       period.value,
-      { allSessions: true },
+      klineFetchOptions(),
     );
     seed.value = barSeed;
     dataWindow.value = window;
@@ -802,7 +800,7 @@ async function resolvePoints(): Promise<{
     };
   } catch (e) {
     throw new Error(
-      `${klinePeriodLabel(period.value)}K线获取失败：${e instanceof Error ? e.message : String(e)}；可改用演示序列`,
+      `${klinePeriodLabel(period.value)}K线获取失败：${e instanceof Error ? e.message : String(e)}；可改选其他数据源后重试`,
     );
   }
 }
@@ -859,7 +857,7 @@ async function fetchStreakSeries(mainPoints: PricePoint[]): Promise<Record<strin
         selected.value.market,
         selected.value.code,
         p as KlinePeriod,
-        { allSessions: true },
+        klineFetchOptions(),
       );
       series[p] = fetched.points;
     } catch (e) {
@@ -913,7 +911,7 @@ const livePoints = ref<PricePoint[]>([]);
 const liveResult = ref<AutoTResult | null>(null);
 let liveTimer: ReturnType<typeof setInterval> | undefined;
 let liveCursor = 0;
-const liveFeed = ref<"quote" | "replay">("replay");
+const liveFeed = ref<"quote" | "replay">("quote");
 const LIVE_KEY = "t-calculator.autotrade.live.v1";
 let restoringLive = false;
 
@@ -1252,7 +1250,7 @@ function restoreLiveSession() {
   running.value = false;
   const saved = readLiveMap()[liveScopeKey()];
   const points = validLivePoints(saved?.points).filter((point) => point.barVolume || point.volume);
-  liveFeed.value = saved?.feed === "quote" ? "quote" : "replay";
+  liveFeed.value = "quote";
   liveCursor = Number.isFinite(saved?.cursor) ? Number(saved?.cursor) : 0;
   liveSeed.value =
     saved?.seed && typeof saved.seed.price === "string" ? saved.seed : undefined;
@@ -1275,25 +1273,7 @@ function parkLiveSession() {
 
 function stepLive() {
   if (!config.value) return;
-  if (liveFeed.value !== "replay") {
-    void refreshLiveKline(true);
-    return;
-  }
-  const demo = fetchDemoPoints();
-  if (!demo.length) return;
-  const index = liveCursor % demo.length;
-  const next = demo[index];
-  const prev = index > 0 ? demo[index - 1] : undefined;
-  liveCursor++;
-  if (!livePoints.value.length)
-    liveSeed.value = prev
-      ? { price: prev.price, volume: liveBarVolume(prev, index > 1 ? demo[index - 2] : undefined) }
-      : undefined;
-  livePoints.value.push(normalizeLiveBar(next, prev));
-  if (livePoints.value.length > 240) livePoints.value.shift();
-  recomputeLiveResult();
-  status.value = `实时模式 · 已接收 ${livePoints.value.length} 根K线`;
-  persistLiveSession();
+  void refreshLiveKline(true);
 }
 
 async function startLive() {
@@ -1302,24 +1282,7 @@ async function startLive() {
     error.value = "请先选择证券并确认费率";
     return;
   }
-  if (liveFeed.value === "replay") {
-    if (!livePoints.value.length) {
-      liveCursor = 0;
-      stepLive();
-    }
-    if (error.value) {
-      running.value = false;
-      persistLiveSession();
-      return;
-    }
   running.value = true;
-  status.value = "实时模式运行中";
-  stopLiveTimer();
-  stopLiveKlineTimer();
-  liveTimer = setInterval(() => stepLive(), 1000);
-    persistLiveSession();
-    return;
-  }
   await refreshLiveKline(true);
   const latest = livePoints.value[livePoints.value.length - 1];
   if (error.value || !latest || !liveBarVolume(latest)) {
@@ -1575,9 +1538,7 @@ async function fetchLiveStreakSeries(
   for (const p of needed) {
     if (p === period.value) continue;
     try {
-      const fetched = await fetchKlineWithSource(market, code, p as KlinePeriod, {
-        allSessions: true,
-      });
+      const fetched = await fetchKlineWithSource(market, code, p as KlinePeriod, klineFetchOptions());
       series[p] = fetched.points;
     } catch {
       missing.push(klinePeriodLabel(p as KlinePeriod));
@@ -1638,7 +1599,7 @@ async function refreshLiveKline(applyLive = false) {
       selected.value.market,
       selected.value.code,
       period.value,
-      { allSessions: true },
+      klineFetchOptions(),
     );
     if (seq !== liveKlineSeq || mode.value !== "live" || liveScopeKey() !== scope) return;
     const streakSeries = await fetchLiveStreakSeries(
@@ -1871,7 +1832,7 @@ const RULE_EXPLAIN: Record<RuleKindConfig, string> = {
   streak: "连续N根同向涨跌且幅度达标。前面各根看收盘价，当前这根看盘中最高/最低价；连跌触发正T、连涨触发反T，可指定K线周期。",
   deadline: "开仓后到达该时刻，若平仓规则未命中则按当根收盘价平仓（不是开仓信号）。",
   move: "持仓浮盈达到单股浮度阈值；盘中触及目标价即按目标价成交，不用收盘价。开仓当根也可以止盈平仓。",
-  stop: "持仓浮亏达到逆向止损阈值即平仓，优先于盈利条件。开仓当根不执行止损。",
+  stop: "持仓浮亏达到逆向止损阈值即平仓，优先于盈利条件。冷却按开仓之后的K线根数计算，开仓当根不算。默认 2：开仓当根和下一根都不止损。",
   exitTime: "进入平仓时间窗口后按当根收盘价平仓。",
   stagnation: "出现过更有利价格后，连续N根K线未达浮度即平仓。",
   hold: "持仓达到设定根数后按收盘价时间止损。",
@@ -2153,7 +2114,7 @@ const stepChart = computed(() => {
       <aside class="lab-panel lab-config">
         <div class="section-heading"><h3>策略参数</h3></div>
 
-        <label class="lab-field">
+        <label class="lab-field" title="选择当前做T的证券。策略参数按「证券 + K线周期」分别保存，换证券或周期不会互相覆盖。">
           <span>证券（每证券 + 每周期独立参数）</span>
           <div class="lab-security-pick">
             <select
@@ -2184,7 +2145,7 @@ const stepChart = computed(() => {
           <span class="lab-collapse-tag">{{ basicsSummary }}</span>
         </button>
         <div v-show="showBasics" class="lab-basics">
-          <label class="lab-field">
+          <label class="lab-field" title="回测和规则判断使用的K线周期。不同周期参数独立，15分钟不会套用5分钟的参数。切换时自动保存旧周期并载入新周期。">
             <span>K线周期（切换时自动保存/载入专属参数）</span>
             <select :value="period" @change="onPeriodChange(($event.target as HTMLSelectElement).value as KlinePeriod)">
               <option v-for="p in KLINE_PERIODS" :key="p.value" :value="p.value">
@@ -2199,26 +2160,26 @@ const stepChart = computed(() => {
           </div>
 
           <div class="lab-field-row">
-            <label class="lab-field">
+            <label class="lab-field" title="始终保留、不参与做T的股数。正T买入和反T卖出都不会动用这部分仓位。">
               <span>底仓数量（不做T）</span>
               <input v-model="settings.baseQuantity" inputmode="numeric" />
             </label>
-            <label class="lab-field">
+            <label class="lab-field" title="可以用来做T的股数。正T先买后卖会占用可卖数量，T+1 下当日买进的部分次日才恢复。">
               <span>可做T数量</span>
               <input v-model="settings.tradableQuantity" inputmode="numeric" />
             </label>
           </div>
-          <label class="lab-field">
+          <label class="lab-field" title="每一笔开仓使用的股数，不能超过可做T数量。数量越大，同样涨跌幅下的盈亏越大。">
             <span>每次T数量（不超过可做T数量）</span>
             <input v-model="settings.quantity" inputmode="numeric" />
           </label>
 
-          <label class="lab-field">
+          <label class="lab-field" title="正T买入需要足够现金支付成交额和费用。现金不足时该笔正T不会开仓。">
             <span>可用现金（元）</span>
             <input v-model="settings.cash" inputmode="decimal" />
           </label>
 
-          <label class="lab-field">
+          <label class="lab-field" title="双向：下跌开正T、上涨开反T。仅正T只做先买后卖，仅反T只做先卖后买。">
             <span>做T方向</span>
             <select v-model="settings.direction">
               <option value="both">双向（正T + 反T）</option>
@@ -2227,11 +2188,11 @@ const stepChart = computed(() => {
             </select>
           </label>
 
-          <label class="lab-field">
+          <label class="lab-field" title="本次回测或实时会话最多完成的开仓次数。填 0 表示不限制。">
             <span>最多次数（0不限）</span>
             <input v-model="settings.maxCycles" inputmode="numeric" />
           </label>
-          <label class="lab-field">
+          <label class="lab-field" title="一笔开仓后，至少再过这么多根K线才允许下一次开仓。默认 1：开仓当根不再开新仓，下一根可以开。">
             <span>开仓冷却K线根数</span>
             <input v-model="settings.openCooldownBars" inputmode="numeric" />
           </label>
@@ -2343,32 +2304,46 @@ const stepChart = computed(() => {
                     <label
                       v-if="rule.kind === 'change' || rule.kind === 'deviation' || rule.kind === 'volume' || rule.kind === 'move' || rule.kind === 'stop'"
                       class="lab-field lab-field-inline lab-rule-param"
+                      :title="ruleThresholdHint(rule)"
                     >
                       <span>{{ ruleParamLabel(rule) }}</span>
                       <input v-model="rule.threshold" inputmode="decimal" :style="{ width: paramInputWidth(rule.threshold) }" />
                     </label>
-                    <label v-if="rule.kind === 'hold'" class="lab-field lab-field-inline lab-rule-param">
+                    <label
+                      v-if="rule.kind === 'stop'"
+                      class="lab-field lab-field-inline lab-rule-param"
+                      title="开仓之后再过这么多根K线才允许逆向止损。开仓当根不算进冷却。默认 2：15分钟周期下 09:45 开仓，最早 10:15 才可止损。"
+                    >
+                      <span>冷却K线根数</span>
+                      <input
+                        :value="rule.cooldownBars ?? 2"
+                        inputmode="numeric"
+                        :style="{ width: paramInputWidth(rule.cooldownBars ?? 2) }"
+                        @input="setRuleNumber(rule, 'cooldownBars', ($event.target as HTMLInputElement).value)"
+                      />
+                    </label>
+                    <label v-if="rule.kind === 'hold'" class="lab-field lab-field-inline lab-rule-param" title="持仓达到这么多根K线后，按当根收盘价时间止损。">
                       <span>根数</span>
                       <input :value="rule.bars ?? 4" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 4) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                     </label>
-                    <label v-if="rule.kind === 'holdDays'" class="lab-field lab-field-inline lab-rule-param">
+                    <label v-if="rule.kind === 'holdDays'" class="lab-field lab-field-inline lab-rule-param" title="持仓满这么多个自然日后平仓，可跨夜。启用后交易日收盘不再强制平仓。">
                       <span>{{ ruleParamLabel(rule) }}</span>
                       <input :value="rule.bars ?? 5" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 5) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                     </label>
-                    <label v-if="rule.kind === 'deadline'" class="lab-field lab-field-inline lab-rule-param">
+                    <label v-if="rule.kind === 'deadline'" class="lab-field lab-field-inline lab-rule-param" title="开仓后到达该时刻，若平仓规则都未命中，按当根收盘价平仓。默认 14:45。">
                       <span>截止</span>
                       <input v-model="rule.deadline" inputmode="text" placeholder="14:45" :style="{ width: paramInputWidth(rule.deadline || '14:45') }" />
                     </label>
                     <template v-if="rule.kind === 'streak'">
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="连续涨跌的累计幅度阈值，单位%。">
                         <span>幅度 %</span>
                         <input v-model="rule.threshold" inputmode="decimal" :style="{ width: paramInputWidth(rule.threshold) }" />
                       </label>
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="需要连续同向的K线根数。连跌触发正T，连涨触发反T，不跨交易日。">
                         <span>连续根数</span>
                         <input :value="rule.bars ?? 3" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 3) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                       </label>
-                      <label class="lab-field lab-field-inline lab-rule-param lab-rule-period-field">
+                      <label class="lab-field lab-field-inline lab-rule-param lab-rule-period-field" title="连续涨跌单独使用的K线周期。和主周期不同时，按该周期已经收盘的K线对齐，不用未走完的K线。">
                         <span>周期</span>
                         <select
                           class="lab-rule-period"
@@ -2381,11 +2356,11 @@ const stepChart = computed(() => {
                       </label>
                     </template>
                     <template v-if="rule.kind === 'stagnation'">
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="开仓后从第几根K线开始统计盈利回落。">
                         <span>从第N根</span>
                         <input :value="rule.startBar ?? 1" inputmode="numeric" :style="{ width: paramInputWidth(rule.startBar ?? 1) }" @input="setRuleNumber(rule, 'startBar', ($event.target as HTMLInputElement).value)" />
                       </label>
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="出现过更有利价格后，连续这么多根都没有达到止盈浮度，就平仓。">
                         <span>连续X根</span>
                         <input :value="rule.bars ?? 3" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 3) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                       </label>
@@ -2397,10 +2372,10 @@ const stepChart = computed(() => {
                   在指定K线周期上连续 X 根同向且累计幅度达标：连涨触发反T（先卖后买），连跌触发正T（先买后卖）；不跨交易日。主周期不同时按已收盘的该周期K线对齐。默认 5% / 3 根。
                 </small>
                 <div v-if="ruleIsTime(rule)" class="lab-rule-windows">
-                  <div v-for="(w, wi) in ruleWindowRows(rule)" :key="`g${gi}r${ri}w${wi}`" class="lab-window-row">
-                    <input :value="w.from" inputmode="text" placeholder="09:38" @input="setRuleWindow(rule, wi, 'from', ($event.target as HTMLInputElement).value)" />
+                  <div v-for="(w, wi) in ruleWindowRows(rule)" :key="`g${gi}r${ri}w${wi}`" class="lab-window-row" title="允许开仓的起止时间，含两端。结束填 - 表示到当日收盘。">
+                    <input :value="w.from" inputmode="text" placeholder="09:38" title="开仓窗口开始时间，格式 HH:MM" @input="setRuleWindow(rule, wi, 'from', ($event.target as HTMLInputElement).value)" />
                     <span>→</span>
-                    <input :value="w.to" inputmode="text" placeholder="15:00 或 -" @input="setRuleWindow(rule, wi, 'to', ($event.target as HTMLInputElement).value)" />
+                    <input :value="w.to" inputmode="text" placeholder="15:00 或 -" title="开仓窗口结束时间；填 - 表示到收盘" @input="setRuleWindow(rule, wi, 'to', ($event.target as HTMLInputElement).value)" />
                     <button @click="removeRuleWindow(rule, wi)">删除</button>
                   </div>
                   <div class="lab-rule-actions">
@@ -2417,11 +2392,11 @@ const stepChart = computed(() => {
               每条组合规则从上到下设置适用类型（开仓 / 平仓 / 两者都适用）、子规则关系（且/或）与子规则；勾选「启用」后才会执行该组合，未勾选的组合保留配置但不参与开仓或平仓。子规则按适用类型筛选：开仓只能选通用规则，平仓可选通用或仅平仓规则，两者都适用只能选通用规则。「截止时间平仓」专用于开仓侧，到达设定时刻后若平仓规则未命中则按收盘价平仓（默认 14:45）。组合规则之间为「或」，任一命中即开仓；尾盘禁开仍为全局硬条件。规则按「证券 + K线周期」独立保存。
             </p>
           </div>
-          <label class="lab-check" @click="onRuleLabelClick">
+          <label class="lab-check" title="勾选后，每个交易日收盘前 N 根K线不再开新仓，避免刚开仓就被收盘强平。" @click="onRuleLabelClick">
             <input type="checkbox" v-model="settings.ruleLate" true-value="1" false-value="0" @click="onRuleInputClick" />
             <span>尾盘禁开：收盘前 N 根K线不再开新仓（避免收盘强平随机决定盈亏）</span>
           </label>
-          <label class="lab-field lab-field-inline">
+          <label class="lab-field lab-field-inline" title="收盘前禁止开仓的K线根数。只在勾选尾盘禁开时生效；实时模式不启用尾盘禁开。">
             <span>收盘前 N 根</span>
             <input v-model="settings.lateBars" inputmode="numeric" :disabled="settings.ruleLate !== '1'" />
           </label>
@@ -2533,32 +2508,46 @@ const stepChart = computed(() => {
                     <label
                       v-if="rule.kind === 'change' || rule.kind === 'deviation' || rule.kind === 'volume' || rule.kind === 'move' || rule.kind === 'stop'"
                       class="lab-field lab-field-inline lab-rule-param"
+                      :title="ruleThresholdHint(rule)"
                     >
                       <span>{{ ruleParamLabel(rule) }}</span>
                       <input v-model="rule.threshold" inputmode="decimal" :style="{ width: paramInputWidth(rule.threshold) }" />
                     </label>
-                    <label v-if="rule.kind === 'hold'" class="lab-field lab-field-inline lab-rule-param">
+                    <label
+                      v-if="rule.kind === 'stop'"
+                      class="lab-field lab-field-inline lab-rule-param"
+                      title="开仓之后再过这么多根K线才允许逆向止损。开仓当根不算进冷却。默认 2：15分钟周期下 09:45 开仓，最早 10:15 才可止损。"
+                    >
+                      <span>冷却K线根数</span>
+                      <input
+                        :value="rule.cooldownBars ?? 2"
+                        inputmode="numeric"
+                        :style="{ width: paramInputWidth(rule.cooldownBars ?? 2) }"
+                        @input="setRuleNumber(rule, 'cooldownBars', ($event.target as HTMLInputElement).value)"
+                      />
+                    </label>
+                    <label v-if="rule.kind === 'hold'" class="lab-field lab-field-inline lab-rule-param" title="持仓达到这么多根K线后，按当根收盘价时间止损。">
                       <span>根数</span>
                       <input :value="rule.bars ?? 4" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 4) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                     </label>
-                    <label v-if="rule.kind === 'holdDays'" class="lab-field lab-field-inline lab-rule-param">
+                    <label v-if="rule.kind === 'holdDays'" class="lab-field lab-field-inline lab-rule-param" title="持仓满这么多个自然日后平仓，可跨夜。启用后交易日收盘不再强制平仓。">
                       <span>{{ ruleParamLabel(rule) }}</span>
                       <input :value="rule.bars ?? 5" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 5) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                     </label>
-                    <label v-if="rule.kind === 'deadline'" class="lab-field lab-field-inline lab-rule-param">
+                    <label v-if="rule.kind === 'deadline'" class="lab-field lab-field-inline lab-rule-param" title="开仓后到达该时刻，若平仓规则都未命中，按当根收盘价平仓。默认 14:45。">
                       <span>截止</span>
                       <input v-model="rule.deadline" inputmode="text" placeholder="14:45" :style="{ width: paramInputWidth(rule.deadline || '14:45') }" />
                     </label>
                     <template v-if="rule.kind === 'streak'">
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="连续涨跌的累计幅度阈值，单位%。">
                         <span>幅度 %</span>
                         <input v-model="rule.threshold" inputmode="decimal" :style="{ width: paramInputWidth(rule.threshold) }" />
                       </label>
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="需要连续同向的K线根数。连跌触发正T，连涨触发反T，不跨交易日。">
                         <span>连续根数</span>
                         <input :value="rule.bars ?? 3" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 3) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                       </label>
-                      <label class="lab-field lab-field-inline lab-rule-param lab-rule-period-field">
+                      <label class="lab-field lab-field-inline lab-rule-param lab-rule-period-field" title="连续涨跌单独使用的K线周期。和主周期不同时，按该周期已经收盘的K线对齐，不用未走完的K线。">
                         <span>周期</span>
                         <select
                           class="lab-rule-period"
@@ -2571,11 +2560,11 @@ const stepChart = computed(() => {
                       </label>
                     </template>
                     <template v-if="rule.kind === 'stagnation'">
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="开仓后从第几根K线开始统计盈利回落。">
                         <span>从第N根</span>
                         <input :value="rule.startBar ?? 1" inputmode="numeric" :style="{ width: paramInputWidth(rule.startBar ?? 1) }" @input="setRuleNumber(rule, 'startBar', ($event.target as HTMLInputElement).value)" />
                       </label>
-                      <label class="lab-field lab-field-inline lab-rule-param">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="出现过更有利价格后，连续这么多根都没有达到止盈浮度，就平仓。">
                         <span>连续X根</span>
                         <input :value="rule.bars ?? 3" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 3) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
                       </label>
@@ -2587,10 +2576,10 @@ const stepChart = computed(() => {
                   在指定K线周期上连续 X 根同向且累计幅度达标：连涨触发反T（先卖后买），连跌触发正T（先买后卖）；不跨交易日。主周期不同时按已收盘的该周期K线对齐。默认 5% / 3 根。
                 </small>
                 <div v-if="ruleIsTime(rule)" class="lab-rule-windows">
-                  <div v-for="(w, wi) in ruleWindowRows(rule)" :key="`xg${gi}r${ri}w${wi}`" class="lab-window-row">
-                    <input :value="w.from" inputmode="text" placeholder="14:45" @input="setRuleWindow(rule, wi, 'from', ($event.target as HTMLInputElement).value)" />
+                  <div v-for="(w, wi) in ruleWindowRows(rule)" :key="`xg${gi}r${ri}w${wi}`" class="lab-window-row" title="进入该时间窗口后按当根收盘价平仓。结束填 - 表示到当日收盘。">
+                    <input :value="w.from" inputmode="text" placeholder="14:45" title="平仓窗口开始时间，格式 HH:MM" @input="setRuleWindow(rule, wi, 'from', ($event.target as HTMLInputElement).value)" />
                     <span>→</span>
-                    <input :value="w.to" inputmode="text" placeholder="15:00 或 -" @input="setRuleWindow(rule, wi, 'to', ($event.target as HTMLInputElement).value)" />
+                    <input :value="w.to" inputmode="text" placeholder="15:00 或 -" title="平仓窗口结束时间；填 - 表示到收盘" @input="setRuleWindow(rule, wi, 'to', ($event.target as HTMLInputElement).value)" />
                     <button @click="removeRuleWindow(rule, wi)">删除</button>
                   </div>
                   <div class="lab-rule-actions">
@@ -2642,34 +2631,22 @@ const stepChart = computed(() => {
             <span class="lab-collapse-tag">{{ sourceLabel }}</span>
           </button>
           <div v-show="showDemoParams" class="lab-source-params">
-            <label class="lab-field">
-              <span>数据来源</span>
-              <select v-model="source">
-                <option value="kline">真实K线（多源自动回退）</option>
+            <label class="lab-field" title="回测和实时模式只使用这里选中的一个数据源。1分钟请用新浪或腾讯，日线请用东方财富或腾讯。失败时换一家再试。">
+              <span>数据源</span>
+              <select v-model="settings.klineProvider">
+                <option
+                  v-for="item in KLINE_SOURCES"
+                  :key="item.value"
+                  :value="item.value"
+                >
+                  {{ item.label }}
+                </option>
                 <option value="chart">当日分时（仅1分钟，需桌面版）</option>
-                <option value="demo">演示序列（可复现，非真实行情）</option>
               </select>
             </label>
-            <div class="lab-field-row">
-              <label class="lab-field">
-                <span>采样点数</span>
-                <input v-model="settings.demoCount" inputmode="numeric" />
-              </label>
-              <label class="lab-field">
-                <span>起始价</span>
-                <input v-model="settings.startPrice" inputmode="decimal" />
-              </label>
-            </div>
-            <div class="lab-field-row">
-              <label class="lab-field">
-                <span>波动率</span>
-                <input v-model="settings.volatility" inputmode="decimal" />
-              </label>
-              <label class="lab-field">
-                <span>随机种子</span>
-                <input v-model="settings.seed" inputmode="numeric" />
-              </label>
-            </div>
+            <p class="lab-hint">
+              回测和实时模式都只使用当前选中的这一个数据源。15分钟K线三家都支持；1分钟请用新浪或腾讯，日线请用东方财富或腾讯。某一家暂时失败时，换一个数据源即可。
+            </p>
           </div>
           <button class="primary wide" :disabled="backtesting" @click="runBacktest">
             {{ backtesting ? "回测中…" : "运行回测" }}
@@ -2677,13 +2654,7 @@ const stepChart = computed(() => {
         </template>
 
         <template v-else>
-          <label class="lab-field">
-            <span>报价来源</span>
-            <select v-model="liveFeed">
-              <option value="replay">演示报价（每秒一点，便于观察）</option>
-              <option value="quote">实时行情（桌面版，每3秒）</option>
-            </select>
-          </label>
+          <p class="lab-hint">实时模式按所选数据源读取最新K线，交易时段每3秒刷新。</p>
           <div class="lab-actions">
             <button v-if="!running" class="primary" @click="startLive">启动</button>
             <button v-else @click="stopLive">暂停</button>

@@ -45,6 +45,8 @@ export interface AutoTradeSettings {
   startPrice: string;
   volatility: string;
   seed: string;
+  /** 回测/实时K线数据源：eastmoney / sina / tencent / chart。 */
+  klineProvider: string;
 }
 
 export type RuleScopeConfig = "entry" | "exit" | "both";
@@ -88,6 +90,8 @@ export interface RuleDefConfig {
   period?: string;
   /** First bar after opening at which stagnation starts counting. */
   startBar?: number;
+  /** Stop rule: bars after open before adverse stop may trigger (default 1). */
+  cooldownBars?: number;
   /** "HH:MM" force-close deadline for the entry-side deadline rule. */
   deadline?: string;
 }
@@ -142,7 +146,12 @@ function encodeRuleDef(rule: RuleDefConfig): Record<string, unknown> {
                 bars: rule.bars ?? 3,
                 ...(rule.period ? { period: rule.period } : {}),
               }
-            : { threshold: rule.threshold ?? "" }),
+            : rule.kind === "stop"
+              ? {
+                  threshold: rule.threshold ?? "1",
+                  cooldownBars: rule.cooldownBars ?? 2,
+                }
+              : { threshold: rule.threshold ?? "" }),
   };
 }
 
@@ -233,6 +242,10 @@ function parseRuleDef(raw: unknown): RuleDefConfig | null {
     parsed.bars = Number(rule.bars) || 4;
   } else if (kind === "holdDays") {
     parsed.bars = Number(rule.bars) || 5;
+  } else if (kind === "stop") {
+    parsed.threshold = String(rule.threshold ?? "1");
+    const cd = Number(rule.cooldownBars);
+    parsed.cooldownBars = Number.isInteger(cd) && cd >= 0 && cd <= 16 ? cd : 2;
   } else {
     parsed.threshold = String(rule.threshold ?? "");
   }
@@ -309,7 +322,7 @@ export function defaultExitGroups(): ExitGroupConfig[] {
       logic: "or",
       rules: [
         { kind: "move", threshold: "1.5" },
-        { kind: "stop", threshold: "1" },
+        { kind: "stop", threshold: "1", cooldownBars: 2 },
       ],
     },
   ];
@@ -388,10 +401,73 @@ export function autoTradeDefaults(firstId = "sh510300"): AutoTradeSettings {
     startPrice: "10.00",
     volatility: "0.004",
     seed: "20261214",
+    klineProvider: "tencent",
   };
 }
 
+const STOP_COOLDOWN_DEFAULT_KEY = "t-calculator.autotrade.stop-cooldown-default.v2";
+
+function rewriteGroupCooldown(text: string, parse: (value: string) => RuleGroupConfig[], encode: (groups: RuleGroupConfig[]) => string): string {
+  const groups = parse(text);
+  let dirty = false;
+  for (const group of groups) {
+    for (const rule of group.rules) {
+      if (rule.kind !== "stop") continue;
+      if (rule.cooldownBars == null || rule.cooldownBars === 1) {
+        rule.cooldownBars = 2;
+        dirty = true;
+      }
+    }
+  }
+  return dirty ? encode(groups) : text;
+}
+
+/** 上一版逆向止损冷却默认 1 根；首次读取时升为 2，之后保留用户自己改过的值。 */
+export function migrateStopCooldownDefault(): void {
+  try {
+    if (localStorage.getItem(STOP_COOLDOWN_DEFAULT_KEY) === "1") return;
+    const raw = localStorage.getItem(KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed.exitRuleGroups === "string")
+        parsed.exitRuleGroups = rewriteGroupCooldown(
+          parsed.exitRuleGroups,
+          (value) => parseExitGroups(value),
+          encodeExitGroups,
+        );
+      if (typeof parsed.ruleGroups === "string")
+        parsed.ruleGroups = rewriteGroupCooldown(parsed.ruleGroups, parseRuleGroups, encodeRuleGroups);
+      localStorage.setItem(KEY, JSON.stringify(parsed));
+    }
+    for (const mapKey of [SCOPES_KEY, LIVE_SCOPES_KEY]) {
+      const mapRaw = localStorage.getItem(mapKey);
+      if (!mapRaw) continue;
+      const map = JSON.parse(mapRaw) as Record<string, Record<string, unknown>>;
+      for (const params of Object.values(map)) {
+        if (!params || typeof params !== "object") continue;
+        if (typeof params.exitRuleGroups === "string")
+          params.exitRuleGroups = rewriteGroupCooldown(
+            params.exitRuleGroups,
+            (value) => parseExitGroups(value),
+            encodeExitGroups,
+          );
+        if (typeof params.ruleGroups === "string")
+          params.ruleGroups = rewriteGroupCooldown(
+            params.ruleGroups,
+            parseRuleGroups,
+            encodeRuleGroups,
+          );
+      }
+      localStorage.setItem(mapKey, JSON.stringify(map));
+    }
+    localStorage.setItem(STOP_COOLDOWN_DEFAULT_KEY, "1");
+  } catch {
+    /* 存储不可用时沿用已解析的默认值。 */
+  }
+}
+
 export function loadAutoTradeSettings(): AutoTradeSettings {
+  migrateStopCooldownDefault();
   const defaults = autoTradeDefaults();
   try {
     const raw = localStorage.getItem(KEY);
@@ -412,6 +488,9 @@ export function loadAutoTradeSettings(): AutoTradeSettings {
     if (typeof parsed.ruleGroups === "string")
       next.ruleGroups = encodeRuleGroups(parseRuleGroups(parsed.ruleGroups, next));
     next.exitRuleGroups = encodeExitGroups(parseExitGroups(next.exitRuleGroups, next));
+    if (next.klineProvider === "auto") next.klineProvider = defaults.klineProvider;
+    if (!["eastmoney", "sina", "tencent", "chart"].includes(next.klineProvider))
+      next.klineProvider = defaults.klineProvider;
     if (["both", "forward", "reverse"].includes(next.direction))
       return next as unknown as AutoTradeSettings;
     return defaults;
@@ -568,6 +647,7 @@ export function loadScopeParams(
   period: string,
   mode: ParamMode = "backtest",
 ): PeriodParams | null {
+  migrateStopCooldownDefault();
   const map = mode === "live" ? readLiveScopeMap() : readScopeMap();
   return map[scopeKey(securityId, period)] ?? null;
 }

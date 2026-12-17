@@ -497,11 +497,12 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.diagnostics[1].closed).toBe("达到涨跌幅度（盘中触价）");
   });
 
-  it("开仓当根即使触及止损也不平仓，下一根才允许止损", () => {
+  it("开仓当根即使触及止损也不平仓，默认冷却2根后才允许止损", () => {
     const bars: PricePoint[] = [
       { time: "T0", price: "10" },
       { time: "T1", price: "9.8", high: "9.85", low: "9.60" },
       { time: "T2", price: "9.7", high: "9.75", low: "9.60" },
+      { time: "T3", price: "9.65", high: "9.70", low: "9.60" },
     ];
     const r = runAutoT(
       cfg({
@@ -523,7 +524,8 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.trades[0].time).toBe("T1");
     expect(r.diagnostics[1].closed).toBeNull();
     expect(r.diagnostics[1].exitDetail).toContain("开仓当根不止损");
-    expect(r.cycles[0].closeTime).toBe("T2");
+    expect(r.diagnostics[2].closed).toBeNull();
+    expect(r.cycles[0].closeTime).toBe("T3");
     expect(r.cycles[0].closeReason).toBe("达到逆向止损");
   });
 
@@ -993,7 +995,8 @@ describe("规则组合、逆向止损与尾盘禁开", () => {
     const bars: PricePoint[] = [
       { time: "T0", price: "10" },
       { time: "T1", price: "9.9" },
-      { time: "T2", price: "9.95", high: "10", low: "9.78" },
+      { time: "T2", price: "9.92", high: "9.95", low: "9.90" },
+      { time: "T3", price: "9.95", high: "10", low: "9.78" },
     ];
     const r = runAutoT(
       cfg({
@@ -1014,11 +1017,50 @@ describe("规则组合、逆向止损与尾盘禁开", () => {
       bars,
     );
     expect(r.trades.filter((t) => t.side === "buy")).toHaveLength(1);
-    expect(r.diagnostics[2].exitDetail).toContain("止损最低");
-    expect(r.diagnostics[2].closed).toBe("达到逆向止损");
+    expect(r.diagnostics[2].closed).toBeNull();
+    expect(r.diagnostics[3].exitDetail).toContain("止损最低");
+    expect(r.diagnostics[3].closed).toBe("达到逆向止损");
     expect(r.cycles[0].closePrice).toBe("9.80");
     expect(new Decimal(r.cycles[0].net).lt(0)).toBe(true);
     expect(r.notes.some((n) => n.includes("逆向止损"))).toBe(true);
+  });
+
+  it("逆向止损冷却根数未满时不触发平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.7" },
+      { time: "T2", price: "9.68", low: "9.55" },
+      { time: "T3", price: "9.6", low: "9.55" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "50",
+        forceCloseAtEnd: false,
+        rules: {
+          change: true,
+          changeThreshold: "2",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: false,
+          logic: "and",
+        },
+        maxCycles: 1,
+        exitComposite: true,
+        exitGroups: [
+          {
+            logic: "or",
+            rules: [{ kind: "stop", threshold: "1", cooldownBars: 2 }],
+          },
+        ],
+      }),
+      bars,
+    );
+    expect(r.trades.some((t) => t.side === "buy")).toBe(true);
+    expect(r.diagnostics[2].closed).toBeNull();
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toContain("达到逆向止损");
+    expect(r.cycles[0].closeTime).toBe("T3");
   });
 
   it("尾盘禁开只挡住每个交易日最后N根，下一日首段仍可开仓", () => {
@@ -1157,7 +1199,7 @@ describe("平仓规则组（独立规则参数）", () => {
             logic: "or",
             rules: [
               { kind: "move", threshold: "5" },
-              { kind: "stop", threshold: "0.2" },
+              { kind: "stop", threshold: "0.2", cooldownBars: 1 },
             ],
           },
         ],

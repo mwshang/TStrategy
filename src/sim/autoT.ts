@@ -63,6 +63,8 @@ export interface AutoRuleDef {
   /** "HH:MM" deadline for the entry-side rule: force-close an open leg at this
    * clock time when no exit rule has fired yet. */
   deadline?: string;
+  /** Bars after open before adverse stop may trigger (stop rules only, default 1). */
+  cooldownBars?: number;
 }
 
 /** One composite rule (formerly rule group). Composites are OR'ed within the
@@ -105,6 +107,8 @@ interface CompiledRule {
   startBar: number;
   period?: string;
   deadlineMinute: number;
+  /** Post-open cooldown before stop can fire (stop rules only). */
+  stopCooldown: number;
   raw: AutoRuleDef;
 }
 
@@ -168,6 +172,8 @@ export interface AutoTConfig {
    * 1 means a leg opened on bar A can open again from bar A+1. Default 1.
    */
   openCooldownBars?: number;
+  /** Legacy single-switch stop: bars after open before stop (default 2). */
+  stopCooldownBars?: number;
   /** Force-close an open leg after this many sampled bars; 0 means hold to end. */
   maxHoldBars: number;
   /** Backtests close at the last bar; live simulation keeps the open leg. */
@@ -731,8 +737,13 @@ function validateRuleDef(rule: AutoRuleDef, label: string): void {
     );
   if (rule.kind === "deviation" && value.gt(20))
     throw new Error(`${label}偏离须在 0 至 20 之间`);
-  if (rule.kind === "stop" && value.lte(0))
-    throw new Error(`${label}止损浮度须大于 0`);
+  if (rule.kind === "stop") {
+    if (value.lte(0)) throw new Error(`${label}止损浮度须大于 0`);
+    const cd = rule.cooldownBars ?? 2;
+    if (!Number.isInteger(cd) || cd < 0 || cd > 16)
+      throw new Error(`${label}冷却根数须为 0 至 16 的整数`);
+    return;
+  }
   if (rule.kind === "streak") {
     const bars = rule.bars ?? 3;
     if (!Number.isInteger(bars) || bars < 1 || bars > 16)
@@ -1480,6 +1491,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             rule.kind === "deadline"
               ? clockMinutes(rule.deadline, "14:45", `${label}截止时间`)
               : 0,
+          stopCooldown: rule.kind === "stop" ? (rule.cooldownBars ?? 2) : 0,
           raw: rule,
         };
       });
@@ -1758,7 +1770,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       const stopTarget = stopEnabled
         ? exitTargetPrice(openPrice, stopPct, open.type, config.asset, true)
         : null;
-      const stopHit = stopEnabled && movePct(adverse).lte(stopPct.neg());
+      const legacyStopCooldown = config.stopCooldownBars ?? 2;
+      const stopHit =
+        stopEnabled &&
+        held >= legacyStopCooldown &&
+        movePct(adverse).lte(stopPct.neg());
       if (stopEnabled && stopTarget)
         exitParts.push(
           `止损${open.type === "forward" ? "最低" : "最高"} ${adverse.toFixed(
@@ -1816,13 +1832,16 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               text = `浮度${movePct(hasRange ? extreme : price).toFixed(2)}%/${need}%`;
             } else if (rule.kind === "stop") {
               const need = rule.threshold!;
-              ok = movePct(adverse).lte(need.neg());
+              const cooled = held >= rule.stopCooldown;
+              ok = cooled && movePct(adverse).lte(need.neg());
               const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset, true);
               if (ok)
                 stopFill = hasAdverse
                   ? liveExitFill(tgt, open!.type === "forward" ? "down" : "up")
                   : price.toFixed(digits);
-              text = `止损${movePct(adverse).toFixed(2)}%/-${need}%`;
+              text = cooled
+                ? `止损${movePct(adverse).toFixed(2)}%/-${need}%`
+                : `止损冷却${held}/${rule.stopCooldown}根`;
             } else if (rule.kind === "exitTime" || rule.kind === "time") {
               ok = inWindows(p.time, rule.ranges, false);
               text = `时间${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
@@ -2253,7 +2272,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   }
   if (!exitCompositeMode && stopEnabled && stopPct.gt(0))
     notes.push(
-      `逆向止损：未平仓腿逆向浮动达到 ${stopPct}% 时，按开仓价往不利方向取整的目标价平仓；盘中最低/最高价触及即成交，且优先于盈利触价和平仓时间。开仓当根不执行止损。`,
+      `逆向止损：未平仓腿逆向浮动达到 ${stopPct}% 时，按开仓价往不利方向取整的目标价平仓；盘中最低/最高价触及即成交，且优先于盈利触价和平仓时间。开仓后须满冷却根数才可止损（默认 2 根：开仓当根和下一根都不止损）。`,
     );
   if (lateBars > 0 && !live)
     notes.push(`尾盘禁开：每个交易日最后 ${lateBars} 根K线内不再新开仓，避免被收盘强平随机决定盈亏。`);

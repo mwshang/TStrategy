@@ -280,21 +280,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
-                    api.prevent_close();
-                    #[cfg(target_os = "macos")]
-                    let _ = window.hide();
-                    #[cfg(target_os = "windows")]
-                    let _ = window.minimize();
-                    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-                    let _ = window.minimize();
-                }
-            }
             #[cfg(target_os = "macos")]
-            if let tauri::WindowEvent::Focused(true) = event {
-                if window.label() == "main" {
-                    let _ = window.emit("main-window-activated", ());
+            {
+                if let tauri::WindowEvent::Focused(true) = event {
+                    if window.label() == "main" {
+                        let _ = window.emit("main-window-activated", ());
+                    }
                 }
             }
         })

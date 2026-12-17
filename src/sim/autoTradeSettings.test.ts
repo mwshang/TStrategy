@@ -330,7 +330,10 @@ describe("平仓规则组持久化", () => {
           { kind: "hold" as const, bars: 6 },
         ],
       },
-      { logic: "or" as const, rules: [{ kind: "stop" as const, threshold: "0.8" }] },
+      {
+        logic: "or" as const,
+        rules: [{ kind: "stop" as const, threshold: "0.8", cooldownBars: 1 }],
+      },
     ];
     const encoded = encodeExitGroups(groups);
     expect(parseExitGroups(encoded)).toEqual(groups);
@@ -491,6 +494,21 @@ describe("跨面板组合类型与旧存档兼容", () => {
     expect(parseRuleGroups(encoded)).toEqual(groups);
   });
 
+  it("旧逆向止损冷却默认1根，首次读取升为2根", () => {
+    localStorage.removeItem("t-calculator.autotrade.stop-cooldown-default.v2");
+    const saved = periodParamsFrom(autoTradeDefaults());
+    saved.exitRuleGroups = encodeExitGroups([
+      { logic: "or", rules: [{ kind: "stop", threshold: "1", cooldownBars: 1 }] },
+    ]);
+    saveScopeParams("sh600519", "5", saved);
+    expect(loadScopeParams("sh600519", "5")?.exitRuleGroups).toContain('"cooldownBars":2');
+    saved.exitRuleGroups = encodeExitGroups([
+      { logic: "or", rules: [{ kind: "stop", threshold: "1", cooldownBars: 1 }] },
+    ]);
+    saveScopeParams("sh600519", "5", saved);
+    expect(loadScopeParams("sh600519", "5")?.exitRuleGroups).toContain('"cooldownBars":1');
+  });
+
   it("旧平仓存档（无名称/类型字段）与空数组都能正确解析", () => {
     expect(
       parseExitGroups(
@@ -501,7 +519,7 @@ describe("跨面板组合类型与旧存档兼容", () => {
         logic: "or",
         rules: [
           { kind: "move", threshold: "1.5" },
-          { kind: "stop", threshold: "1" },
+          { kind: "stop", threshold: "1", cooldownBars: 2 },
         ],
       },
     ]);
