@@ -705,6 +705,32 @@ button.wide {
   cursor: pointer;
   border: 1px solid transparent;
 }
+button.lab-tune {
+  margin-top: 8px;
+  border-color: #d5dde8;
+  background: #f8fafd;
+  color: #3c5878;
+}
+button.lab-tune:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.lab-tune-result {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid #d5dde8;
+  border-radius: 6px;
+  background: #f8fafd;
+  font-size: 12px;
+  color: #3c5878;
+}
+.lab-tune-result p {
+  margin: 0 0 6px;
+}
+.lab-tune-result button {
+  border-color: #d5dde8;
+  background: #fff;
+}
 
 .lab-status {
   margin: 2px 0 0;
