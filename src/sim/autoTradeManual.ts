@@ -93,11 +93,19 @@ export function manualTradeMatchesMode(
 
 export function manualNowText(): string {
   const d = new Date();
-  return `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 export function manualDaysHeld(trade: ManualTrade, now = new Date()): number {
-  const m = /^(\d{1,2})\/(\d{1,2})/.exec(trade.openTime.trim());
+  const raw = trade.openTime.trim();
+  const dated = /^(\d{4})\/(\d{1,2})\/(\d{1,2})/.exec(raw);
+  if (dated) {
+    const opened = Date.UTC(Number(dated[1]), Number(dated[2]) - 1, Number(dated[3])) / 86400000;
+    const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000;
+    return Math.max(0, today - opened);
+  }
+  const m = /^(\d{1,2})\/(\d{1,2})/.exec(raw);
   if (!m) return 0;
   const opened = Date.UTC(2000, Number(m[1]) - 1, Number(m[2])) / 86400000;
   const today = Date.UTC(2000, now.getMonth(), now.getDate()) / 86400000;

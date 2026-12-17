@@ -35,7 +35,7 @@ beforeEach(() => localStorage.clear());
 afterEach(() => wrapper?.unmount());
 
 describe("做T交易管理", () => {
-  it("手动开仓后写入 v-model，并提示在右侧未平仓持仓查看", async () => {
+  it("手动开仓后写入 v-model，并提示在右侧持仓查看", async () => {
     const { trades } = mountManager();
     await flushPromises();
     expect((wrapper.find(".tm-form input[inputmode='decimal']").element as HTMLInputElement).value).toBe("10");
@@ -46,7 +46,7 @@ describe("做T交易管理", () => {
     expect(trades.value[0].quantity).toBe("300");
     expect(trades.value[0].openPrice).toBe("10");
     expect(trades.value[0].originMode).toBe("live");
-    expect(wrapper.text()).toContain("未平仓持仓");
+    expect(wrapper.text()).toContain("持仓");
     expect(wrapper.find(".tm-toggle-closed").exists()).toBe(false);
   });
 

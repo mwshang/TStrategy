@@ -5,6 +5,7 @@ use std::time::Duration;
 use tauri::Emitter;
 mod charts;
 mod fund_flows;
+mod kline;
 mod history_store;
 mod search;
 mod status_bar;
@@ -52,7 +53,7 @@ fn metric(fields: &[&str], i: usize, signed: bool) -> Option<String> {
     (n.is_finite() && (signed || n >= 0.0)).then(|| s.to_string())
 }
 
-fn valid_symbol(market: &str, code: &str) -> bool {
+pub(crate) fn valid_symbol(market: &str, code: &str) -> bool {
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
@@ -304,6 +305,7 @@ pub fn run() {
             fund_flows::fetch_fund_flows,
             search::search_securities,
             charts::fetch_chart,
+            kline::fetch_kline,
             charts::fetch_analysis_history,
             history_store::load_analysis_cache,
             history_store::write_analysis_cache,

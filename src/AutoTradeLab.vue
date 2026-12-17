@@ -12,8 +12,12 @@ import {
   saveActivePeriod,
   loadScopeParams,
   saveScopeParams,
+  buildStrategyParamBackup,
+  parseStrategyParamBackup,
+  mergeStrategyParamBackup,
   applyPeriodParams,
   periodParamsFrom,
+  normalizeKlineLength,
   autoTradeDefaults,
   encodeRuleGroups,
   parseRuleGroups,
@@ -31,15 +35,19 @@ import {
 import {
   klinePeriodLabel,
   klineSourceLabel,
+  klineSourceOrder,
   KLINE_PERIODS,
   KLINE_SOURCES,
   fetchKlineWithSource,
   type KlinePeriod,
-  type KlineSource,
   type KlineWindow,
 } from "./kline";
 import {
   runAutoT,
+  barDayKey,
+  formatTradeTime,
+  stampResultTimes,
+  positionExitPrice,
   closeOpenLegAtPrice,
   parseTimeWindows,
   encodeTimeWindows,
@@ -108,6 +116,7 @@ const showBasics = ref(false);
 const showRules = ref(false);
 const showExitRules = ref(false);
 const showDemoParams = ref(false);
+const strategyFileInput = ref<HTMLInputElement | null>(null);
 const showTradeManager = ref(false);
 /** Key of the sub-rule whose ? explanation is open; only one at a time. */
 const explainedRuleKey = ref<string | null>(null);
@@ -404,6 +413,7 @@ const basicsSummary = computed(
 );
 const sourceLabel = computed(() => {
   if (settings.klineProvider === "chart") return "当日分时";
+  if (settings.klineProvider === "auto") return "自动回退";
   return klineSourceLabel(
     settings.klineProvider === "eastmoney" ||
       settings.klineProvider === "sina" ||
@@ -414,13 +424,11 @@ const sourceLabel = computed(() => {
 });
 
 function klineFetchOptions() {
-  const provider =
-    settings.klineProvider === "eastmoney" ||
-    settings.klineProvider === "sina" ||
-    settings.klineProvider === "tencent"
-      ? settings.klineProvider
-      : "tencent";
-  return { allSessions: true as const, sources: [provider] as KlineSource[] };
+  return {
+    allSessions: true as const,
+    sources: klineSourceOrder(settings.klineProvider),
+    limit: normalizeKlineLength(settings.klineLength),
+  };
 }
 
 // 启动时按「当前证券 + 当前周期」载入专属参数；没有则用全局值作种子。
@@ -664,6 +672,63 @@ watch(
   { deep: true },
 );
 
+function persistCurrentParams() {
+  saveAutoTradeSettings(settings);
+  saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
+}
+
+function exportStrategyParams() {
+  persistCurrentParams();
+  const backup = buildStrategyParamBackup({
+    securityId: settings.securityId,
+    period: period.value,
+    mode: paramMode,
+  });
+  const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `T刻-策略参数-${settings.securityId}-${period.value}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  error.value = "";
+  status.value = `已导出策略参数：回测 ${Object.keys(backup.backtest).length} 组，实时 ${Object.keys(backup.live).length} 组`;
+}
+
+function readStrategyFile(file: File): Promise<string> {
+  if (typeof file.text === "function") return file.text();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("策略参数文件无法读取"));
+    reader.readAsText(file);
+  });
+}
+
+async function importStrategyParams(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    persistCurrentParams();
+    const backup = parseStrategyParamBackup(await readStrategyFile(file));
+    const counts = mergeStrategyParamBackup(backup);
+    applyingScope = true;
+    const saved = loadScopeParams(settings.securityId, period.value, paramMode);
+    if (saved) applyPeriodParams(settings, saved);
+    syncWindowRows();
+    syncRuleGroups();
+    applyingScope = false;
+    saveAutoTradeSettings(settings);
+    error.value = "";
+    status.value = `已导入策略参数：回测 ${counts.backtest} 组，实时 ${counts.live} 组`;
+  } catch (e) {
+    applyingScope = false;
+    error.value = e instanceof Error ? e.message : "策略参数导入失败";
+  }
+}
+
 function clearResults(message: string) {
   result.value = null;
   backtestPoints.value = [];
@@ -800,7 +865,7 @@ async function resolvePoints(): Promise<{
     };
   } catch (e) {
     throw new Error(
-      `${klinePeriodLabel(period.value)}K线获取失败：${e instanceof Error ? e.message : String(e)}；可改选其他数据源后重试`,
+      `${klinePeriodLabel(period.value)}K线获取失败：${e instanceof Error ? e.message : String(e)}`,
     );
   }
 }
@@ -815,7 +880,7 @@ function dailyBarsFrom(points: PricePoint[]): PricePoint[] {
   for (let i = 0; i < points.length; i++) {
     const bar = ohlcvAt(points, i);
     if (!bar) continue;
-    const day = bar.time.slice(0, 5);
+    const day = barDayKey(bar.time);
     const last = days[days.length - 1];
     if (!last || last.time !== day) {
       days.push({
@@ -869,6 +934,36 @@ async function fetchStreakSeries(mainPoints: PricePoint[]): Promise<Record<strin
   return series;
 }
 
+/** 开仓当根的价格先后只能由更小周期确认。1分钟没有更小周期；取不到时当根不平仓。 */
+function pathPeriods(current: KlinePeriod): KlinePeriod[] {
+  if (current === "1") return [];
+  if (current === "5") return ["1"];
+  return ["1", "5"];
+}
+
+function pathFetchLimit(current: KlinePeriod, path: KlinePeriod): number {
+  const length = normalizeKlineLength(settings.klineLength);
+  const mainBars = KLINE_PERIODS.find((item) => item.value === current)?.barsPerDay ?? 1;
+  const pathBars = KLINE_PERIODS.find((item) => item.value === path)?.barsPerDay ?? 1;
+  return Math.max(length, Math.ceil((length * pathBars) / mainBars));
+}
+
+async function fetchPathSeries(): Promise<{ points?: PricePoint[]; period?: KlinePeriod }> {
+  if (source.value !== "kline" || !selected.value) return {};
+  for (const p of pathPeriods(period.value)) {
+    try {
+      const fetched = await fetchKlineWithSource(selected.value.market, selected.value.code, p, {
+        ...klineFetchOptions(),
+        limit: pathFetchLimit(period.value, p),
+      });
+      if (fetched.points.length) return { points: fetched.points, period: p };
+    } catch {
+      // 更小周期取不到时继续试下一档；都没有则开仓当根不平仓。
+    }
+  }
+  return {};
+}
+
 async function runBacktest() {
   error.value = "";
   result.value = null;
@@ -883,14 +978,19 @@ async function runBacktest() {
   try {
     const { points, label, seed: barSeed, sessionEnds: breaks } = await resolvePoints();
     const streakSeries = await fetchStreakSeries(points);
-    result.value = runAutoT(
-      {
-        ...config.value,
-        seed: barSeed,
-        sessionEnds: breaks,
-        lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
-        streakSeries,
-      },
+    const path = await fetchPathSeries();
+    result.value = stampResultTimes(
+      runAutoT(
+        {
+          ...config.value,
+          seed: barSeed,
+          sessionEnds: breaks,
+          lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
+          streakSeries,
+          pathSeries: path.points,
+        },
+        points,
+      ),
       points,
     );
     backtestPoints.value = points;
@@ -898,6 +998,7 @@ async function runBacktest() {
     const days = result.value.summary.sessions;
     status.value =
       `回测完成 · ${label} · ${points.length} 个采样点 · ${days} 个交易日` +
+      (path.period ? ` · 开仓当根按${klinePeriodLabel(path.period)}确认价格走向` : period.value === "1" ? "" : " · 更小周期未取到，开仓当根不平仓") +
       (dataWindow.value && !dataWindow.value.lastSessionComplete ? " · 当日未收盘，未平仓腿继续持有" : "");
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
@@ -1014,7 +1115,7 @@ function stopLiveTimer() {
 const liveSeed = ref<{ price: string; volume?: string } | undefined>();
 
 function liveDayKey(time: string) {
-  return time.includes("/") ? time.slice(0, 5) : time;
+  return barDayKey(time);
 }
 
 function liveBarVolume(point: PricePoint, prev?: PricePoint) {
@@ -1610,6 +1711,13 @@ async function refreshLiveKline(applyLive = false) {
     if (seq !== liveKlineSeq || mode.value !== "live" || liveScopeKey() !== scope) return;
     liveKlineScope = scope;
     liveKlinePoints.value = fetched.points;
+    if (livePoints.value.some((point) => !/^\d{4}[/-]/.test(point.time))) {
+      livePoints.value = livePoints.value.map((point) => ({
+        ...point,
+        time: formatTradeTime(point.time, fetched.points),
+      }));
+    }
+    stampShownResults([...livePoints.value, ...fetched.points]);
     liveKlineWindow.value = fetched.window;
     liveKlineSeed.value = fetched.seed?.price;
     liveKlineStreak.value = streakSeries;
@@ -1688,7 +1796,56 @@ type OpenPositionRow = {
   floating: string;
   openReason: string;
   reason: string;
+  stopPrice: string;
+  takeProfitPrice: string;
 };
+
+const timeSeries = computed(() =>
+  mode.value === "live" ? [...livePoints.value, ...liveKlinePoints.value] : backtestPoints.value,
+);
+
+function tradeTimeText(time: string) {
+  return formatTradeTime(time, timeSeries.value);
+}
+
+function stampShownResults(series: Array<{ time: string }>) {
+  if (!series.some((point) => /^\d{4}[/-]/.test(point.time))) return;
+  if (result.value) result.value = stampResultTimes(result.value, series);
+  if (liveResult.value) liveResult.value = stampResultTimes(liveResult.value, series);
+  let manualChanged = false;
+  const nextManual = manualTrades.value.map((trade) => {
+    const openTime = formatTradeTime(trade.openTime, series);
+    const closeTime = trade.closeTime ? formatTradeTime(trade.closeTime, series) : trade.closeTime;
+    if (openTime === trade.openTime && closeTime === trade.closeTime) return trade;
+    manualChanged = true;
+    return { ...trade, openTime, ...(closeTime ? { closeTime } : {}) };
+  });
+  if (manualChanged) manualTrades.value = nextManual;
+}
+
+watch(timeSeries, (series) => stampShownResults(series), { deep: true });
+
+/** 当前周期已启用的止盈/止损阈值。多条时取离开仓价最近的一档。 */
+function nearestExitPrice(openPrice: string, type: "forward" | "reverse", kind: "move" | "stop") {
+  const asset = selected.value?.asset ?? "stock";
+  const prices: string[] = [];
+  for (const group of exitGroupRows.value) {
+    if (group.enabled === false) continue;
+    for (const rule of group.rules) {
+      if (rule.kind !== kind || !rule.threshold || !(Number(rule.threshold) > 0)) continue;
+      try {
+        prices.push(positionExitPrice(openPrice, rule.threshold, type, asset, kind === "stop"));
+      } catch {
+        /* 开仓价或阈值无效时跳过该档。 */
+      }
+    }
+  }
+  if (!prices.length) return "—";
+  const open = Number(openPrice);
+  return prices.reduce((best, price) =>
+    Math.abs(Number(price) - open) < Math.abs(Number(best) - open) ? price : best,
+  );
+}
 
 const markPrice = computed(() => {
   const latest = quote.value?.latest?.trim();
@@ -1715,6 +1872,8 @@ const openPositionRows = computed((): OpenPositionRow[] => {
       floating: pos.floating,
       openReason: pos.openReason,
       reason: pos.reason,
+      stopPrice: nearestExitPrice(pos.openPrice, pos.type, "stop"),
+      takeProfitPrice: nearestExitPrice(pos.openPrice, pos.type, "move"),
     });
   }
   const asset = selected.value?.asset ?? "stock";
@@ -1746,6 +1905,8 @@ const openPositionRows = computed((): OpenPositionRow[] => {
       floating: feeProfile ? manualFloating(trade, mark, asset, feeProfile) : "0.00",
       openReason: "手动开仓",
       reason: "等待手动平仓",
+      stopPrice: nearestExitPrice(trade.openPrice, trade.direction, "stop"),
+      takeProfitPrice: nearestExitPrice(trade.openPrice, trade.direction, "move"),
     });
   }
   return rows;
@@ -1848,7 +2009,8 @@ function ohlcvAt(points: PricePoint[], i: number, seedPrice = seed.value?.price)
   const open = p.open ?? prev?.price ?? seedPrice ?? close;
   const high = p.high ?? String(Math.max(Number(open), Number(close)));
   const low = p.low ?? String(Math.min(Number(open), Number(close)));
-  const dayKey = (t: string) => (t.includes("/") ? t.slice(0, 5) : "single");
+  const dayKey = (t: string) =>
+    /^\d{4}[/-]\d{1,2}[/-]\d{1,2}/.test(t) || /^\d{1,2}\/\d{1,2}/.test(t) ? barDayKey(t) : "single";
   const sameDay = !!prev && dayKey(p.time) === dayKey(prev.time);
   const volume =
     p.barVolume ??
@@ -1862,7 +2024,7 @@ function ohlcvAt(points: PricePoint[], i: number, seedPrice = seed.value?.price)
 }
 const STEP_WINDOW = 60;
 const stepBar = computed(() => backtestPoints.value[stepIndex.value] ?? null);
-/** Clock text for a bar: "12/14 10:45" → "10:45"; daily bars keep MM/DD. */
+/** Clock text for a bar: "2026/12/14 10:45" → "10:45"; daily bars keep the date. */
 function barTimeLabel(time: string) {
   const clock = /(?:^|\s)(\d{1,2}:\d{2})(?::\d{2})?$/.exec(time);
   if (!clock) return time;
@@ -2112,7 +2274,20 @@ const stepChart = computed(() => {
 
     <div ref="gridEl" class="lab-grid" :style="{ '--lab-left-width': leftWidth + 'px' }">
       <aside class="lab-panel lab-config">
-        <div class="section-heading"><h3>策略参数</h3></div>
+        <div class="section-heading">
+          <h3>策略参数</h3>
+          <div class="lab-quick">
+            <button type="button" @click="exportStrategyParams">导出策略参数</button>
+            <button type="button" @click="strategyFileInput?.click()">导入策略参数</button>
+            <input
+              ref="strategyFileInput"
+              class="lab-file"
+              type="file"
+              accept="application/json,.json"
+              @change="importStrategyParams"
+            />
+          </div>
+        </div>
 
         <label class="lab-field" title="选择当前做T的证券。策略参数按「证券 + K线周期」分别保存，换证券或周期不会互相覆盖。">
           <span>证券（每证券 + 每周期独立参数）</span>
@@ -2605,7 +2780,7 @@ const stepChart = computed(() => {
         >
           <span class="lab-collapse-arrow">{{ showTradeManager ? "▾" : "▸" }}</span>
           <span>做T交易管理（可过夜）</span>
-          <span class="lab-collapse-tag">手动开仓 · 右侧未平仓持仓平仓</span>
+          <span class="lab-collapse-tag">手动开仓 · 右侧持仓平仓</span>
         </button>
         <div v-show="showTradeManager" class="lab-trade-manager">
           <AutoTTradeManager
@@ -2620,41 +2795,47 @@ const stepChart = computed(() => {
           />
         </div>
 
+        <button
+          class="lab-collapse-toggle"
+          :aria-expanded="showDemoParams"
+          @click="showDemoParams = !showDemoParams"
+        >
+          <span class="lab-collapse-arrow">{{ showDemoParams ? "▾" : "▸" }}</span>
+          <span>设置数据源</span>
+          <span class="lab-collapse-tag">{{ sourceLabel }}</span>
+        </button>
+        <div v-show="showDemoParams" class="lab-source-params">
+          <label class="lab-field" title="回测和实时模式优先使用这里选中的数据源。该源失败或不支持当前周期时，自动改用其他数据源。1分钟由新浪或腾讯提供，日线由东方财富或腾讯提供。">
+            <span>数据源</span>
+            <select v-model="settings.klineProvider">
+              <option value="auto">自动回退</option>
+              <option
+                v-for="item in KLINE_SOURCES"
+                :key="item.value"
+                :value="item.value"
+              >
+                {{ item.label }}
+              </option>
+              <option value="chart">当日分时（仅1分钟，需桌面版）</option>
+            </select>
+          </label>
+          <label class="lab-field" title="第一次读取这么多根K线，默认 1000。之后的刷新只取最新一根，再合并进已有序列。腾讯最多 800 根，新浪1分钟最多 1970 根。">
+            <span>K线长度</span>
+            <input v-model="settings.klineLength" inputmode="numeric" />
+          </label>
+          <p class="lab-hint">
+            回测和实时模式优先使用当前选中的数据源。该源失败或不支持当前周期时，自动改用其他数据源。自动回退按东方财富、新浪、腾讯依次尝试。15分钟K线三家都支持；1分钟由新浪或腾讯提供，日线由东方财富或腾讯提供。第一次按K线长度取回，之后只更新最新一根。
+          </p>
+        </div>
+
         <template v-if="mode === 'backtest'">
-          <button
-            class="lab-collapse-toggle"
-            :aria-expanded="showDemoParams"
-            @click="showDemoParams = !showDemoParams"
-          >
-            <span class="lab-collapse-arrow">{{ showDemoParams ? "▾" : "▸" }}</span>
-            <span>设置数据源</span>
-            <span class="lab-collapse-tag">{{ sourceLabel }}</span>
-          </button>
-          <div v-show="showDemoParams" class="lab-source-params">
-            <label class="lab-field" title="回测和实时模式只使用这里选中的一个数据源。1分钟请用新浪或腾讯，日线请用东方财富或腾讯。失败时换一家再试。">
-              <span>数据源</span>
-              <select v-model="settings.klineProvider">
-                <option
-                  v-for="item in KLINE_SOURCES"
-                  :key="item.value"
-                  :value="item.value"
-                >
-                  {{ item.label }}
-                </option>
-                <option value="chart">当日分时（仅1分钟，需桌面版）</option>
-              </select>
-            </label>
-            <p class="lab-hint">
-              回测和实时模式都只使用当前选中的这一个数据源。15分钟K线三家都支持；1分钟请用新浪或腾讯，日线请用东方财富或腾讯。某一家暂时失败时，换一个数据源即可。
-            </p>
-          </div>
           <button class="primary wide" :disabled="backtesting" @click="runBacktest">
             {{ backtesting ? "回测中…" : "运行回测" }}
           </button>
         </template>
 
         <template v-else>
-          <p class="lab-hint">实时模式按所选数据源读取最新K线，交易时段每3秒刷新。</p>
+          <p class="lab-hint">实时模式按所选数据源读取最新K线，失败时自动回退到其他数据源，交易时段每3秒刷新。</p>
           <div class="lab-actions">
             <button v-if="!running" class="primary" @click="startLive">启动</button>
             <button v-else @click="stopLive">暂停</button>
@@ -2739,13 +2920,13 @@ const stepChart = computed(() => {
             <div v-if="dataWindow.seedTime"><span>前收种子</span><b class="mono">{{ dataWindow.seedTime }}</b></div>
           </div>
           <p class="lab-footnote">
-            数据源一次取回最近约 320 根K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：已收盘交易日的末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。<strong v-if="!dataWindow.lastSessionComplete">最新交易日尚未收盘（末根 {{ dataWindow.usedTo }}），该日不强制平仓，未平仓腿按最新价计入浮动盈亏。</strong>
+            数据源按各自接口可返回的最大长度取回K线（覆盖多个交易日），现在<strong>全部交易日都参与回测</strong>。每个交易日是独立的日内会话：已收盘交易日的末根K线按收盘价强制平掉未平仓腿，隔夜不持仓，次日做T池按 T+1 恢复，因此不会产生跨夜跳空的虚假信号；当日首根的涨跌幅/量比以昨日收盘与昨日末根量为基准。<strong v-if="!dataWindow.lastSessionComplete">最新交易日尚未收盘（末根 {{ dataWindow.usedTo }}），该日不强制平仓，未平仓腿按最新价计入浮动盈亏。</strong>
           </p>
         </div>
 
         <div v-if="mode === 'live'" class="lab-panel lab-live-kline">
           <div class="section-heading">
-            <h3>最新K线与规则比较</h3>
+            <h3>{{ selected ? `${selected.name} ${selected.code}` : "" }}</h3>
             <button type="button" class="lab-live-refresh" :disabled="liveKlineLoading" @click="refreshLiveKline()">
               {{ liveKlineRefreshLabel }}
             </button>
@@ -2968,12 +3149,13 @@ const stepChart = computed(() => {
         </div>
 
         <div v-if="openPositionRows.length" class="lab-panel lab-open-position">
-          <div class="section-heading"><h3>未平仓持仓（可跨日）</h3></div>
+          <div class="section-heading"><h3>持仓</h3></div>
           <div class="lab-table-scroll">
             <table>
               <thead>
                 <tr>
                   <th>#</th><th>类型</th><th>数量</th><th>开仓时间</th><th>开仓价</th>
+                  <th>止损价</th><th>止盈价</th>
                   <th>最新时间</th><th>最新价</th><th>持有天数</th><th>浮动盈亏</th><th>开仓原因</th><th>状态</th><th>操作</th>
                 </tr>
               </thead>
@@ -2982,9 +3164,11 @@ const stepChart = computed(() => {
                   <td>{{ row.cycle }}</td>
                   <td>{{ row.type === "forward" ? "正T" : "反T" }}</td>
                   <td class="mono">{{ fmt(row.quantity, 0) }}</td>
-                  <td>{{ row.openTime }}</td>
+                  <td>{{ tradeTimeText(row.openTime) }}</td>
                   <td class="mono">{{ row.openPrice }}</td>
-                  <td>{{ row.lastTime }}</td>
+                  <td class="mono">{{ row.stopPrice }}</td>
+                  <td class="mono">{{ row.takeProfitPrice }}</td>
+                  <td>{{ tradeTimeText(row.lastTime) }}</td>
                   <td class="mono">{{ row.lastPrice }}</td>
                   <td>{{ row.calendarDays }}</td>
                   <td class="mono" :class="tone(row.floating)">{{ fmt(row.floating) }}</td>
@@ -3000,7 +3184,7 @@ const stepChart = computed(() => {
             </table>
           </div>
           <p class="lab-note">
-            未平仓腿不在「配对明细」里，浮动盈亏计入上方做T累计收益（含浮动）。任意行可点「平仓」按现价了结；平仓原因为「手动平仓」并写入配对明细。
+            持仓中尚未平仓的记录不在「配对明细」里，浮动盈亏计入上方做T累计收益（含浮动）。止损价、止盈价按当前证券和当前周期的平仓规则计算。任意行可点「平仓」按现价了结；平仓原因为「手动平仓」并写入配对明细。
           </p>
         </div>
 
@@ -3019,9 +3203,9 @@ const stepChart = computed(() => {
                   <td>{{ c.index }}</td>
                   <td>{{ c.type === "forward" ? "正T" : "反T" }}</td>
                   <td class="mono">{{ fmt(c.quantity, 0) }}</td>
-                  <td>{{ c.openTime }}</td>
+                  <td>{{ tradeTimeText(c.openTime) }}</td>
                   <td class="mono">{{ c.openPrice }}</td>
-                  <td>{{ c.closeTime }}</td>
+                  <td>{{ tradeTimeText(c.closeTime) }}</td>
                   <td class="mono">{{ c.closePrice }}</td>
                   <td class="mono">{{ fmt(c.gross) }}</td>
                   <td class="mono">{{ fmt(c.fees) }}</td>

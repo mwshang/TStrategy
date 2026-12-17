@@ -183,22 +183,101 @@ describe("T策略参数面板折叠", () => {
     });
     const toggles = wrapper.findAll(".lab-collapse-toggle");
     const srcBtn = toggles.find((t) => t.text().includes("设置数据源"))!;
-    expect(srcBtn.text()).toContain("腾讯行情");
+    expect(srcBtn.text()).toContain("自动回退");
     await srcBtn.trigger("click");
     expect(hidden(".lab-source-params")).toBe(false);
     expect(
       wrapper.findAll(".lab-source-params .lab-field").some((f) => f.text().includes("数据源")),
     ).toBe(true);
+    const lengthField = wrapper
+      .findAll(".lab-source-params .lab-field")
+      .find((field) => field.text().includes("K线长度"))!;
+    expect((lengthField.get("input").element as HTMLInputElement).value).toBe("1000");
     expect(wrapper.text()).not.toContain("数据来源");
     expect(wrapper.text()).not.toContain("演示序列");
     expect(wrapper.text()).not.toContain("K线数据源");
     const sourceSelect = wrapper.findAll("select").find((s) =>
       s.findAll("option").some((o) => o.attributes("value") === "eastmoney"),
     )!;
+    expect(sourceSelect.findAll("option").some((o) => o.attributes("value") === "auto")).toBe(true);
     await sourceSelect.setValue("eastmoney");
     expect(srcBtn.text()).toContain("东方财富");
     await srcBtn.trigger("click");
     expect(hidden(".lab-source-params")).toBe(true);
+  });
+
+  it("实时模式也能看到并切换数据源", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+    const srcBtn = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((t) => t.text().includes("设置数据源"));
+    expect(srcBtn).toBeDefined();
+    expect(srcBtn!.text()).toContain("自动回退");
+    await srcBtn!.trigger("click");
+    expect(hidden(".lab-source-params")).toBe(false);
+    const sourceSelect = wrapper.findAll("select").find((s) =>
+      s.findAll("option").some((o) => o.attributes("value") === "sina"),
+    )!;
+    await sourceSelect.setValue("sina");
+    expect(srcBtn!.text()).toContain("新浪财经");
+  });
+
+  it("可以导出并导入当前策略参数", async () => {
+    const createObjectURL = vi.fn(() => "blob:strategy");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeObjectURL });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      wrapper = mount(AutoTradeLab, {
+        props: { account: makeAccount(), symbol: "", quotes: {} },
+      });
+      await flushPromises();
+      const basics = wrapper
+        .findAll(".lab-collapse-toggle")
+        .find((btn) => btn.text().includes("交易基础设置"))!;
+      await basics.trigger("click");
+      const quantity = wrapper
+        .findAll(".lab-basics .lab-field")
+        .find((field) => field.text().includes("每次T数量"))!
+        .get("input");
+      await quantity.setValue("700");
+      const exportBtn = wrapper.findAll("button").find((btn) => btn.text() === "导出策略参数")!;
+      await exportBtn.trigger("click");
+      expect(createObjectURL).toHaveBeenCalled();
+      expect(click).toHaveBeenCalled();
+      expect(wrapper.get(".lab-status").text()).toContain("已导出策略参数");
+
+      await quantity.setValue("200");
+      const backup = {
+        format: "t-calculator-strategy-params",
+        version: 1,
+        exportedAt: "2026-12-17T00:00:00.000Z",
+        backtest: {
+          "sh600519|5": { ...periodParamsFrom(autoTradeDefaults()), quantity: "700" },
+        },
+        live: {},
+      };
+      const input = wrapper.get("input.lab-file");
+      const file = new File([JSON.stringify(backup)], "strategy.json", { type: "application/json" });
+      if (typeof file.text !== "function") {
+        Object.defineProperty(file, "text", {
+          value: async () => JSON.stringify(backup),
+        });
+      }
+      Object.defineProperty(input.element, "files", { configurable: true, value: [file] });
+      await input.trigger("change");
+      await flushPromises();
+      expect(wrapper.find(".lab-error").exists()).toBe(false);
+      expect(wrapper.get(".lab-status").text()).toContain("已导入策略参数");
+      expect((quantity.element as HTMLInputElement).value).toBe("700");
+      expect(loadScopeParams("sh600519", "5")?.quantity).toBe("700");
+    } finally {
+      click.mockRestore();
+    }
   });
 });
 
@@ -381,7 +460,83 @@ describe("回测结果展示", () => {
     expect(cells[6]).toBe("10.2");
   });
 
-  it("未平仓持仓面板显示序列结束时仍未平仓的腿", async () => {
+  it("配对明细的开仓时间和平仓时间显示年份", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const engineResult = runAutoT(
+      {
+        asset: "stock",
+        fees: defaults.stock,
+        quantity: "100",
+        baseQuantity: "1000",
+        cash: "50000",
+        deviation: "0.5",
+        movePercent: "2",
+        direction: "forward",
+        maxCycles: 0,
+        maxHoldBars: 0,
+      },
+      [
+        { time: "2026/12/14 09:35", price: "10" },
+        { time: "2026/12/14 09:40", price: "9.8" },
+        { time: "2026/12/14 10:15", price: "10.2" },
+      ],
+    );
+    expect(engineResult.cycles).toHaveLength(1);
+    (wrapper.vm as unknown as { result: AutoTResult | null }).result = engineResult;
+    await nextTick();
+
+    const cells = wrapper.find(".lab-trades tbody tr").findAll("td").map((td) => td.text());
+    expect(cells[3]).toBe("2026/12/14 09:40");
+    expect(cells[5]).toBe("2026/12/14 10:15");
+  });
+
+  it("旧的月日开平仓时间补上年份后，K线刷新也不会退回月日", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const engineResult = runAutoT(
+      {
+        asset: "stock",
+        fees: defaults.stock,
+        quantity: "100",
+        baseQuantity: "1000",
+        cash: "50000",
+        deviation: "0.5",
+        movePercent: "2",
+        direction: "forward",
+        maxCycles: 0,
+        maxHoldBars: 0,
+      },
+      [
+        { time: "12/14 09:35", price: "10" },
+        { time: "12/14 09:40", price: "9.8" },
+        { time: "12/14 10:15", price: "10.2" },
+      ],
+    );
+    const vm = wrapper.vm as unknown as {
+      result: AutoTResult | null;
+      backtestPoints: { time: string; price: string }[];
+    };
+    vm.result = engineResult;
+    vm.backtestPoints = [
+      { time: "2026/12/14 09:35", price: "10" },
+      { time: "2026/12/14 09:40", price: "9.8" },
+      { time: "2026/12/14 10:15", price: "10.2" },
+    ];
+    await nextTick();
+    const cells = wrapper.find(".lab-trades tbody tr").findAll("td").map((td) => td.text());
+    expect(cells[3]).toBe("2026/12/14 09:40");
+    expect(cells[5]).toBe("2026/12/14 10:15");
+    vm.backtestPoints = [];
+    await nextTick();
+    const again = wrapper.find(".lab-trades tbody tr").findAll("td").map((td) => td.text());
+    expect(again[3]).toBe("2026/12/14 09:40");
+    expect(again[5]).toBe("2026/12/14 10:15");
+  });
+
+  it("持仓面板显示序列结束时仍未平仓的腿，并给出止损价和止盈价", async () => {
     wrapper = mount(AutoTradeLab, {
       props: {
         account: makeAccount(),
@@ -427,11 +582,18 @@ describe("回测结果展示", () => {
 
     const panel = wrapper.find(".lab-open-position");
     expect(panel.exists()).toBe(true);
-    expect(panel.text()).toContain("未平仓持仓");
+    expect(panel.find("h3").text()).toBe("持仓");
+    expect(panel.text()).not.toContain("未平仓持仓");
     expect(panel.text()).toContain("9.8");
     expect(panel.text()).toContain("20.00");
     expect(panel.findAll("th").map((th) => th.text())).toContain("持有天数");
     expect(panel.findAll("th").map((th) => th.text())).toContain("开仓原因");
+    expect(panel.findAll("th").map((th) => th.text())).toEqual(
+      expect.arrayContaining(["止损价", "止盈价"]),
+    );
+    const openCells = panel.find("tbody tr").findAll("td").map((td) => td.text());
+    expect(openCells[5]).toBe("9.70");
+    expect(openCells[6]).toBe("9.95");
     expect(panel.text()).toContain("正T买入");
     expect(panel.text()).toContain("任意行可点「平仓」");
     expect(panel.find(".lab-position-close").text()).toBe("平仓");
@@ -795,7 +957,7 @@ describe("组合规则适用类型与子规则命名", () => {
     expect(wrapper.find(".tm-primary").text()).toContain("手动开仓做T");
   });
 
-  it("手动开仓显示在右侧未平仓持仓，手动平仓后进入配对明细", async () => {
+  it("手动开仓显示在右侧持仓，手动平仓后进入配对明细", async () => {
     const liveBtn = () =>
       wrapper.findAll("button").find((b) => b.text().includes("实时模式"))!;
     wrapper = mount(AutoTradeLab, {
@@ -1196,7 +1358,10 @@ describe("实时模式最新K线与规则比较", () => {
     expect(wrapper.find(".lab-window").exists()).toBe(false);
     expect(wrapper.text()).not.toContain("历史数据范围");
     const panel = wrapper.get(".lab-live-kline").text();
-    expect(panel).toContain("最新K线与规则比较");
+    expect(wrapper.get(".lab-live-kline h3").text()).toBe("贵州茅台 600519");
+    expect(panel).not.toContain("最新K线与规则比较");
+    expect(panel).toContain("贵州茅台");
+    expect(panel).toContain("600519");
     expect(panel).toContain("12/16 10:00");
     expect(panel).toContain("10.55");
     expect(panel).toContain("10.08");
@@ -1207,7 +1372,8 @@ describe("实时模式最新K线与规则比较", () => {
     expect(panel).toMatch(/规则判定\s*\S/);
     expect(fetchKlineWithSource).toHaveBeenCalledWith("sh", "600519", "5", {
       allSessions: true,
-      sources: ["tencent"],
+      limit: 1000,
+      sources: ["eastmoney", "sina", "tencent"],
     });
 
     await wrapper.get(".segmented button:nth-child(1)").trigger("click");
@@ -1320,7 +1486,8 @@ describe("实时模式最新K线与规则比较", () => {
     expect(panel).toContain("11.00");
     expect(fetchKlineWithSource).toHaveBeenCalledWith("sh", "600519", "day", {
       allSessions: true,
-      sources: ["tencent"],
+      limit: 1000,
+      sources: ["eastmoney", "sina", "tencent"],
     });
   });
 
@@ -1395,12 +1562,12 @@ describe("实时模式最新K线与规则比较", () => {
     ]);
     saveScopeParams("sh600519", "5", saved);
     const openFixture = klineFixture([
-      { time: "12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
+      { time: "2026/12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
     ]);
     openFixture.points[0].barVolume = "1000";
     const closeFixture = klineFixture([
-      { time: "12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
-      { time: "12/17 10:10", price: "9.80", high: "9.90", low: "9.70" },
+      { time: "2026/12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
+      { time: "2026/12/17 10:10", price: "9.80", high: "9.90", low: "9.70" },
     ]);
     closeFixture.points[0].barVolume = "1000";
     closeFixture.points[1].barVolume = "900";
@@ -1434,8 +1601,8 @@ describe("实时模式最新K线与规则比较", () => {
     await wrapper.get(".lab-live-refresh").trigger("click");
     await flushPromises();
     const pairs = wrapper.get(".lab-trades").text();
-    expect(pairs).toContain("12/17 10:05");
-    expect(pairs).toContain("12/17 10:10");
+    expect(pairs).toContain("2026/12/17 10:05");
+    expect(pairs).toContain("2026/12/17 10:10");
     expect(wrapper.find(".lab-open-position").exists()).toBe(false);
 
     const rulesBtn = wrapper
@@ -1445,7 +1612,7 @@ describe("实时模式最新K线与规则比较", () => {
     await wrapper.get(".lab-rule-row input").setValue("2");
     await flushPromises();
     const kept = wrapper.get(".lab-trades").text();
-    expect(kept).toContain("12/17 10:05");
-    expect(kept).toContain("12/17 10:10");
+    expect(kept).toContain("2026/12/17 10:05");
+    expect(kept).toContain("2026/12/17 10:10");
   });
 });

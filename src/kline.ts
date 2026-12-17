@@ -1,9 +1,10 @@
-import type { PricePoint } from "./sim/autoT";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { barDayKey, type PricePoint } from "./sim/autoT";
 import {
   KLINE_PERIODS,
   KLINE_SOURCES,
   klineSourceLabel,
-  klineUpstreamUrl,
+  klineUpstreamUrls,
   parseKlinePayload,
   sourceSupportsPeriod,
   type KlineSource,
@@ -17,6 +18,8 @@ export {
   isKlinePeriod,
   klinePeriodLabel,
   klineSourceLabel,
+  klineSourceOrder,
+  klineUpstreamUrls,
   parseKlinePayload,
   parseMinuteKline,
   sourceSupportsPeriod,
@@ -27,8 +30,8 @@ export function splitByTradingDay(points: PricePoint[]): PricePoint[][] {
   const sessions: PricePoint[][] = [];
   let activeDay = "";
   for (const p of points) {
-    // time is "MM/DD HH:MM" or "MM/DD" for daily bars.
-    const day = p.time.slice(0, 5);
+    // time is "YYYY/MM/DD HH:MM" or "YYYY/MM/DD"; legacy "MM/DD" still groups.
+    const day = barDayKey(p.time);
     if (day !== activeDay) {
       activeDay = day;
       sessions.push([]);
@@ -114,14 +117,48 @@ export function klineRequestUrls(
   code: string,
   period: KlinePeriod,
   dev: boolean,
+  limit?: number,
 ): string[] {
-  const upstream = klineUpstreamUrl(source, market, code, period);
-  if (!dev) return [upstream];
+  const upstream = klineUpstreamUrls(source, market, code, period, limit);
+  if (!dev) return upstream;
   const symbol = market + code;
+  const length = limit == null ? "" : `&limit=${Math.max(1, Math.floor(limit))}`;
   return [
-    `/api/kline?source=${source}&symbol=${encodeURIComponent(symbol)}&period=${period}`,
-    upstream,
+    `/api/kline?source=${source}&symbol=${encodeURIComponent(symbol)}&period=${period}${length}`,
+    ...upstream,
   ];
+}
+
+async function readKlineResponse(response: Response): Promise<string> {
+  const text = await response.text();
+  if (response.ok) return text;
+  try {
+    const payload = JSON.parse(text) as { msg?: unknown };
+    if (typeof payload.msg === "string" && payload.msg)
+      throw new Error(`HTTP ${response.status} ${payload.msg}`);
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith("HTTP ")) throw e;
+  }
+  throw new Error(`HTTP ${response.status}`);
+}
+
+async function readNativeKline(
+  source: KlineSource,
+  market: string,
+  code: string,
+  period: KlinePeriod,
+  limit?: number,
+): Promise<{ text?: string; error?: string }> {
+  if (!isTauri()) return {};
+  try {
+    const payload =
+      limit == null
+        ? { source, market, code, period }
+        : { source, market, code, period, limit };
+    return { text: await invoke<string>("fetch_kline", payload) };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 export interface KlineWindow {
@@ -151,6 +188,139 @@ export interface KlineFetchOptions {
   signal?: AbortSignal;
   /** Override source order; defaults to StockDataSource priority. */
   sources?: KlineSource[];
+  /** 首次读取的K线根数。缺省时各数据源仍按接口上限读取。 */
+  limit?: number;
+}
+
+interface CachedKline {
+  limit: number;
+  sourceKey: string;
+  allSessions: boolean;
+  source: KlineSource;
+  full: PricePoint[];
+}
+
+const klineCache = new Map<string, CachedKline>();
+
+/** 测试里切换用例时清掉增量缓存。 */
+export function clearKlineFetchCache() {
+  klineCache.clear();
+}
+
+function cacheKey(market: string, code: string, period: KlinePeriod) {
+  return `${market}${code}|${period}`;
+}
+
+function sourceKeyOf(sources: KlineSource[]) {
+  return sources.join(",");
+}
+
+/** 把最新一根合并进已有序列，并重算当日累计成交量。 */
+export function mergeLatestKline(previous: PricePoint[], incoming: PricePoint[]): PricePoint[] {
+  const bar = incoming[incoming.length - 1];
+  if (!bar) return previous;
+  if (!previous.length) return [rebuildDayTotals(bar)];
+  const last = previous[previous.length - 1];
+  if (bar.time < last.time) return previous;
+  const base = bar.time === last.time ? previous.slice(0, -1) : previous;
+  return [...base, rebuildDayTotals(bar, base[base.length - 1])];
+}
+
+function rebuildDayTotals(bar: PricePoint, prev?: PricePoint): PricePoint {
+  const barVolume = bar.barVolume ?? bar.volume ?? "0";
+  const barAmount = bar.barAmount ?? bar.amount;
+  const sameDay = !!prev && barDayKey(prev.time) === barDayKey(bar.time);
+  const volume =
+    sameDay && prev?.volume
+      ? String(Number((Number(prev.volume) + Number(barVolume)).toFixed(2)))
+      : String(barVolume);
+  const amount =
+    sameDay && prev?.amount != null && barAmount != null
+      ? (Number(prev.amount) + Number(barAmount)).toFixed(2)
+      : barAmount;
+  return {
+    ...bar,
+    barVolume: String(barVolume),
+    volume,
+    ...(amount != null ? { amount, barAmount: bar.barAmount ?? String(barAmount) } : {}),
+  };
+}
+
+function presentKline(
+  points: PricePoint[],
+  source: KlineSource,
+  period: KlinePeriod,
+  allSessions: boolean,
+): {
+  points: PricePoint[];
+  source: KlineSource;
+  seed?: { price: string; volume?: string };
+  window: KlineWindow;
+} {
+  const sessionGroups = splitByTradingDay(points).filter((s) => s.length > 1);
+  const previous = sessionGroups[sessionGroups.length - 2];
+  const ends = sessionEndIndices(points);
+  const range: KlineWindow = {
+    totalBars: points.length,
+    sessions: sessionGroups.length,
+    from: points[0]?.time ?? "—",
+    to: points[points.length - 1]?.time ?? "—",
+    usedBars: 0,
+    usedFrom: "—",
+    usedTo: "—",
+    usedSessions: 1,
+    sessionEnds: [],
+    lastSessionComplete: lastSessionComplete(points, period),
+  };
+  if (allSessions) {
+    range.usedBars = points.length;
+    range.usedFrom = range.from;
+    range.usedTo = range.to;
+    if (period !== "day" && ends.length > 1) {
+      range.usedSessions = ends.length;
+      range.sessionEnds = ends.slice(0, -1);
+    }
+    return { points, source, window: range };
+  }
+  const { points: session, seed } = latestSessionWithSeed(points);
+  range.usedBars = session.length;
+  range.usedFrom = session[0]?.time ?? "—";
+  range.usedTo = session[session.length - 1]?.time ?? "—";
+  range.seedTime = previous?.[previous.length - 1]?.time;
+  return { points: session, source, seed, window: range };
+}
+
+async function readSourceBars(
+  source: KlineSource,
+  market: string,
+  code: string,
+  period: KlinePeriod,
+  limit: number | undefined,
+  signal: AbortSignal | undefined,
+  errors: string[],
+): Promise<PricePoint[] | null> {
+  const symbol = market + code;
+  const dev = Boolean(import.meta.env?.DEV);
+  const native = await readNativeKline(source, market, code, period, limit);
+  if (native.error) errors.push(`${klineSourceLabel(source)}: ${native.error}`);
+  const attempts: Array<() => Promise<string>> = [];
+  if (native.text) attempts.push(async () => native.text!);
+  for (const url of klineRequestUrls(source, market, code, period, dev, limit)) {
+    attempts.push(async () => {
+      const response = await fetch(url, { signal });
+      return readKlineResponse(response);
+    });
+  }
+  for (const read of attempts) {
+    try {
+      const text = await read();
+      return parseKlinePayload(source, text, symbol, period);
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      errors.push(`${klineSourceLabel(source)}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return null;
 }
 
 /** Fetch real klines, trying data sources in StockDataSource priority order. */
@@ -165,55 +335,54 @@ export async function fetchKlineWithSource(
   seed?: { price: string; volume?: string };
   window: KlineWindow;
 }> {
-  const symbol = market + code;
-  const dev = Boolean(import.meta.env?.DEV);
   const errors: string[] = [];
   const sources = options.sources ?? KLINE_SOURCES.map((s) => s.value);
+  const limit =
+    options.limit == null || !Number.isFinite(options.limit)
+      ? undefined
+      : Math.max(1, Math.floor(options.limit));
+  const key = cacheKey(market, code, period);
+  const sourceKey = sourceKeyOf(sources);
+  const cached = klineCache.get(key);
+  const allSessions = options.allSessions === true;
+  if (
+    cached &&
+    cached.limit === (limit ?? 0) &&
+    cached.sourceKey === sourceKey &&
+    cached.allSessions === allSessions &&
+    cached.full.length &&
+    sources.includes(cached.source) &&
+    sourceSupportsPeriod(cached.source, period)
+  ) {
+    const latest = await readSourceBars(
+      cached.source,
+      market,
+      code,
+      period,
+      1,
+      options.signal,
+      errors,
+    );
+    if (latest?.length) {
+      let full = mergeLatestKline(cached.full, latest);
+      if (limit && full.length > limit) full = full.slice(-limit);
+      klineCache.set(key, { ...cached, full });
+      return presentKline(full, cached.source, period, allSessions);
+    }
+  }
   for (const source of sources) {
     if (!sourceSupportsPeriod(source, period)) continue;
-    for (const url of klineRequestUrls(source, market, code, period, dev)) {
-      try {
-        const response = await fetch(url, { signal: options.signal });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const text = await response.text();
-        const points = parseKlinePayload(source, text, symbol, period);
-        const sessionGroups = splitByTradingDay(points).filter((s) => s.length > 1);
-        const previous = sessionGroups[sessionGroups.length - 2];
-        const ends = sessionEndIndices(points);
-        const range: KlineWindow = {
-          totalBars: points.length,
-          sessions: sessionGroups.length,
-          from: points[0]?.time ?? "—",
-          to: points[points.length - 1]?.time ?? "—",
-          usedBars: 0,
-          usedFrom: "—",
-          usedTo: "—",
-          usedSessions: 1,
-          sessionEnds: [],
-          lastSessionComplete: lastSessionComplete(points, period),
-        };
-        if (options.allSessions) {
-          range.usedBars = points.length;
-          range.usedFrom = range.from;
-          range.usedTo = range.to;
-          // Daily bars are one bar per day: no intraday session to close out.
-          if (period !== "day" && ends.length > 1) {
-            range.usedSessions = ends.length;
-            range.sessionEnds = ends.slice(0, -1);
-          }
-          return { points, source, window: range };
-        }
-        const { points: session, seed } = latestSessionWithSeed(points);
-        range.usedBars = session.length;
-        range.usedFrom = session[0]?.time ?? "—";
-        range.usedTo = session[session.length - 1]?.time ?? "—";
-        range.seedTime = previous?.[previous.length - 1]?.time;
-        return { points: session, source, seed, window: range };
-      } catch (e) {
-        if (options.signal?.aborted) throw e;
-        errors.push(`${klineSourceLabel(source)}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
+    const points = await readSourceBars(source, market, code, period, limit, options.signal, errors);
+    if (!points?.length) continue;
+    const full = limit && points.length > limit ? points.slice(-limit) : points;
+    klineCache.set(key, {
+      limit: limit ?? 0,
+      sourceKey,
+      allSessions,
+      source,
+      full,
+    });
+    return presentKline(full, source, period, allSessions);
   }
   throw new Error(errors.join(" / ") || "没有支持该周期的数据源");
 }

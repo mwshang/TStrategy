@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearKlineFetchCache,
   fetchKline,
   fetchKlineWithSource,
   isKlinePeriod,
@@ -12,12 +13,16 @@ import {
   splitByTradingDay,
 } from "./kline";
 import {
+  klineSourceOrder,
   klineUpstreamUrl,
+  klineUpstreamUrls,
   parseKlinePayload,
   sourceSupportsPeriod,
 } from "./klineSources";
 
 const symbol = "sh600519";
+
+beforeEach(() => clearKlineFetchCache());
 
 describe("K线周期", () => {
   it("识别全部支持的周期", () => {
@@ -48,8 +53,8 @@ describe("K线周期", () => {
     };
     const points = parseMinuteKline(payload, symbol, "5");
     expect(points).toHaveLength(2);
-    expect(points[0]).toMatchObject({ time: "12/14 11:05", price: "1547.23", high: "1549.88", low: "1546" });
-    expect(points[1]).toMatchObject({ time: "12/14 11:10", price: "1547.55", high: "1548.72", low: "1546" });
+    expect(points[0]).toMatchObject({ time: "2026/12/14 11:05", price: "1547.23", high: "1549.88", low: "1546" });
+    expect(points[1]).toMatchObject({ time: "2026/12/14 11:10", price: "1547.55", high: "1548.72", low: "1546" });
     expect(Number(points[1].volume)).toBeGreaterThan(Number(points[0].volume));
     expect(points[1].amount).not.toBe("0.00");
   });
@@ -67,7 +72,7 @@ describe("K线周期", () => {
       },
     };
     const points = parseMinuteKline(payload, symbol, "day");
-    expect(points[0]).toMatchObject({ time: "12/11", price: "1545" });
+    expect(points[0]).toMatchObject({ time: "2026/12/11", price: "1545" });
     expect(points[1].price).toBe("1548.7");
   });
 
@@ -92,7 +97,7 @@ describe("K线周期", () => {
     expect(sessions[1]).toHaveLength(2);
     expect(Number(sessions[1][0].volume)).toBe(150);
     const latest = latestSession(all);
-    expect(latest[0].time).toBe("12/14 10:05");
+    expect(latest[0].time).toBe("2026/12/14 10:05");
     expect(latest).toHaveLength(2);
   });
 
@@ -131,7 +136,7 @@ describe("K线周期", () => {
     });
     const points = parseKlinePayload("eastmoney", text, symbol, "15");
     expect(points).toHaveLength(2);
-    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", high: "10.3", low: "10.1", open: "10", barVolume: "100", barAmount: "102000.00", volume: "100", amount: "102000.00" });
+    expect(points[0]).toMatchObject({ time: "2026/12/14 10:45", price: "10.2", high: "10.3", low: "10.1", open: "10", barVolume: "100", barAmount: "102000.00", volume: "100", amount: "102000.00" });
     expect(points[1]).toMatchObject({ price: "10.4", open: "10.2", barVolume: "200", volume: "300", amount: "310000.00" });
   });
 
@@ -142,22 +147,43 @@ describe("K线周期", () => {
       '"low":"10.1","close":"10.2","volume":"10000","amount":"102000"}]);';
     const points = parseKlinePayload("sina", text, symbol, "15");
     expect(points).toHaveLength(1);
-    expect(points[0]).toMatchObject({ time: "12/14 10:45", price: "10.2", high: "10.3", low: "10.1", volume: "100", amount: "102000.00" });
+    expect(points[0]).toMatchObject({ time: "2026/12/14 10:45", price: "10.2", high: "10.3", low: "10.1", volume: "100", amount: "102000.00" });
+    const plain = parseKlinePayload(
+      "sina",
+      '[{"day":"2026-12-14 10:45:00","open":"10","high":"10.3","low":"10.1","close":"10.2","volume":"10000","amount":"102000"}]',
+      symbol,
+      "15",
+    );
+    expect(plain[0]).toMatchObject({ time: "2026/12/14 10:45", price: "10.2", volume: "100" });
   });
 
   it("生成各源上游地址并按环境排列同源代理", () => {
-    expect(klineUpstreamUrl("tencent", "sh", "600519", "5")).toContain("m5,,320");
-    expect(klineUpstreamUrl("tencent", "sh", "600519", "day")).toContain(",day,,,320,qfq");
+    expect(klineUpstreamUrl("tencent", "sh", "600519", "5")).toContain("m5,,800");
+    expect(klineUpstreamUrl("tencent", "sh", "600519", "day")).toContain(
+      "https://ifzq.gtimg.cn/appstock/app/fqkline/get",
+    );
+    expect(klineUpstreamUrl("tencent", "sh", "600519", "day")).toContain(",day,,,800,qfq");
+    expect(klineUpstreamUrls("tencent", "sh", "600519", "day")[1]).toContain("web.ifzq.gtimg.cn");
     expect(klineUpstreamUrl("eastmoney", "sh", "600519", "15")).toContain("klt=15&fqt=1&secid=1.600519");
+    expect(klineUpstreamUrl("eastmoney", "sh", "600519", "15")).toContain("lmt=100000");
     expect(klineUpstreamUrl("eastmoney", "sz", "000001", "5")).toContain("secid=0.000001");
-    expect(klineUpstreamUrl("sina", "sh", "600519", "1")).toContain("scale=1");
+    expect(klineUpstreamUrl("sina", "sh", "600519", "1")).toContain("datalen=1970");
+    expect(klineUpstreamUrls("sina", "sh", "600519", "1")).toHaveLength(1);
+    expect(klineUpstreamUrl("sina", "sh", "600519", "15")).toContain("money.finance.sina.com.cn");
+    expect(klineUpstreamUrl("sina", "sh", "600519", "15")).toContain("datalen=10000");
+    expect(klineUpstreamUrls("sina", "sh", "600519", "15")[1]).toContain("datalen=1970");
+    expect(klineSourceOrder("sina")).toEqual(["sina", "eastmoney", "tencent"]);
+    expect(klineSourceOrder("auto")).toEqual(["eastmoney", "sina", "tencent"]);
     expect(klineRequestUrls("tencent", "sh", "600519", "5", true)).toEqual([
       "/api/kline?source=tencent&symbol=sh600519&period=5",
-      klineUpstreamUrl("tencent", "sh", "600519", "5"),
+      ...klineUpstreamUrls("tencent", "sh", "600519", "5"),
     ]);
-    expect(klineRequestUrls("tencent", "sh", "600519", "5", false)).toEqual([
-      klineUpstreamUrl("tencent", "sh", "600519", "5"),
-    ]);
+    expect(klineUpstreamUrl("eastmoney", "sh", "600519", "15", 1000)).toContain("lmt=1000");
+    expect(klineUpstreamUrl("tencent", "sh", "600519", "5", 1000)).toContain("m5,,800");
+    expect(klineRequestUrls("tencent", "sh", "600519", "5", true, 1)[0]).toContain("limit=1");
+    expect(klineRequestUrls("sina", "sh", "600519", "5", false)).toEqual(
+      klineUpstreamUrls("sina", "sh", "600519", "5"),
+    );
   });
 
   it("单源某个地址失败时自动尝试下一个", async () => {
@@ -192,7 +218,8 @@ describe("K线周期", () => {
     const calls: string[] = [];
     const fakeFetch = vi.fn(async (url: string) => {
       calls.push(url);
-      if (url.includes("push2his") || url.includes("ifzq")) throw new TypeError("Failed to fetch");
+      if (url.includes("push2his") || url.includes("ifzq") || url.includes("money.finance.sina.com.cn"))
+        throw new TypeError("Failed to fetch");
       return { ok: true, text: async () => sinaText } as Response;
     });
     vi.stubGlobal("fetch", fakeFetch);
@@ -202,7 +229,8 @@ describe("K线周期", () => {
       expect(result.source).toBe("sina");
       expect(result.points).toHaveLength(1);
       expect(calls[0]).toContain("push2his.eastmoney.com");
-      expect(calls[1]).toContain("quotes.sina.cn");
+      expect(calls[1]).toContain("money.finance.sina.com.cn");
+      expect(calls[2]).toContain("quotes.sina.cn");
     } finally {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
@@ -264,6 +292,47 @@ describe("K线周期", () => {
       expect(result.window.usedFrom).toContain("12/11");
       expect(result.window.usedTo).toContain("12/14");
       expect(result.window.lastSessionComplete).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("第一次按设定长度取回，之后只取最新一根并合并", async () => {
+    const first = [
+      { day: "2026-12-14 09:45:00", open: "10", high: "10.1", low: "9.9", close: "10", volume: "10000", amount: "100000" },
+      { day: "2026-12-14 10:00:00", open: "10", high: "10.2", low: "10", close: "10.1", volume: "8000", amount: "80800" },
+    ];
+    const latest = [
+      { day: "2026-12-14 10:00:00", open: "10", high: "10.3", low: "10", close: "10.2", volume: "9000", amount: "91800" },
+    ];
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        calls.push(url);
+        const rows = /(?:datalen|limit)=1(?:&|$)/.test(url) ? latest : first;
+        return { ok: true, text: async () => `var _x=(${JSON.stringify(rows)});` } as Response;
+      }),
+    );
+    try {
+      vi.stubEnv("DEV", false);
+      const initial = await fetchKlineWithSource("sh", "600519", "5", {
+        allSessions: true,
+        sources: ["sina"],
+        limit: 1000,
+      });
+      expect(initial.points).toHaveLength(2);
+      expect(calls[0]).toContain("datalen=1000");
+      const refreshed = await fetchKlineWithSource("sh", "600519", "5", {
+        allSessions: true,
+        sources: ["sina"],
+        limit: 1000,
+      });
+      expect(calls.at(-1)).toContain("datalen=1");
+      expect(refreshed.points).toHaveLength(2);
+      expect(refreshed.points[1]).toMatchObject({ price: "10.2", high: "10.3", barVolume: "90" });
+      expect(refreshed.points[1].volume).toBe("190");
     } finally {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();

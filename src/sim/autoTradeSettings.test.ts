@@ -10,6 +10,9 @@ import {
   saveAutoTradeSettings,
   saveScopeParams,
   scopeKey,
+  buildStrategyParamBackup,
+  parseStrategyParamBackup,
+  mergeStrategyParamBackup,
   encodeRuleGroups,
   parseRuleGroups,
   encodeExitGroups,
@@ -214,6 +217,21 @@ describe("按证券 + 周期隔离的做T参数", () => {
       JSON.stringify({ ...autoTradeDefaults(), ruleStagnation: "yes" }),
     );
     expect(loadAutoTradeSettings().ruleStagnation).toBe("0");
+  });
+
+  it("数据源默认自动回退，旧的 auto 存档继续保留", () => {
+    expect(autoTradeDefaults().klineProvider).toBe("auto");
+    expect(autoTradeDefaults().klineLength).toBe("1000");
+    localStorage.setItem(
+      "t-calculator.autotrade.v1",
+      JSON.stringify({ ...autoTradeDefaults(), klineProvider: "auto" }),
+    );
+    expect(loadAutoTradeSettings().klineProvider).toBe("auto");
+    localStorage.setItem(
+      "t-calculator.autotrade.v1",
+      JSON.stringify({ ...autoTradeDefaults(), klineProvider: "sina" }),
+    );
+    expect(loadAutoTradeSettings().klineProvider).toBe("sina");
   });
 
   it("逆向止损、尾盘禁开与规则组合按证券+周期保存，旧存档缺字段时用新默认值", () => {
@@ -554,5 +572,29 @@ describe("跨面板组合类型与旧存档兼容", () => {
     const encoded = encodeRuleGroups(groups);
     expect(encoded).toContain('"kind":"deadline","name":"尾盘强平","deadline":"14:50"');
     expect(parseRuleGroups(encoded)).toEqual(groups);
+  });
+
+  it("策略参数可导出后再导入，并保留未出现在文件里的本机参数", () => {
+    localStorage.clear();
+    const base = periodParamsFrom(autoTradeDefaults());
+    saveScopeParams("sh600519", "5", { ...base, quantity: "300" });
+    saveScopeParams("sh600519", "15", { ...base, quantity: "800" }, "live");
+    saveScopeParams("sh600975", "5", { ...base, quantity: "100" });
+    const backup = buildStrategyParamBackup({
+      securityId: "sh600519",
+      period: "5",
+      mode: "backtest",
+    });
+    const text = JSON.stringify(backup);
+    localStorage.clear();
+    saveScopeParams("sh600975", "5", { ...base, quantity: "100" });
+    const parsed = parseStrategyParamBackup(text);
+    const counts = mergeStrategyParamBackup(parsed);
+    expect(counts).toEqual({ backtest: 2, live: 2 });
+    expect(parsed.live["sh600519|15"]?.quantity).toBe("800");
+    expect(loadScopeParams("sh600519", "5")?.quantity).toBe("300");
+    expect(loadScopeParams("sh600519", "15", "live")?.quantity).toBe("800");
+    expect(loadScopeParams("sh600975", "5")?.quantity).toBe("100");
+    expect(() => parseStrategyParamBackup("{}")).toThrow("不是策略参数文件");
   });
 });

@@ -43,6 +43,39 @@ export function klineSourceLabel(value: KlineSource): string {
   return KLINE_SOURCES.find((s) => s.value === value)?.label ?? value;
 }
 
+/** Preferred source first, then the remaining sources in the default order. */
+export function klineSourceOrder(preferred?: string): KlineSource[] {
+  const all = KLINE_SOURCES.map((item) => item.value);
+  if (preferred === "eastmoney" || preferred === "sina" || preferred === "tencent")
+    return [preferred, ...all.filter((source) => source !== preferred)];
+  return all;
+}
+
+export function klineReferer(source: KlineSource): string {
+  if (source === "eastmoney") return "https://quote.eastmoney.com/";
+  if (source === "sina") return "https://finance.sina.com.cn/";
+  return "https://gu.qq.com/";
+}
+
+/** 各接口实测可稳定返回的最大根数。超过后新浪返回空，腾讯会退回更短序列。 */
+export const SINA_JSONP_LIMIT = 1970;
+export const SINA_JSON_LIMIT = 10000;
+export const TENCENT_KLINE_LIMIT = 800;
+export const EASTMONEY_KLINE_LIMIT = 100000;
+
+function sourceBarLimit(source: KlineSource, period: KlinePeriod, limit?: number): number {
+  const cap =
+    source === "tencent"
+      ? TENCENT_KLINE_LIMIT
+      : source === "sina"
+        ? period === "1"
+          ? SINA_JSONP_LIMIT
+          : SINA_JSON_LIMIT
+        : EASTMONEY_KLINE_LIMIT;
+  if (limit == null || !Number.isFinite(limit)) return cap;
+  return Math.min(cap, Math.max(1, Math.floor(limit)));
+}
+
 const DFCF_KLT: Partial<Record<KlinePeriod, number>> = {
   "5": 5,
   "15": 15,
@@ -71,32 +104,59 @@ export function klineUpstreamUrl(
   market: string,
   code: string,
   period: KlinePeriod,
+  limit?: number,
 ): string {
+  return klineUpstreamUrls(source, market, code, period, limit)[0];
+}
+
+/** Candidate upstream URLs. Sina tries the JSONP feed, then the plain JSON feed. */
+export function klineUpstreamUrls(
+  source: KlineSource,
+  market: string,
+  code: string,
+  period: KlinePeriod,
+  limit?: number,
+): string[] {
   const symbol = market + code;
+  const bars = sourceBarLimit(source, period, limit);
   if (source === "eastmoney") {
     const secid = (market === "sh" ? 1 : 0) + "." + code;
     const klt = DFCF_KLT[period];
     if (klt === undefined) throw new Error("东方财富不支持该周期");
-    return (
+    return [
       "https://push2his.eastmoney.com/api/qt/stock/kline/get" +
-      "?fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58" +
-      "&ut=7eea3edcaed734bea9cbfc24409ed989" +
-      `&klt=${klt}&fqt=1&secid=${secid}&beg=0&end=20500000&lmt=320`
-    );
+        "?fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58" +
+        "&ut=7eea3edcaed734bea9cbfc24409ed989" +
+        `&klt=${klt}&fqt=1&secid=${secid}&beg=0&end=20500000&lmt=${bars}`,
+    ];
   }
   if (source === "sina") {
     const scale = SINA_SCALE[period];
     if (scale === undefined) throw new Error("新浪财经不支持该周期");
     const token = `tke${period}${Date.now()}`;
-    return (
+    const jsonpLimit = Math.min(bars, SINA_JSONP_LIMIT);
+    const jsonp =
       "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20" +
       `${token}=/CN_MarketDataService.getKLineData` +
-      `?symbol=${symbol}&scale=${scale}&ma=no&datalen=320`
-    );
+      `?symbol=${symbol}&scale=${scale}&ma=no&datalen=${jsonpLimit}`;
+    // 1分钟只有 JSONP 接口有数据；其余周期的普通 JSON 接口能返回更长历史。
+    if (period === "1") return [jsonp];
+    return [
+      "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData" +
+        `?symbol=${symbol}&scale=${scale}&ma=no&datalen=${bars}`,
+      jsonp,
+    ];
   }
-  return period === "day"
-    ? `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},day,,,320,qfq`
-    : `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${symbol},m${period},,320`;
+  if (period === "day") {
+    // web.ifzq 当前对日线返回 HTTP 501；ifzq 同路径仍返回前复权日线。
+    return [
+      `https://ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},day,,,${bars},qfq`,
+      `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${symbol},day,,,${bars},qfq`,
+    ];
+  }
+  return [
+    `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${symbol},m${period},,${bars}`,
+  ];
 }
 
 function numeric(v: unknown): string | null {
@@ -108,8 +168,8 @@ function numeric(v: unknown): string | null {
 
 function formatBarTime(raw: string, period: KlinePeriod): string {
   // Normalized bar time is "YYYYMMDDHHMM" (minute) or "YYYY-MM-DD" (daily).
-  if (raw.includes("-")) return `${raw.slice(5, 7)}/${raw.slice(8, 10)}`;
-  const day = `${raw.slice(4, 6)}/${raw.slice(6, 8)}`;
+  if (raw.includes("-")) return `${raw.slice(0, 4)}/${raw.slice(5, 7)}/${raw.slice(8, 10)}`;
+  const day = `${raw.slice(0, 4)}/${raw.slice(4, 6)}/${raw.slice(6, 8)}`;
   if (period === "day") return day;
   return `${day} ${raw.slice(8, 10)}:${raw.slice(10, 12)}`;
 }
@@ -203,11 +263,17 @@ function parseEastmoney(text: string, period: KlinePeriod): PricePoint[] {
 }
 
 function parseSina(text: string, period: KlinePeriod): PricePoint[] {
-  // JSONP wrapper: var _name=([{...}]); parse as text, no script injection.
-  const start = text.indexOf("=([");
-  const end = text.lastIndexOf("])");
-  if (start === -1 || end === -1) throw new Error("该周期暂无K线数据");
-  const rows = JSON.parse(text.slice(start + 2, end + 1)) as Record<string, unknown>[];
+  // JSONP wrapper: var _name=([{...}]); the backup feed returns a raw JSON array.
+  const trimmed = text.trim();
+  let rows: Record<string, unknown>[];
+  if (trimmed.startsWith("[")) {
+    rows = JSON.parse(trimmed) as Record<string, unknown>[];
+  } else {
+    const start = text.indexOf("=([");
+    const end = text.lastIndexOf("])");
+    if (start === -1 || end === -1) throw new Error("该周期暂无K线数据");
+    rows = JSON.parse(text.slice(start + 2, end + 1)) as Record<string, unknown>[];
+  }
   if (!Array.isArray(rows) || !rows.length) throw new Error("该周期暂无K线数据");
   const bars: Bar[] = rows.map((row) => [
     normalizeDateTime(String(row.day ?? ""), period),

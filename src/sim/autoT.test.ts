@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import Decimal from "decimal.js";
-import { averageLine, demoPoints, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
+import { averageLine, demoPoints, formatTradeTime, positionExitPrice, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
 import { calculateRoundTrip, type FeeProfile } from "../core/calculator";
 
 const fees: FeeProfile = {
@@ -402,6 +402,27 @@ describe("首根种子与成交量口径回归", () => {
   });
 });
 
+describe("开平仓时间与持仓目标价", () => {
+  it("开平仓时间显示年份，旧的月日时间只在能唯一对上K线时补年份", () => {
+    expect(formatTradeTime("2026/12/14 10:45")).toBe("2026/12/14 10:45");
+    expect(formatTradeTime("2026-12-14")).toBe("2026/12/14");
+    expect(
+      formatTradeTime("12/14 10:45", [{ time: "2026/12/14 10:45" }, { time: "2026/12/14 10:50" }]),
+    ).toBe("2026/12/14 10:45");
+    expect(
+      formatTradeTime("12/14 10:45", [{ time: "2025/12/14 10:45" }, { time: "2026/12/14 10:45" }]),
+    ).toBe("2026/12/14 10:45");
+    expect(formatTradeTime("2026/12/14 10:45", [])).toBe("2026/12/14 10:45");
+  });
+
+  it("止盈价和止损价按正T、反T方向取整", () => {
+    expect(positionExitPrice("9.80", "1.5", "forward", "stock")).toBe("9.95");
+    expect(positionExitPrice("9.80", "1", "forward", "stock", true)).toBe("9.70");
+    expect(positionExitPrice("10.00", "1.5", "reverse", "stock")).toBe("9.85");
+    expect(positionExitPrice("10.00", "1", "reverse", "stock", true)).toBe("10.10");
+  });
+});
+
 describe("开仓时间段规则", () => {
   const bars: PricePoint[] = [
     { time: "12/14 09:35", price: "10" },
@@ -481,20 +502,91 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.cycles[0].closeReason).toBe("收盘平仓");
   });
 
-  it("开仓当根可以止盈平仓，止损留到下一根", () => {
+  it("没有更小周期时，开仓当根即使触及止盈也不平仓", () => {
     const bars: PricePoint[] = [
       { time: "T0", price: "10" },
       { time: "T1", price: "9.8", high: "10.5", low: "9.7" },
       { time: "T2", price: "9.85", high: "9.9", low: "9.82" },
     ];
     const r = runAutoT(forward(), bars);
-    expect(r.cycles[0].closeTime).toBe("T1");
-    expect(r.cycles[0].closePrice).toBe(
-      new Decimal(r.cycles[0].openPrice).mul("1.02").toDecimalPlaces(2, Decimal.ROUND_CEIL).toFixed(2),
-    );
-    expect(r.cycles[0].closeReason).toBe("达到涨跌幅度（盘中触价）");
     expect(r.diagnostics[1].action).toBe("正T买入");
+    expect(r.diagnostics[1].closed).toBeNull();
+    expect(r.diagnostics[1].exitDetail).toContain("缺少更小周期");
+    expect(r.diagnostics[1].exitDetail).toContain("开仓当根不止损");
+    expect(r.cycles[0].openTime).toBe("T1");
+    expect(r.cycles[0].closeTime).toBe("T2");
+  });
+
+  it("实时模式不依赖更小周期，开仓当根可以按已走出的价格止盈", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8", high: "10.5", low: "9.7" },
+      { time: "T2", price: "9.85", high: "9.9", low: "9.82" },
+    ];
+    const r = runAutoT({ ...forward(), forceCloseAtEnd: false }, bars);
+    expect(r.cycles[0].closeTime).toBe("T1");
+    expect(r.cycles[0].closeReason).toBe("达到涨跌幅度（盘中触价）");
     expect(r.diagnostics[1].closed).toBe("达到涨跌幅度（盘中触价）");
+    expect(r.diagnostics[1].exitDetail).toContain("开仓当根不止损");
+    expect(r.diagnostics[1].exitDetail).not.toContain("缺少更小周期");
+  });
+
+  it("更小周期确认开仓之后的价格走向时，开仓当根可以止盈", () => {
+    const bars: PricePoint[] = [
+      { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "12/01 09:45", price: "9.80", high: "10.20", low: "9.70", open: "9.90" },
+      { time: "12/01 10:00", price: "9.85", high: "9.90", low: "9.82", open: "9.85" },
+    ];
+    const pathSeries: PricePoint[] = [
+      { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "12/01 09:35", price: "9.80", high: "9.88", low: "9.70", open: "9.90" },
+      { time: "12/01 09:40", price: "10.10", high: "10.20", low: "9.90", open: "9.90" },
+      { time: "12/01 09:45", price: "9.80", high: "9.90", low: "9.75", open: "10.10" },
+    ];
+    const r = runAutoT({ ...forward(), pathSeries }, bars);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].openTime).toBe("12/01 09:45");
+    expect(r.cycles[0].closeTime).toBe("12/01 09:45");
+    expect(r.cycles[0].closeReason).toBe("达到涨跌幅度（盘中触价）");
+    expect(r.diagnostics[1].closed).toBe("达到涨跌幅度（盘中触价）");
+  });
+
+  it("止盈只出现在开仓那根更小周期时，开仓当根不平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "12/01 09:45", price: "9.80", high: "10.20", low: "9.70", open: "9.90" },
+      { time: "12/01 10:00", price: "9.85", high: "9.90", low: "9.82", open: "9.85" },
+    ];
+    const pathSeries: PricePoint[] = [
+      { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "12/01 09:35", price: "9.80", high: "10.20", low: "9.70", open: "9.90" },
+      { time: "12/01 09:40", price: "9.82", high: "9.90", low: "9.78", open: "9.80" },
+      { time: "12/01 09:45", price: "9.80", high: "9.88", low: "9.76", open: "9.82" },
+    ];
+    const r = runAutoT({ ...forward(), pathSeries }, bars);
+    expect(r.diagnostics[1].action).toBe("正T买入");
+    expect(r.diagnostics[1].closed).toBeNull();
+    expect(r.diagnostics[1].exitDetail).toContain("开仓当根不止盈");
+    expect(r.diagnostics[1].exitDetail).toContain("更小周期未确认开仓后的价格走向");
+    expect(r.cycles[0]?.closeTime).not.toBe("12/01 09:45");
+  });
+
+  it("更小周期没有覆盖到主周期结束时刻时，开仓当根不平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "12/01 09:45", price: "9.80", high: "10.20", low: "9.70", open: "9.90" },
+      { time: "12/01 10:00", price: "9.85", high: "9.90", low: "9.82", open: "9.85" },
+    ];
+    const pathSeries: PricePoint[] = [
+      { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "12/01 09:35", price: "9.80", high: "9.88", low: "9.70", open: "9.90" },
+      { time: "12/01 09:40", price: "10.10", high: "10.20", low: "9.90", open: "9.90" },
+    ];
+    const r = runAutoT({ ...forward(), pathSeries }, bars);
+    expect(r.diagnostics[1].action).toBe("正T买入");
+    expect(r.diagnostics[1].closed).toBeNull();
+    expect(r.diagnostics[1].exitDetail).toContain("缺少更小周期");
+    expect(r.diagnostics[1].exitDetail).toContain("开仓当根不止损");
   });
 
   it("开仓当根即使触及止损也不平仓，默认冷却2根后才允许止损", () => {
@@ -1103,10 +1195,41 @@ describe("平仓规则组（独立规则参数）", () => {
   const withRules = (over: Partial<AutoTConfig> = {}) =>
     cfg({ direction: "forward", rules: entry, deviation: "0.5", maxCycles: 1, ...over });
 
-  it("开仓当根止盈可以平仓，同根触及止损也不改为止损", () => {
+  it("没有更小周期时，开仓当根止盈也不平仓，止损仍留到后续K线", () => {
     const r = runAutoT(
       withRules({
         exitComposite: true,
+        exitGroups: [
+          {
+            logic: "or",
+            rules: [
+              { kind: "move", threshold: "1.5" },
+              { kind: "stop", threshold: "1" },
+            ],
+          },
+        ],
+      }),
+      [
+        { time: "09/15 09:30", price: "10" },
+        { time: "09/15 09:45", price: "9.9", high: "10.20", low: "9.70", open: "9.85" },
+        { time: "09/15 10:00", price: "9.95", high: "10.00", low: "9.90" },
+      ],
+    );
+    expect(r.diagnostics[1].action).toBe("正T买入");
+    expect(r.diagnostics[1].closed).toBeNull();
+    expect(r.cycles[0]?.closeTime).not.toBe("09/15 09:45");
+    expect(r.cycles[0]?.closeReason ?? "").not.toContain("止损");
+  });
+
+  it("更小周期在开仓之后确认止盈时，同根触及止损也不改为止损", () => {
+    const r = runAutoT(
+      withRules({
+        exitComposite: true,
+        pathSeries: [
+          { time: "09/15 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+          { time: "09/15 09:40", price: "9.80", high: "9.86", low: "9.70", open: "9.85" },
+          { time: "09/15 09:45", price: "10.10", high: "10.20", low: "9.90", open: "9.90" },
+        ],
         exitGroups: [
           {
             logic: "or",
@@ -1127,7 +1250,7 @@ describe("平仓规则组（独立规则参数）", () => {
     expect(r.cycles[0].openTime).toBe("09/15 09:45");
     expect(r.cycles[0].closeTime).toBe("09/15 09:45");
     expect(r.cycles[0].closeReason).toContain("达到涨跌幅度");
-    expect(r.cycles[0].closePrice).toBe("10.00");
+    expect(r.cycles[0].closeReason).not.toContain("止损");
     expect(r.diagnostics[1].closed).toContain("达到涨跌幅度");
   });
 
@@ -1920,21 +2043,31 @@ describe("时间平仓（天）与隔夜持仓", () => {
 });
 
 describe("开仓冷却", () => {
-  const volumeOnly = { change: false, changeThreshold: "0", volume: true, volumeMultiple: "3", deviation: false };
+  const changeOnly = { change: true, changeThreshold: "1.5", volume: false, volumeMultiple: "0", deviation: false };
   const bars: PricePoint[] = [
-    { time: "T0", price: "10", volume: "100" },
-    { time: "T1", price: "9.7", high: "9.90", low: "9.70", volume: "400" },
-    { time: "T2", price: "9.4", high: "9.50", low: "9.40", volume: "1600" },
-    { time: "T3", price: "9.1", high: "9.20", low: "9.10", volume: "6000" },
+    { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+    { time: "12/01 09:45", price: "9.70", high: "10.00", low: "9.65", open: "9.90" },
+    { time: "12/01 10:00", price: "9.40", high: "9.70", low: "9.35", open: "9.55" },
+    { time: "12/01 10:15", price: "9.10", high: "9.40", low: "9.05", open: "9.25" },
+  ];
+  // 每根主周期先在更小周期触及开仓价，随后的更小周期才确认止盈。
+  const pathSeries: PricePoint[] = [
+    { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+    { time: "12/01 09:40", price: "9.70", high: "9.80", low: "9.65", open: "9.90" },
+    { time: "12/01 09:45", price: "9.96", high: "10.00", low: "9.70", open: "9.72" },
+    { time: "12/01 09:55", price: "9.40", high: "9.50", low: "9.35", open: "9.55" },
+    { time: "12/01 10:00", price: "9.66", high: "9.70", low: "9.40", open: "9.42" },
+    { time: "12/01 10:10", price: "9.10", high: "9.20", low: "9.05", open: "9.25" },
+    { time: "12/01 10:15", price: "9.36", high: "9.40", low: "9.10", open: "9.12" },
   ];
 
   it("默认冷却1根：A根开仓后，A+1才能再开仓", () => {
     const r = runAutoT(
-      cfg({ direction: "forward", movePercent: "1", rules: volumeOnly, forceCloseAtEnd: false }),
+      cfg({ direction: "forward", movePercent: "1", rules: changeOnly, forceCloseAtEnd: false, pathSeries }),
       bars,
     );
     const opens = r.trades.filter((trade) => trade.reason.includes("正T买入"));
-    expect(opens.map((trade) => trade.time)).toEqual(["T1", "T2", "T3"]);
+    expect(opens.map((trade) => trade.time)).toEqual(["12/01 09:45", "12/01 10:00", "12/01 10:15"]);
     expect(r.diagnostics[1].detail + r.diagnostics[1].action).toContain("正T买入");
   });
 
@@ -1943,14 +2076,15 @@ describe("开仓冷却", () => {
       cfg({
         direction: "forward",
         movePercent: "1",
-        rules: volumeOnly,
+        rules: changeOnly,
         openCooldownBars: 2,
         forceCloseAtEnd: false,
+        pathSeries,
       }),
       bars,
     );
     const opens = r.trades.filter((trade) => trade.reason.includes("正T买入"));
-    expect(opens.map((trade) => trade.time)).toEqual(["T1", "T3"]);
+    expect(opens.map((trade) => trade.time)).toEqual(["12/01 09:45", "12/01 10:15"]);
     expect(r.diagnostics[2].blocked).toContain("开仓冷却中");
     expect(() =>
       runAutoT(cfg({ direction: "forward", openCooldownBars: -1 }), bars),
@@ -1961,8 +2095,9 @@ describe("开仓冷却", () => {
     const config = cfg({
       direction: "forward",
       movePercent: "1",
-      rules: volumeOnly,
+      rules: changeOnly,
       forceCloseAtEnd: false,
+      pathSeries,
     });
     const full = runAutoT(config, bars);
     const first = runAutoT(config, bars.slice(0, 2));

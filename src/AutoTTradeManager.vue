@@ -78,7 +78,7 @@ function openTrade() {
     ...trades.value,
   ];
   form.note = "";
-  status.value = `已手动开仓：${form.direction === "forward" ? "正T买入" : "反T卖出"} ${qty} 股 @ ${price}，请在右侧「未平仓持仓」查看`;
+  status.value = `已手动开仓：${form.direction === "forward" ? "正T买入" : "反T卖出"} ${qty} 股 @ ${price}，请在右侧「持仓」查看`;
 }
 
 const isDue = (trade: ManualTrade) => manualDaysHeld(trade) >= holdDays.value;
@@ -122,13 +122,13 @@ const isDue = (trade: ManualTrade) => manualDaysHeld(trade) >= holdDays.value;
     </div>
     <p v-if="status" class="tm-status">{{ status }}</p>
     <p v-if="openForSecurity.length" class="tm-hint">
-      已开仓记录显示在右侧「未平仓持仓」；持有满 {{ holdDays }} 天会标记为到期参考（
+      已开仓记录显示在右侧「持仓」；持有满 {{ holdDays }} 天会标记为到期参考（
       <span v-for="trade in openForSecurity" :key="trade.id" class="tm-tag" :class="{ due: isDue(trade) }">
         {{ trade.openTime }} {{ isDue(trade) ? "已到期" : `第${manualDaysHeld(trade)}天` }}
       </span>
       ）。
     </p>
-    <p v-else class="tm-empty">手动开仓后会在右侧「未平仓持仓（可跨日）」显示，开仓原因为「手动开仓」。</p>
+    <p v-else class="tm-empty">手动开仓后会在右侧「持仓」显示，开仓原因为「手动开仓」。</p>
   </div>
 </template>
 

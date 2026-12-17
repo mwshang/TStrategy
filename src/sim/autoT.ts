@@ -229,6 +229,14 @@ export interface AutoTConfig {
    * already-closed bar of that period to avoid look-ahead bias.
    */
   streakSeries?: Record<string, PricePoint[]>;
+  /**
+   * 历史回测用的更小周期K线，用来还原开仓当根的盘中先后顺序。
+   * 15分钟可用1分钟或5分钟。回测得不到更小周期时，开仓当根不止盈也不止损。
+   * 实时模式不使用这项，按已经走出的价格判断。
+   */
+  pathSeries?: PricePoint[];
+  /** 只评估最后一根时，上一根主周期K线的结束时间，用来截取当根的更小周期。 */
+  pathBefore?: string;
   /** Continue from a previous live checkpoint instead of replaying earlier bars. */
   resume?: AutoTResume;
 }
@@ -406,6 +414,22 @@ function clockMinutes(text: string | undefined, fallback: string, label: string)
 const formatClock = (minutes: number) =>
   `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 
+/** Trading-day key. Accepts "YYYY/MM/DD", "YYYY-MM-DD", and legacy "MM/DD". */
+export function barDayKey(time: string): string {
+  const raw = time.trim();
+  const iso = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/.exec(raw);
+  if (iso)
+    return `${iso[1]}/${iso[2].padStart(2, "0")}/${iso[3].padStart(2, "0")}`;
+  const md = /^(\d{1,2})\/(\d{1,2})/.exec(raw);
+  if (md) return `${md[1].padStart(2, "0")}/${md[2].padStart(2, "0")}`;
+  return raw;
+}
+
+/** Daily bars are a date only: "YYYY/MM/DD", "YYYY-MM-DD", or legacy "MM/DD". */
+export function isDailyBarTime(time: string): boolean {
+  return /^(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}$/.test(time.trim());
+}
+
 /** Extract the time of day from "MM/DD HH:MM", "HH:MM:SS" or "HH:MM". */
 function barClock(time: string): number | null {
   const m = /(?:^|\s)(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(time);
@@ -425,8 +449,17 @@ function calendarDay(time: string): number | null {
   const daysBefore = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
   return daysBefore[month - 1] + day;
 }
+function calendarStamp(time: string): number | null {
+  const iso = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})/.exec(time.trim());
+  if (!iso) return null;
+  return Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])) / 86400000;
+}
+
 /** Elapsed calendar days between two bar times; handles the year rollover. */
 function elapsedCalendarDays(openTime: string, nowTime: string): number {
+  const fromStamp = calendarStamp(openTime);
+  const toStamp = calendarStamp(nowTime);
+  if (fromStamp !== null && toStamp !== null) return Math.max(0, toStamp - fromStamp);
   const from = calendarDay(openTime);
   const to = calendarDay(nowTime);
   if (from === null || to === null) return 0;
@@ -509,7 +542,7 @@ function buildStreakSeries(points: PricePoint[], period?: string): StreakSeries 
   const starts: number[] = [];
   let activeDay = "";
   points.forEach((p, i) => {
-    const day = p.time.slice(0, 5);
+    const day = barDayKey(p.time);
     if (day !== activeDay) {
       activeDay = day;
       starts.push(i);
@@ -530,7 +563,13 @@ function seriesTimeline(points: PricePoint[]): number[] {
   let prevMonth = 0;
   let prevDay = "";
   for (const p of points) {
-    const day = p.time.slice(0, 5);
+    const day = barDayKey(p.time);
+    const dated = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(day);
+    if (dated) {
+      keys.push(Number(dated[1]) * 400 + Number(dated[2]) * 32 + Number(dated[3]));
+      prevDay = day;
+      continue;
+    }
     const month = Number(day.slice(0, 2));
     const date = Number(day.slice(3, 5));
     if (prevDay && day !== prevDay && Number.isFinite(month) && month < prevMonth) year += 1;
@@ -557,7 +596,7 @@ function alignStreakIndices(main: PricePoint[], aux: PricePoint[], auxPeriod?: s
   const mainDays = seriesTimeline(main);
   const auxDays = seriesTimeline(aux);
   const shift =
-    main.length && aux.length && main[main.length - 1].time.slice(0, 5) === aux[aux.length - 1].time.slice(0, 5)
+    main.length && aux.length && barDayKey(main[main.length - 1].time) === barDayKey(aux[aux.length - 1].time)
       ? mainDays[mainDays.length - 1] - auxDays[auxDays.length - 1]
       : 0;
   const aligned: (number | null)[] = [];
@@ -655,6 +694,86 @@ function touchFillPrice(
   if (openPx.lte(trigger)) return Decimal.max(openPx, low);
   if (low.lte(trigger)) return Decimal.max(Decimal.min(trigger, high), low);
   return null;
+}
+
+/** 开仓价按阈值取整后的止盈价或止损价，与引擎盘中触价使用同一口径。 */
+export function positionExitPrice(
+  openPrice: string,
+  percent: string,
+  type: "forward" | "reverse",
+  asset: Asset,
+  adverse = false,
+): string {
+  const target = exitTargetPrice(D(openPrice), D(percent), type, asset, adverse);
+  return target.toFixed(asset === "stock" ? 2 : 3);
+}
+
+/**
+ * 配对和持仓里的开平仓时间。已有年份时保留 YYYY/MM/DD。
+ * 旧的 MM/DD 用K线补年份；同一天跨年时取序列里最晚的那一年，避免刷新后年份消失。
+ */
+export function formatTradeTime(time: string, series: Array<{ time: string }> = []): string {
+  const raw = time.trim();
+  if (!raw || raw === "—") return raw || "—";
+  const dated = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?/.exec(raw);
+  if (dated) {
+    const day = `${dated[1]}/${dated[2].padStart(2, "0")}/${dated[3].padStart(2, "0")}`;
+    return dated[4] ? `${day} ${dated[4].padStart(2, "0")}:${dated[5]}` : day;
+  }
+  const legacy = /^(\d{1,2})\/(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?/.exec(raw);
+  if (!legacy) return raw;
+  const month = legacy[1].padStart(2, "0");
+  const day = legacy[2].padStart(2, "0");
+  const clock = legacy[3] ? `${legacy[3].padStart(2, "0")}:${legacy[4]}` : "";
+  let best = "";
+  for (const point of series) {
+    const key = barDayKey(point.time);
+    const hit = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(key);
+    if (!hit || hit[2] !== month || hit[3] !== day) continue;
+    if (clock && !point.time.includes(clock)) continue;
+    const stamped = clock ? `${hit[1]}/${month}/${day} ${clock}` : `${hit[1]}/${month}/${day}`;
+    if (stamped > best) best = stamped;
+  }
+  return best || raw;
+}
+
+/** 把一次模拟结果里的开平仓时间写成带年份的稳定文本。 */
+export function stampResultTimes<T extends {
+  cycles: Array<{ openTime: string; closeTime: string }>;
+  openPosition: { openTime: string; lastTime: string } | null;
+  trades?: Array<{ time: string }>;
+}>(result: T, series: Array<{ time: string }>): T {
+  const stamp = (time: string) => formatTradeTime(time, series);
+  let changed = false;
+  const cycles = result.cycles.map((cycle) => {
+    const openTime = stamp(cycle.openTime);
+    const closeTime = stamp(cycle.closeTime);
+    if (openTime === cycle.openTime && closeTime === cycle.closeTime) return cycle;
+    changed = true;
+    return { ...cycle, openTime, closeTime };
+  });
+  const openPosition = result.openPosition
+    ? {
+        ...result.openPosition,
+        openTime: stamp(result.openPosition.openTime),
+        lastTime: stamp(result.openPosition.lastTime),
+      }
+    : null;
+  if (
+    openPosition &&
+    result.openPosition &&
+    (openPosition.openTime !== result.openPosition.openTime ||
+      openPosition.lastTime !== result.openPosition.lastTime)
+  )
+    changed = true;
+  const trades = result.trades?.map((trade) => {
+    const time = stamp(trade.time);
+    if (time === trade.time) return trade;
+    changed = true;
+    return { ...trade, time };
+  });
+  if (!changed) return result;
+  return { ...result, cycles, openPosition, ...(trades ? { trades } : {}) };
 }
 
 function exitTargetPrice(
@@ -1126,7 +1245,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
   const barChangePct = (i: number): Decimal | null => changeAt(i, num(points[i].price, "价格"));
 
-  const isDailyBar = (time: string) => /^\d{2}\/\d{2}$/.test(time);
+  const isDailyBar = (time: string) => isDailyBarTime(time);
   const dailySeries = points.length > 0 && points.every((point) => isDailyBar(point.time));
 
   /** This bar's traded volume (increment of the day's cumulative series), in lots. */
@@ -1176,9 +1295,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     });
   }
   const formingDailyBar = (i: number): PricePoint => {
-    const day = points[i].time.slice(0, 5);
+    const day = barDayKey(points[i].time);
     let start = i;
-    while (start > 0 && points[start - 1].time.slice(0, 5) === day) start--;
+    while (start > 0 && barDayKey(points[start - 1].time) === day) start--;
     let high = barHighPx(start);
     let low = barLowPx(start);
     for (let k = start + 1; k <= i; k++) {
@@ -1203,7 +1322,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (
       aux &&
       period === "day" &&
-      series.points[index]?.time.slice(0, 5) === points[i].time.slice(0, 5)
+      barDayKey(series.points[index]?.time ?? "") === barDayKey(points[i].time)
     ) {
       const formed = series.points.slice();
       formed[index] = formingDailyBar(i);
@@ -1214,7 +1333,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
   /** Each group evaluates its own rule instances; groups are OR'ed. Time is a
    * regular rule with its own windows, unless legacy global windows are used. */
-  type EntryHit = { reasons: string[]; fill: string };
+  type EntryHit = { reasons: string[]; fill: string; triggers: Decimal[]; logic: "and" | "or" };
   const entryFillFromTriggers = (
     type: "forward" | "reverse",
     i: number,
@@ -1238,6 +1357,165 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (!hits.length) return formatPrice(close);
     hits.sort((a, b) => a.trigger.minus(openPx).abs().comparedTo(b.trigger.minus(openPx).abs()));
     return formatPrice(hits[0].fill);
+  };
+
+  /**
+   * 更小周期只解释开仓当根的先后顺序，不参与开仓规则本身。
+   * 已收盘的主周期K线必须被更小周期走到同一结束时刻；当日未收盘的最后一根可以只走到目前已有的更小周期。
+   */
+  const pathPoints = Array.isArray(config.pathSeries) ? config.pathSeries : [];
+  const pathDays = seriesTimeline(pathPoints);
+  const mainDays = seriesTimeline(points);
+  const pathShift =
+    points.length &&
+    pathPoints.length &&
+    barDayKey(points[points.length - 1].time) === barDayKey(pathPoints[pathPoints.length - 1].time)
+      ? mainDays[mainDays.length - 1] - pathDays[pathDays.length - 1]
+      : 0;
+  const mainBarKey = (i: number) =>
+    mainDays[i] * 1440 + (isDailyBar(points[i].time) ? SESSION_END_MIN : seriesClock(points[i].time));
+  const pathBarKey = (j: number) => (pathDays[j] + pathShift) * 1440 + seriesClock(pathPoints[j].time);
+  const pathSlice = (i: number): number[] | null => {
+    if (!pathPoints.length) return null;
+    if (!isDailyBar(points[i].time) && barClock(points[i].time) === null) return null;
+    const end = mainBarKey(i);
+    const day = barDayKey(points[i].time);
+    let before: number | null = null;
+    if (i > 0 && barDayKey(points[i - 1].time) === day && !isDailyBar(points[i].time))
+      before = mainBarKey(i - 1);
+    else if (
+      config.pathBefore &&
+      barDayKey(config.pathBefore) === day &&
+      !isDailyBar(points[i].time)
+    ) {
+      before = mainDays[i] * 1440 + seriesClock(config.pathBefore);
+    }
+    const ids: number[] = [];
+    for (let j = 0; j < pathPoints.length; j++) {
+      if (pathDays[j] + pathShift !== mainDays[i]) continue;
+      const key = pathBarKey(j);
+      if (before !== null && key <= before) continue;
+      if (key > end) continue;
+      ids.push(j);
+    }
+    if (!ids.length) return null;
+    const forming = Boolean(config.lastSessionOpen) && i === points.length - 1;
+    if (!forming) {
+      const lastClock = seriesClock(pathPoints[ids[ids.length - 1]].time);
+      const need = isDailyBar(points[i].time) ? SESSION_END_MIN : seriesClock(points[i].time);
+      if (lastClock !== need) return null;
+    }
+    return ids;
+  };
+  const pathOpenPx = (j: number) =>
+    pathPoints[j].open ? num(pathPoints[j].open!, "开盘价") : num(pathPoints[j].price, "价格");
+  const pathHighPx = (j: number) =>
+    pathPoints[j].high ? num(pathPoints[j].high!, "最高价") : num(pathPoints[j].price, "价格");
+  const pathLowPx = (j: number) =>
+    pathPoints[j].low ? num(pathPoints[j].low!, "最低价") : num(pathPoints[j].price, "价格");
+  const fillOnPathBar = (
+    type: "forward" | "reverse",
+    j: number,
+    triggers: Decimal[],
+    logic: "and" | "or",
+  ): string | null => {
+    if (!triggers.length) return formatPrice(num(pathPoints[j].price, "价格"));
+    const openPx = pathOpenPx(j);
+    const high = pathHighPx(j);
+    const low = pathLowPx(j);
+    const side = type === "reverse" ? "up" : "down";
+    if (logic === "and") {
+      const need = type === "reverse" ? Decimal.max(...triggers) : Decimal.min(...triggers);
+      const fill = touchFillPrice(need, openPx, high, low, side);
+      return fill ? formatPrice(fill) : null;
+    }
+    const hits = triggers
+      .map((trigger) => ({ trigger, fill: touchFillPrice(trigger, openPx, high, low, side) }))
+      .filter((item): item is { trigger: Decimal; fill: Decimal } => item.fill !== null);
+    if (!hits.length) return null;
+    hits.sort((a, b) => a.trigger.minus(openPx).abs().comparedTo(b.trigger.minus(openPx).abs()));
+    return formatPrice(hits[0].fill);
+  };
+  const locatePathEntry = (
+    type: "forward" | "reverse",
+    i: number,
+    hit: EntryHit,
+  ): { fill: string; entryPath: number } | null => {
+    const ids = pathSlice(i);
+    if (!ids) return null;
+    // 量比、时间这类信号在主周期走完才成立，开仓价仍用主周期成交价，当根没有后续更小周期可确认平仓。
+    if (!hit.triggers.length) return { fill: hit.fill, entryPath: ids[ids.length - 1] };
+    for (const id of ids) {
+      const fill = fillOnPathBar(type, id, hit.triggers, hit.logic);
+      if (fill) return { fill, entryPath: id };
+    }
+    return null;
+  };
+  /** 开仓所在的那根更小周期不能用来确认之后的价格走向。 */
+  const pathProfitAfter = (
+    leg: OpenLeg,
+    entryPath: number,
+    i: number,
+  ): { reason: string; price: string } | null => {
+    const ids = pathSlice(i);
+    if (!ids) return null;
+    const openPrice = D(leg.price);
+    for (const id of ids) {
+      if (id <= entryPath) continue;
+      const bar = pathPoints[id];
+      const close = num(bar.price, "价格");
+      const extremeText = leg.type === "forward" ? bar.high : bar.low;
+      const hasRange = extremeText != null && extremeText !== "";
+      const extreme = hasRange ? D(extremeText!) : close;
+      const movePct = (at: Decimal) =>
+        leg.type === "forward"
+          ? at.minus(openPrice).div(openPrice).mul(100)
+          : openPrice.minus(at).div(openPrice).mul(100);
+      const profitFill = (trigger: Decimal) =>
+        formatPrice(
+          touchFillPrice(
+            trigger,
+            pathOpenPx(id),
+            pathHighPx(id),
+            pathLowPx(id),
+            leg.type === "forward" ? "up" : "down",
+          ) ?? trigger,
+        );
+      if (exitCompositeMode) {
+        for (let gi = 0; gi < exitGroups.length; gi++) {
+          const group = exitGroups[gi];
+          const rules = exitRulesOf(group).filter((rule) => rule.kind !== "stop");
+          if (!rules.length) continue;
+          const checks = rules.map((rule) => {
+            if (rule.kind !== "move") return { rule, ok: false, fill: null as string | null };
+            const need = rule.threshold!;
+            const ok = movePct(close).gte(need) || (hasRange && movePct(extreme).gte(need));
+            const target = exitTargetPrice(openPrice, need, leg.type, config.asset);
+            return {
+              rule,
+              ok,
+              fill: ok ? (hasRange ? profitFill(target) : formatPrice(close)) : null,
+            };
+          });
+          const passed = checks.filter((c) => c.ok);
+          const hit = group.logic === "and" ? passed.length === checks.length && checks.length > 0 : passed.length > 0;
+          if (!hit) continue;
+          const moveHit = passed.find((c) => c.rule.kind === "move" && c.fill);
+          if (!moveHit?.fill) continue;
+          const prefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
+          return { reason: `${prefix}[${moveHit.rule.name || "达到涨跌幅度"}]`, price: moveHit.fill };
+        }
+        continue;
+      }
+      if (movePct(close).gte(minMove) || (hasRange && movePct(extreme).gte(minMove))) {
+        const target = exitTargetPrice(openPrice, minMove, leg.type, config.asset);
+        return {
+          reason: hasRange && movePct(extreme).gte(minMove) ? "达到涨跌幅度（盘中触价）" : "达到涨跌幅度",
+          price: hasRange ? profitFill(target) : formatPrice(close),
+        };
+      }
+    }
+    return null;
   };
 
   const entrySignal = (
@@ -1313,6 +1591,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       return {
         reasons: used.map((c) => c.reason),
         fill: entryFillFromTriggers(type, i, triggers, logic),
+        triggers,
+        logic,
       };
     };
 
@@ -1404,6 +1684,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         return {
           reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
           fill: entryFillFromTriggers(type, i, triggers, group.logic),
+          triggers,
+          logic: group.logic,
         };
       }
       return null;
@@ -1435,7 +1717,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             )
             .map(([, label]) => label)
             .join(group.logic === "and" ? "且" : "或");
-          return { reasons: [`组[${name}]`, ...hit.reasons], fill: hit.fill };
+          return { reasons: [`组[${name}]`, ...hit.reasons], fill: hit.fill, triggers: hit.triggers, logic: hit.logic };
         }
       }
       return null;
@@ -1983,8 +2265,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const forwardReasons = forwardHit?.reasons ?? null;
     const reverseReasons = reverseHit?.reasons ?? null;
 
+    const pathHit = (type: "forward" | "reverse", hit: EntryHit) =>
+      live ? null : locatePathEntry(type, i, hit);
     if (forwardHit) {
-      const fill: string = forwardHit.fill;
+      const located = pathHit("forward", forwardHit);
+      const fill: string = located?.fill ?? forwardHit.fill;
       const buy = calculateFee({
         asset: config.asset, side: "buy", price: fill, quantity: config.quantity, fees: config.fees,
       });
@@ -2005,7 +2290,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         notes.push(`${p.time} 现金不足，正T买入信号未执行`);
       }
     } else if (reverseHit) {
-      const fill: string = reverseHit.fill;
+      const located = pathHit("reverse", reverseHit);
+      const fill: string = located?.fill ?? reverseHit.fill;
       const sell = calculateFee({
         asset: config.asset, side: "sell", price: fill, quantity: config.quantity, fees: config.fees,
       });
@@ -2024,53 +2310,72 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       });
     }
 
-    // 开仓当根允许止盈，不允许止损。开仓价已经确定后，只按当根有利方向的最高/最低价判断止盈。
+    // 历史回测得不到开仓当根的盘中先后时，平仓价无法确认，当根不止盈也不止损。
+    // 实时模式按已经走出的价格判断，开仓当根可以止盈，仍然不止损。
     if (open && open.index === i && action) {
-      const openPrice = D(open.price);
-      const extremeText = open.type === "forward" ? p.high : p.low;
-      const hasRange = extremeText != null && extremeText !== "";
-      const extreme = hasRange ? D(extremeText!) : price;
-      const movePct = (at: Decimal) =>
-        open!.type === "forward"
-          ? at.minus(openPrice).div(openPrice).mul(100)
-          : openPrice.minus(at).div(openPrice).mul(100);
-      const profitFill = (trigger: Decimal) =>
-        formatPrice(touchFillPrice(trigger, trigger, barHighPx(i), barLowPx(i), open!.type === "forward" ? "up" : "down") ?? trigger);
+      const opened = open;
       let profitReason: string | null = null;
       let profitPrice: string | null = null;
-      if (exitCompositeMode) {
-        for (let gi = 0; gi < exitGroups.length && !profitReason; gi++) {
-          const group = exitGroups[gi];
-          const rules = exitRulesOf(group).filter((rule) => rule.kind !== "stop");
-          if (!rules.length) continue;
-          const checks = rules.map((rule) => {
-            if (rule.kind !== "move") return { rule, ok: false, fill: null as string | null };
-            const need = rule.threshold!;
-            const ok = movePct(price).gte(need) || (hasRange && movePct(extreme).gte(need));
-            const target = exitTargetPrice(openPrice, need, open!.type, config.asset);
-            return {
-              rule,
-              ok,
-              fill: ok ? (hasRange ? profitFill(target) : price.toFixed(config.asset === "stock" ? 2 : 3)) : null,
-            };
-          });
-          const passed = checks.filter((c) => c.ok);
-          const hit = group.logic === "and" ? passed.length === checks.length && checks.length > 0 : passed.length > 0;
-          if (!hit) continue;
-          const moveHit = passed.find((c) => c.rule.kind === "move" && c.fill);
-          if (!moveHit?.fill) continue;
-          const prefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
-          profitReason = `${prefix}[${moveHit.rule.name || "达到涨跌幅度"}]`;
-          profitPrice = moveHit.fill;
+      let sameBarText = "";
+      if (live) {
+        const openPrice = D(opened.price);
+        const extremeText = opened.type === "forward" ? p.high : p.low;
+        const hasRange = extremeText != null && extremeText !== "";
+        const extreme = hasRange ? D(extremeText!) : price;
+        const movePct = (at: Decimal) =>
+          opened.type === "forward"
+            ? at.minus(openPrice).div(openPrice).mul(100)
+            : openPrice.minus(at).div(openPrice).mul(100);
+        const profitFill = (trigger: Decimal) =>
+          formatPrice(
+            touchFillPrice(trigger, trigger, barHighPx(i), barLowPx(i), opened.type === "forward" ? "up" : "down") ??
+              trigger,
+          );
+        if (exitCompositeMode) {
+          for (let gi = 0; gi < exitGroups.length && !profitReason; gi++) {
+            const group = exitGroups[gi];
+            const rules = exitRulesOf(group).filter((rule) => rule.kind !== "stop");
+            if (!rules.length) continue;
+            const checks = rules.map((rule) => {
+              if (rule.kind !== "move") return { rule, ok: false, fill: null as string | null };
+              const need = rule.threshold!;
+              const ok = movePct(price).gte(need) || (hasRange && movePct(extreme).gte(need));
+              const target = exitTargetPrice(openPrice, need, opened.type, config.asset);
+              return {
+                rule,
+                ok,
+                fill: ok ? (hasRange ? profitFill(target) : price.toFixed(config.asset === "stock" ? 2 : 3)) : null,
+              };
+            });
+            const passed = checks.filter((c) => c.ok);
+            const hit = group.logic === "and" ? passed.length === checks.length && checks.length > 0 : passed.length > 0;
+            if (!hit) continue;
+            const moveHit = passed.find((c) => c.rule.kind === "move" && c.fill);
+            if (!moveHit?.fill) continue;
+            const prefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
+            profitReason = `${prefix}[${moveHit.rule.name || "达到涨跌幅度"}]`;
+            profitPrice = moveHit.fill;
+          }
+        } else if (movePct(price).gte(minMove) || (hasRange && movePct(extreme).gte(minMove))) {
+          const target = exitTargetPrice(openPrice, minMove, opened.type, config.asset);
+          profitReason = hasRange && movePct(extreme).gte(minMove) ? "达到涨跌幅度（盘中触价）" : "达到涨跌幅度";
+          profitPrice = hasRange ? profitFill(target) : p.price;
         }
-      } else if (movePct(price).gte(minMove) || (hasRange && movePct(extreme).gte(minMove))) {
-        const target = exitTargetPrice(openPrice, minMove, open.type, config.asset);
-        profitReason = hasRange && movePct(extreme).gte(minMove) ? "达到涨跌幅度（盘中触价）" : "达到涨跌幅度";
-        profitPrice = hasRange ? profitFill(target) : p.price;
+        sameBarText = profitReason
+          ? `开仓当根止盈 ${profitReason}✓ · 开仓当根不止损`
+          : "开仓当根止盈✗ · 开仓当根不止损";
+      } else {
+        const hit = opened.type === "forward" ? forwardHit : reverseHit;
+        const located = hit ? locatePathEntry(opened.type, i, hit) : null;
+        const profit = located ? pathProfitAfter(opened, located.entryPath, i) : null;
+        profitReason = profit?.reason ?? null;
+        profitPrice = profit?.price ?? null;
+        sameBarText = profit
+          ? `开仓当根止盈 ${profit.reason}✓ · 开仓当根不止损`
+          : located
+            ? "开仓当根不止盈 · 更小周期未确认开仓后的价格走向 · 开仓当根不止损"
+            : "开仓当根不止盈 · 缺少更小周期，无法确认平仓价 · 开仓当根不止损";
       }
-      const sameBarText = profitReason
-        ? `开仓当根止盈 ${profitReason}✓ · 开仓当根不止损`
-        : "开仓当根止盈✗ · 开仓当根不止损";
       exitDetail = exitDetail ? `${exitDetail} · ${sameBarText}` : sameBarText;
       detailParts.push(sameBarText);
       if (profitReason && profitPrice) {
@@ -2178,7 +2483,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     notes.push("最新交易日尚未收盘：最后一根K线不是收盘价，当日不强制平仓，允许在该根继续开仓。");
   if (points.some((p) => p.high != null || p.low != null))
     notes.push(
-      "模拟实盘：开仓按K线最高/最低价相对前收的涨跌幅判断，触及阈值即按触发价成交（开盘已越过则按开盘价）；平仓同样在盘中触及目标价时按目标价成交，不用收盘价。开仓当根可以止盈平仓，不允许止损平仓。",
+      live
+        ? "模拟实盘：开仓按K线最高/最低价相对前收的涨跌幅判断，触及阈值即按触发价成交（开盘已越过则按开盘价）；平仓同样在盘中触及目标价时按目标价成交，不用收盘价。实时模式按已经走出的价格判断，开仓当根可以止盈，不允许止损。"
+        : "历史回测：开仓按K线最高/最低价相对前收的涨跌幅判断，触及阈值即按触发价成交（开盘已越过则按开盘价）；平仓同样在盘中触及目标价时按目标价成交，不用收盘价。开仓当根只有在更小周期K线确认开仓之后的价格走向时才允许止盈；得不到更小周期时，无法确认平仓价，开仓当根不止盈也不止损。",
     );
   if (entryRanges.length)
     notes.push(

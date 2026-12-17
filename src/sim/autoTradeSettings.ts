@@ -45,8 +45,10 @@ export interface AutoTradeSettings {
   startPrice: string;
   volatility: string;
   seed: string;
-  /** 回测/实时K线数据源：eastmoney / sina / tencent / chart。 */
+  /** 回测/实时K线数据源：auto / eastmoney / sina / tencent / chart。 */
   klineProvider: string;
+  /** 首次读取的K线根数，默认 1000。之后的刷新只取最新一根再合并。 */
+  klineLength: string;
 }
 
 export type RuleScopeConfig = "entry" | "exit" | "both";
@@ -401,8 +403,18 @@ export function autoTradeDefaults(firstId = "sh510300"): AutoTradeSettings {
     startPrice: "10.00",
     volatility: "0.004",
     seed: "20261214",
-    klineProvider: "tencent",
+    klineProvider: "auto",
+    klineLength: "1000",
   };
+}
+
+export const DEFAULT_KLINE_LENGTH = 1000;
+
+/** 把设置里的K线长度收成 1 到 10000 的整数。无效时用默认 1000。 */
+export function normalizeKlineLength(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_KLINE_LENGTH;
+  return Math.min(10000, Math.max(1, Math.floor(n)));
 }
 
 const STOP_COOLDOWN_DEFAULT_KEY = "t-calculator.autotrade.stop-cooldown-default.v2";
@@ -488,9 +500,9 @@ export function loadAutoTradeSettings(): AutoTradeSettings {
     if (typeof parsed.ruleGroups === "string")
       next.ruleGroups = encodeRuleGroups(parseRuleGroups(parsed.ruleGroups, next));
     next.exitRuleGroups = encodeExitGroups(parseExitGroups(next.exitRuleGroups, next));
-    if (next.klineProvider === "auto") next.klineProvider = defaults.klineProvider;
-    if (!["eastmoney", "sina", "tencent", "chart"].includes(next.klineProvider))
+    if (!["auto", "eastmoney", "sina", "tencent", "chart"].includes(next.klineProvider))
       next.klineProvider = defaults.klineProvider;
+    next.klineLength = String(normalizeKlineLength(next.klineLength));
     if (["both", "forward", "reverse"].includes(next.direction))
       return next as unknown as AutoTradeSettings;
     return defaults;
@@ -629,6 +641,15 @@ function readScopeMap(): Record<string, PeriodParams> {
   }
 }
 
+function readStoredLiveScopeMap(): Record<string, PeriodParams> {
+  try {
+    const raw = localStorage.getItem(LIVE_SCOPES_KEY);
+    return raw ? parseParamsMap(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
 function readLiveScopeMap(): Record<string, PeriodParams> {
   try {
     const raw = localStorage.getItem(LIVE_SCOPES_KEY);
@@ -675,6 +696,98 @@ export function loadActivePeriod(): string {
   } catch {
     return DEFAULT_PERIOD;
   }
+}
+
+const STRATEGY_BACKUP_FORMAT = "t-calculator-strategy-params";
+const SCOPE_KEY = /^(sh|sz)\d{6}\|(1|5|15|30|60|day)$/;
+
+export interface StrategyParamBackup {
+  format: typeof STRATEGY_BACKUP_FORMAT;
+  version: 1;
+  exportedAt: string;
+  active?: { securityId: string; period: string; mode: ParamMode };
+  backtest: Record<string, PeriodParams>;
+  live: Record<string, PeriodParams>;
+}
+
+function scopedParams(map: Record<string, PeriodParams>): Record<string, PeriodParams> {
+  const result: Record<string, PeriodParams> = {};
+  for (const [key, params] of Object.entries(map)) {
+    if (SCOPE_KEY.test(key)) result[key] = params;
+  }
+  return result;
+}
+
+/** 导出全部已保存的回测/实时策略参数。调用前应先把当前表单写回存档。 */
+export function buildStrategyParamBackup(active?: StrategyParamBackup["active"]): StrategyParamBackup {
+  return {
+    format: STRATEGY_BACKUP_FORMAT,
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    ...(active ? { active } : {}),
+    backtest: scopedParams(readScopeMap()),
+    live: scopedParams(readStoredLiveScopeMap()),
+  };
+}
+
+export function parseStrategyParamBackup(raw: string): StrategyParamBackup {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("策略参数文件无法读取");
+  }
+  if (!parsed || typeof parsed !== "object") throw new Error("不是策略参数文件");
+  const body = parsed as Record<string, unknown>;
+  if (body.format !== STRATEGY_BACKUP_FORMAT) throw new Error("不是策略参数文件");
+  const backtest = scopedParams(parseParamsMap(JSON.stringify(body.backtest ?? {})));
+  const live = scopedParams(parseParamsMap(JSON.stringify(body.live ?? {})));
+  if (!Object.keys(backtest).length && !Object.keys(live).length)
+    throw new Error("策略参数文件里没有可导入的参数");
+  const active = body.active;
+  const activeRecord =
+    active && typeof active === "object" ? (active as Record<string, unknown>) : null;
+  return {
+    format: STRATEGY_BACKUP_FORMAT,
+    version: 1,
+    exportedAt: typeof body.exportedAt === "string" ? body.exportedAt : "",
+    ...(activeRecord &&
+    typeof activeRecord.securityId === "string" &&
+    typeof activeRecord.period === "string" &&
+    (activeRecord.mode === "backtest" || activeRecord.mode === "live")
+      ? {
+          active: {
+            securityId: activeRecord.securityId,
+            period: activeRecord.period,
+            mode: activeRecord.mode,
+          },
+        }
+      : {}),
+    backtest,
+    live,
+  };
+}
+
+/** 导入时覆盖文件里出现的证券+周期，其余本机参数保留。 */
+export function mergeStrategyParamBackup(backup: StrategyParamBackup): {
+  backtest: number;
+  live: number;
+} {
+  const backtest = readScopeMap();
+  const live = readLiveScopeMap();
+  let backtestCount = 0;
+  let liveCount = 0;
+  for (const [key, params] of Object.entries(backup.backtest)) {
+    backtest[key] = params;
+    backtestCount += 1;
+  }
+  for (const [key, params] of Object.entries(backup.live)) {
+    live[key] = params;
+    liveCount += 1;
+  }
+  localStorage.setItem(SCOPES_KEY, JSON.stringify(backtest));
+  localStorage.setItem(LIVE_SCOPES_KEY, JSON.stringify(live));
+  return { backtest: backtestCount, live: liveCount };
 }
 
 export function saveActivePeriod(period: string): void {

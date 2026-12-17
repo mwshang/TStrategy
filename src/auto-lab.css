@@ -667,6 +667,12 @@
   gap: 8px;
   flex-wrap: wrap;
 }
+.lab-file {
+  display: none;
+}
+.section-heading .lab-quick {
+  margin-left: auto;
+}
 .lab-quick button,
 .lab-actions button {
   height: 32px;
