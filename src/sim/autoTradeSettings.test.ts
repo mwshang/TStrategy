@@ -18,6 +18,8 @@ import {
   encodeExitGroups,
   parseExitGroups,
   defaultExitGroups,
+  isExitOnlyKind,
+  ruleKindScope,
 } from "./autoTradeSettings";
 
 describe("按证券 + 周期隔离的做T参数", () => {
@@ -335,6 +337,13 @@ describe("平仓规则组持久化", () => {
     expect(parseExitGroups(encodeExitGroups(groups))).toEqual(
       parseExitGroups(encodeExitGroups(groups)),
     );
+  });
+
+  it("盈利规则只作为平仓规则保存，阈值不丢失", () => {
+    const groups = [{ logic: "or" as const, rules: [{ kind: "profit" as const, threshold: "1.8" }] }];
+    expect(parseExitGroups(encodeExitGroups(groups))).toEqual(groups);
+    expect(ruleKindScope("profit")).toBe("exit");
+    expect(isExitOnlyKind("profit")).toBe(true);
   });
 
   it("独立规则参数（浮度/时间段/根数）编解码不丢失", () => {

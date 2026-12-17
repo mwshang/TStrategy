@@ -906,7 +906,7 @@ describe("组合规则适用类型与子规则命名", () => {
     const exitOptions = exitKind.findAll("option").map((o) => o.attributes("value"));
     expect(exitOptions).toEqual([
       "change", "volume", "deviation", "time", "streak",
-      "move", "stop", "exitTime", "stagnation", "hold", "holdDays",
+      "move", "profit", "stop", "exitTime", "stagnation", "hold", "holdDays",
     ]);
     expect(wrapper.find(".lab-exit-rule-row .lab-rule-type").exists()).toBe(false);
 

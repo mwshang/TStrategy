@@ -4,6 +4,7 @@ import {
   calculateRoundTrip,
   priceInput,
   quantityInput,
+  solvePrice,
   tickSize,
   validateFees,
   type Asset,
@@ -35,11 +36,11 @@ export type AutoTDirection = "both" | "forward" | "reverse";
 
 export type AutoRuleScope = "entry" | "exit" | "both";
 export type AutoEntryRuleKind = "change" | "volume" | "deviation" | "time" | "streak" | "deadline";
-export type AutoExitRuleKind = "move" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
+export type AutoExitRuleKind = "move" | "profit" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
 export type AutoRuleKind = AutoEntryRuleKind | AutoExitRuleKind;
 
 const ENTRY_RULE_KINDS: AutoRuleKind[] = ["change", "volume", "deviation", "time", "streak", "deadline"];
-const EXIT_RULE_KINDS: AutoRuleKind[] = ["move", "exitTime", "stagnation", "stop", "hold", "holdDays"];
+const EXIT_RULE_KINDS: AutoRuleKind[] = ["move", "profit", "exitTime", "stagnation", "stop", "hold", "holdDays"];
 const ALL_RULE_KINDS: AutoRuleKind[] = [...ENTRY_RULE_KINDS, ...EXIT_RULE_KINDS];
 const RULE_SCOPES: AutoRuleScope[] = ["entry", "exit", "both"];
 
@@ -696,6 +697,49 @@ function touchFillPrice(
   return null;
 }
 
+/** 开仓价起算、扣费后净盈亏达到阈值时的平仓价。正T向上找卖出价，反T向下找回补价。 */
+export function positionProfitPrice(
+  openPrice: string,
+  percent: string,
+  type: "forward" | "reverse",
+  asset: Asset,
+  quantity: string,
+  fees: FeeProfile,
+): string | null {
+  const qty = quantityInput(quantity);
+  const base = D(openPrice).mul(qty);
+  const need = D(percent);
+  if (!base.gt(0) || need.lt(0)) return null;
+  const target = base.mul(need).div(100).toDecimalPlaces(2, Decimal.ROUND_CEIL);
+  return solvePrice({
+    asset,
+    quantity,
+    fees,
+    direction: type === "forward" ? "buy-first" : "sell-first",
+    anchor: openPrice,
+    target: target.toFixed(2),
+  });
+}
+
+function legProfitPct(
+  openPrice: string,
+  exitPrice: string,
+  type: "forward" | "reverse",
+  asset: Asset,
+  quantity: string,
+  fees: FeeProfile,
+): Decimal {
+  const trip = calculateRoundTrip({
+    asset,
+    buyPrice: type === "forward" ? openPrice : exitPrice,
+    sellPrice: type === "forward" ? exitPrice : openPrice,
+    quantity,
+    fees,
+  });
+  const base = D(openPrice).mul(quantityInput(quantity));
+  return base.gt(0) ? D(trip.net).div(base).mul(100) : D(0);
+}
+
 /** 开仓价按阈值取整后的止盈价或止损价，与引擎盘中触价使用同一口径。 */
 export function positionExitPrice(
   openPrice: string,
@@ -848,11 +892,11 @@ function validateRuleDef(rule: AutoRuleDef, label: string): void {
   const value = num(rule.threshold ?? "", `${label}参数`);
   if (value.lt(0)) throw new Error(`${label}参数不能为负`);
   if (
-    (rule.kind === "change" || rule.kind === "streak" || rule.kind === "move" || rule.kind === "stop") &&
+    (rule.kind === "change" || rule.kind === "streak" || rule.kind === "move" || rule.kind === "profit" || rule.kind === "stop") &&
     value.gt(50)
   )
     throw new Error(
-      `${label}${rule.kind === "move" || rule.kind === "stop" ? "浮度" : "涨跌幅"}须在 0 至 50 之间`,
+      `${label}${rule.kind === "move" || rule.kind === "profit" || rule.kind === "stop" ? "浮度" : "涨跌幅"}须在 0 至 50 之间`,
     );
   if (rule.kind === "deviation" && value.gt(20))
     throw new Error(`${label}偏离须在 0 至 20 之间`);
@@ -1487,23 +1531,34 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           const rules = exitRulesOf(group).filter((rule) => rule.kind !== "stop");
           if (!rules.length) continue;
           const checks = rules.map((rule) => {
-            if (rule.kind !== "move") return { rule, ok: false, fill: null as string | null };
+            if (rule.kind !== "move" && rule.kind !== "profit") return { rule, ok: false, fill: null as string | null };
             const need = rule.threshold!;
-            const ok = movePct(close).gte(need) || (hasRange && movePct(extreme).gte(need));
-            const target = exitTargetPrice(openPrice, need, leg.type, config.asset);
+            const profitAt = (at: Decimal) =>
+              rule.kind === "profit"
+                ? legProfitPct(leg.price, formatPrice(at), leg.type, config.asset, config.quantity, config.fees)
+                : movePct(at);
+            const ok = profitAt(close).gte(need) || (hasRange && profitAt(extreme).gte(need));
+            const targetText =
+              rule.kind === "profit"
+                ? positionProfitPrice(leg.price, need.toString(), leg.type, config.asset, config.quantity, config.fees)
+                : null;
+            const target = targetText ? D(targetText) : exitTargetPrice(openPrice, need, leg.type, config.asset);
             return {
               rule,
-              ok,
-              fill: ok ? (hasRange ? profitFill(target) : formatPrice(close)) : null,
+              ok: ok && (rule.kind !== "profit" || targetText !== null),
+              fill: ok && (rule.kind !== "profit" || targetText) ? (hasRange ? profitFill(target) : formatPrice(close)) : null,
             };
           });
           const passed = checks.filter((c) => c.ok);
           const hit = group.logic === "and" ? passed.length === checks.length && checks.length > 0 : passed.length > 0;
           if (!hit) continue;
-          const moveHit = passed.find((c) => c.rule.kind === "move" && c.fill);
+          const moveHit = passed.find((c) => (c.rule.kind === "move" || c.rule.kind === "profit") && c.fill);
           if (!moveHit?.fill) continue;
           const prefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
-          return { reason: `${prefix}[${moveHit.rule.name || "达到涨跌幅度"}]`, price: moveHit.fill };
+          return {
+            reason: `${prefix}[${moveHit.rule.name || (moveHit.rule.kind === "profit" ? "盈利" : "达到涨跌幅度")}]`,
+            price: moveHit.fill,
+          };
         }
         continue;
       }
@@ -1748,6 +1803,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           rule.kind === "deviation" ||
           rule.kind === "streak" ||
           rule.kind === "move" ||
+          rule.kind === "profit" ||
           rule.kind === "stop";
         const defaultBars = rule.kind === "hold" ? 4 : rule.kind === "holdDays" ? 5 : 3;
         return {
@@ -2090,7 +2146,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         const labels: Record<AutoRuleKind, string> = {
           change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
           time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓",
-          move: "达到涨跌幅度", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
+          move: "达到涨跌幅度", profit: "盈利", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
           stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
         };
         const detailGroups: string[] = [];
@@ -2112,6 +2168,27 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
                   ? liveExitFill(tgt, open!.type === "forward" ? "up" : "down")
                   : price.toFixed(digits);
               text = `浮度${movePct(hasRange ? extreme : price).toFixed(2)}%/${need}%`;
+            } else if (rule.kind === "profit") {
+              const need = rule.threshold!;
+              const profitAt = (at: Decimal) =>
+                legProfitPct(open!.price, formatPrice(at), open!.type, config.asset, config.quantity, config.fees);
+              const closeOk = profitAt(price).gte(need);
+              const intrabar = hasRange && profitAt(extreme).gte(need);
+              ok = closeOk || intrabar;
+              const targetText = positionProfitPrice(
+                open!.price,
+                need.toString(),
+                open!.type,
+                config.asset,
+                config.quantity,
+                config.fees,
+              );
+              if (ok && targetText)
+                moveFill = hasRange
+                  ? liveExitFill(D(targetText), open!.type === "forward" ? "up" : "down")
+                  : price.toFixed(digits);
+              else ok = false;
+              text = `盈利${profitAt(hasRange ? extreme : price).toFixed(2)}%/${need}%`;
             } else if (rule.kind === "stop") {
               const need = rule.threshold!;
               const cooled = held >= rule.stopCooldown;
@@ -2337,23 +2414,33 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             const rules = exitRulesOf(group).filter((rule) => rule.kind !== "stop");
             if (!rules.length) continue;
             const checks = rules.map((rule) => {
-              if (rule.kind !== "move") return { rule, ok: false, fill: null as string | null };
+              if (rule.kind !== "move" && rule.kind !== "profit") return { rule, ok: false, fill: null as string | null };
               const need = rule.threshold!;
-              const ok = movePct(price).gte(need) || (hasRange && movePct(extreme).gte(need));
-              const target = exitTargetPrice(openPrice, need, opened.type, config.asset);
+              const profitAt = (at: Decimal) =>
+                rule.kind === "profit"
+                  ? legProfitPct(opened.price, formatPrice(at), opened.type, config.asset, config.quantity, config.fees)
+                  : movePct(at);
+              const ok = profitAt(price).gte(need) || (hasRange && profitAt(extreme).gte(need));
+              const targetText =
+                rule.kind === "profit"
+                  ? positionProfitPrice(opened.price, need.toString(), opened.type, config.asset, config.quantity, config.fees)
+                  : null;
+              const target = targetText ? D(targetText) : exitTargetPrice(openPrice, need, opened.type, config.asset);
               return {
                 rule,
-                ok,
-                fill: ok ? (hasRange ? profitFill(target) : price.toFixed(config.asset === "stock" ? 2 : 3)) : null,
+                ok: ok && (rule.kind !== "profit" || targetText !== null),
+                fill: ok && (rule.kind !== "profit" || targetText)
+                  ? (hasRange ? profitFill(target) : price.toFixed(config.asset === "stock" ? 2 : 3))
+                  : null,
               };
             });
             const passed = checks.filter((c) => c.ok);
             const hit = group.logic === "and" ? passed.length === checks.length && checks.length > 0 : passed.length > 0;
             if (!hit) continue;
-            const moveHit = passed.find((c) => c.rule.kind === "move" && c.fill);
+            const moveHit = passed.find((c) => (c.rule.kind === "move" || c.rule.kind === "profit") && c.fill);
             if (!moveHit?.fill) continue;
             const prefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
-            profitReason = `${prefix}[${moveHit.rule.name || "达到涨跌幅度"}]`;
+            profitReason = `${prefix}[${moveHit.rule.name || (moveHit.rule.kind === "profit" ? "盈利" : "达到涨跌幅度")}]`;
             profitPrice = moveHit.fill;
           }
         } else if (movePct(price).gte(minMove) || (hasRange && movePct(extreme).gte(minMove))) {
@@ -2552,14 +2639,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const labels: Record<AutoRuleKind, string> = {
       change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
       time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓",
-      move: "达到涨跌幅度", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
+      move: "达到涨跌幅度", profit: "盈利", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
       stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
     };
     const text = exitGroups
       .map((group, index) => {
         const parts = exitRulesOf(group).map((rule) => {
           const label = rule.name || labels[rule.kind] || rule.kind;
-          if (rule.kind === "change" || rule.kind === "deviation" || rule.kind === "streak" || rule.kind === "move" || rule.kind === "stop")
+          if (rule.kind === "change" || rule.kind === "deviation" || rule.kind === "streak" || rule.kind === "move" || rule.kind === "profit" || rule.kind === "stop")
             return `${label} ${rule.threshold}%${rule.kind === "streak" ? `/${rule.bars || 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
           if (rule.kind === "volume") return `${label} ${rule.threshold}倍`;
           if (rule.kind === "time" || rule.kind === "exitTime")

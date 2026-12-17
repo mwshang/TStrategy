@@ -53,13 +53,13 @@ export interface AutoTradeSettings {
 
 export type RuleScopeConfig = "entry" | "exit" | "both";
 export type EntryRuleKindConfig = "change" | "volume" | "deviation" | "time" | "streak" | "deadline";
-export type ExitRuleKindConfig = "move" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
+export type ExitRuleKindConfig = "move" | "profit" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
 export type RuleKindConfig = EntryRuleKindConfig | ExitRuleKindConfig;
 export const RULE_KINDS: RuleKindConfig[] = [
   "change", "volume", "deviation", "time", "streak", "deadline",
-  "move", "exitTime", "stagnation", "stop", "hold", "holdDays",
+  "move", "profit", "exitTime", "stagnation", "stop", "hold", "holdDays",
 ];
-const EXIT_ONLY_KINDS: RuleKindConfig[] = ["move", "exitTime", "stagnation", "stop", "hold", "holdDays"];
+const EXIT_ONLY_KINDS: RuleKindConfig[] = ["move", "profit", "exitTime", "stagnation", "stop", "hold", "holdDays"];
 const RULE_SCOPES: RuleScopeConfig[] = ["entry", "exit", "both"];
 export function isExitOnlyKind(kind: RuleKindConfig): boolean {
   return EXIT_ONLY_KINDS.includes(kind);
@@ -83,7 +83,7 @@ export interface RuleDefConfig {
   name?: string;
   /** Where this sub-rule applies: entry, exit, or both. */
   type?: RuleScopeConfig;
-  /** Percent for change/deviation/streak/move/stop, multiple for volume. */
+  /** Percent for change/deviation/streak/move/profit/stop, multiple for volume. */
   threshold?: string;
   windows?: string;
   /** Consecutive bars for streak/stagnation/hold, or calendar days for holdDays. */

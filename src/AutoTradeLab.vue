@@ -48,6 +48,7 @@ import {
   formatTradeTime,
   stampResultTimes,
   positionExitPrice,
+  positionProfitPrice,
   closeOpenLegAtPrice,
   parseTimeWindows,
   encodeTimeWindows,
@@ -228,17 +229,17 @@ const tone = (value: string | null | undefined) =>
 const ruleShortLabels: Record<RuleKindConfig, string> = {
   change: "涨跌", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
   streak: "连续涨跌", deadline: "截止时间平仓",
-  move: "达到涨跌幅度", stop: "达到逆向止损", exitTime: "到达平仓时间",
+  move: "达到涨跌幅度", profit: "盈利", stop: "达到逆向止损", exitTime: "到达平仓时间",
   stagnation: "盈利回落平仓", hold: "时间止损（根）", holdDays: "时间平仓（天）",
 };
 const ruleOptionLabels: Record<RuleKindConfig, string> = {
   change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
   time: "时间窗口", streak: "连续涨跌（连X根 + 幅度）", deadline: "截止时间平仓（开仓用）",
-  move: "达到涨跌幅度（单股浮度）", stop: "逆向止损", exitTime: "到达平仓时间",
+  move: "达到涨跌幅度（单股浮度）", profit: "盈利（开仓价起算）", stop: "逆向止损", exitTime: "到达平仓时间",
   stagnation: "盈利回落平仓", hold: "时间止损（根）", holdDays: "时间平仓（天，可过夜）",
 };
 const ENTRY_KIND_OPTIONS: RuleKindConfig[] = ["change", "volume", "deviation", "time", "streak", "deadline"];
-const EXIT_KIND_OPTIONS: RuleKindConfig[] = ["move", "stop", "exitTime", "stagnation", "hold", "holdDays"];
+const EXIT_KIND_OPTIONS: RuleKindConfig[] = ["move", "profit", "stop", "exitTime", "stagnation", "hold", "holdDays"];
 
 function groupType(group: RuleGroupConfig): RuleScopeConfig {
   return group.type === "exit" || group.type === "both" ? group.type : "entry";
@@ -278,6 +279,8 @@ function ruleThresholdHint(rule: RuleDefConfig): string {
     return "价格偏离均价线的幅度，单位%。正T要求低于均价线，反T要求高于均价线。";
   if (rule.kind === "move")
     return "持仓浮盈达到该百分比即止盈。盘中触及目标价按目标价成交；开仓当根也可以止盈。";
+  if (rule.kind === "profit")
+    return "从开仓价起算，扣费后的净盈亏达到该百分比即平仓。正T看卖出价，反T看回补价。只用于平仓。";
   if (rule.kind === "stop")
     return "逆向止损浮度，单位%。正T跌破开仓价该比例、反T涨破开仓价该比例时止损。默认 1%。";
   return "该子规则的判断阈值。";
@@ -288,6 +291,7 @@ function ruleParamLabel(rule: RuleDefConfig): string {
   if (rule.kind === "streak") return "幅度 %";
   if (rule.kind === "holdDays") return "天数";
   if (rule.kind === "move" || rule.kind === "stop") return "浮度 %";
+  if (rule.kind === "profit") return "盈利 %";
   return "阈值 %";
 }
 /** 子规则参数输入框按内容长度自适应，最短 60px。 */
@@ -316,6 +320,8 @@ function ruleShortName(rule: RuleDefConfig, context: "entry" | "exit" = "entry")
       return `截止时间${rule.deadline ?? "14:45"}`;
     case "move":
       return `达到涨跌幅度${rule.threshold ?? ""}%`;
+    case "profit":
+      return `盈利${rule.threshold ?? ""}%`;
     case "stop":
       return `达到逆向止损${rule.threshold ?? ""}%/${rule.cooldownBars ?? 2}根冷却`;
     default:
@@ -473,6 +479,7 @@ function newRule(kind: RuleKindConfig = "change"): RuleDefConfig {
   if (kind === "deadline") return { kind, deadline: "14:45" };
   if (kind === "streak") return { kind, threshold: "5", bars: 3, period: period.value };
   if (kind === "move") return { kind, threshold: effectiveMovePercent.value };
+  if (kind === "profit") return { kind, threshold: "1.5" };
   if (kind === "stop") return { kind, threshold: settings.stopPercent || "1", cooldownBars: 2 };
   if (kind === "hold") return { kind, bars: Number(settings.maxHoldBars) || 4 };
   if (kind === "holdDays") return { kind, bars: 5 };
@@ -1832,9 +1839,23 @@ function nearestExitPrice(openPrice: string, type: "forward" | "reverse", kind: 
   for (const group of exitGroupRows.value) {
     if (group.enabled === false) continue;
     for (const rule of group.rules) {
-      if (rule.kind !== kind || !rule.threshold || !(Number(rule.threshold) > 0)) continue;
+      if (!rule.threshold || !(Number(rule.threshold) > 0)) continue;
       try {
-        prices.push(positionExitPrice(openPrice, rule.threshold, type, asset, kind === "stop"));
+        if (kind === "stop" && rule.kind === "stop")
+          prices.push(positionExitPrice(openPrice, rule.threshold, type, asset, true));
+        if (kind === "move" && rule.kind === "move")
+          prices.push(positionExitPrice(openPrice, rule.threshold, type, asset));
+        if (kind === "move" && rule.kind === "profit" && fees.value) {
+          const solved = positionProfitPrice(
+            openPrice,
+            rule.threshold,
+            type,
+            asset,
+            settings.quantity,
+            fees.value,
+          );
+          if (solved) prices.push(solved);
+        }
       } catch {
         /* 开仓价或阈值无效时跳过该档。 */
       }
@@ -1993,6 +2014,7 @@ const RULE_EXPLAIN: Record<RuleKindConfig, string> = {
   streak: "连续N根同向涨跌且幅度达标。前面各根看收盘价，当前这根看盘中最高/最低价；连跌触发正T、连涨触发反T，可指定K线周期。",
   deadline: "开仓后到达该时刻，若平仓规则未命中则按当根收盘价平仓（不是开仓信号）。",
   move: "持仓浮盈达到单股浮度阈值；盘中触及目标价即按目标价成交，不用收盘价。开仓当根也可以止盈平仓。",
+  profit: "从开仓价起算扣费后的净盈亏达到阈值即平仓。正T按卖出价、反T按回补价计算；盘中触及目标价按目标价成交。只用于平仓规则。",
   stop: "持仓浮亏达到逆向止损阈值即平仓，优先于盈利条件。冷却按开仓之后的K线根数计算，开仓当根不算。默认 2：开仓当根和下一根都不止损。",
   exitTime: "进入平仓时间窗口后按当根收盘价平仓。",
   stagnation: "出现过更有利价格后，连续N根K线未达浮度即平仓。",
@@ -2681,7 +2703,7 @@ const stepChart = computed(() => {
                   </div>
                   <div class="lab-rule-params">
                     <label
-                      v-if="rule.kind === 'change' || rule.kind === 'deviation' || rule.kind === 'volume' || rule.kind === 'move' || rule.kind === 'stop'"
+                      v-if="rule.kind === 'change' || rule.kind === 'deviation' || rule.kind === 'volume' || rule.kind === 'move' || rule.kind === 'profit' || rule.kind === 'stop'"
                       class="lab-field lab-field-inline lab-rule-param"
                       :title="ruleThresholdHint(rule)"
                     >

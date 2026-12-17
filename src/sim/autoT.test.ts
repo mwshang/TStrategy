@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import Decimal from "decimal.js";
-import { averageLine, demoPoints, formatTradeTime, positionExitPrice, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
+import { averageLine, demoPoints, formatTradeTime, positionExitPrice, positionProfitPrice, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
 import { calculateRoundTrip, type FeeProfile } from "../core/calculator";
 
 const fees: FeeProfile = {
@@ -1252,6 +1252,48 @@ describe("平仓规则组（独立规则参数）", () => {
     expect(r.cycles[0].closeReason).toContain("达到涨跌幅度");
     expect(r.cycles[0].closeReason).not.toContain("止损");
     expect(r.diagnostics[1].closed).toContain("达到涨跌幅度");
+  });
+
+  it("盈利规则按开仓价起算的扣费净盈亏平仓，价格浮度够了也不提前平", () => {
+    const openPrice = "9.85";
+    const priceTarget = positionExitPrice(openPrice, "1.5", "forward", "stock");
+    const profitTarget = positionProfitPrice(openPrice, "1.5", "forward", "stock", "100", fees);
+    expect(profitTarget).toBeTruthy();
+    expect(Number(profitTarget)).toBeGreaterThan(Number(priceTarget));
+    const r = runAutoT(
+      withRules({
+        quantity: "100",
+        rules: { change: true, changeThreshold: "1.5", volume: false, volumeMultiple: "0", deviation: false },
+        exitGroups: [{ logic: "or", rules: [{ kind: "profit", threshold: "1.5" }] }],
+      }),
+      [
+        { time: "09/15 09:30", price: "10", high: "10.00", low: "10.00", open: "10.00" },
+        { time: "09/15 09:45", price: "9.90", high: "9.95", low: "9.80", open: "9.97" },
+        { time: "09/15 10:00", price: "9.95", high: priceTarget, low: "9.90", open: "9.90" },
+        { time: "09/15 10:15", price: profitTarget!, high: profitTarget!, low: "9.95", open: "9.95" },
+      ],
+    );
+    expect(r.trades[0]).toMatchObject({ side: "buy", price: openPrice });
+    expect(r.diagnostics[2].closed).toBeNull();
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeTime).toBe("09/15 10:15");
+    expect(r.cycles[0].closePrice).toBe(profitTarget);
+    expect(r.cycles[0].closeReason).toContain("盈利");
+    expect(r.diagnostics[3].exitDetail).toContain("盈利");
+  });
+
+  it("开仓组合不能只放盈利规则", () => {
+    expect(() =>
+      runAutoT(
+        withRules({
+          rules: {
+            ...entry,
+            groups: [{ logic: "or", type: "entry", rules: [{ kind: "profit", threshold: "1.5" }] }],
+          },
+        }),
+        bars,
+      ),
+    ).toThrow("规则组1至少要有一条适用于开仓的规则");
   });
 
   it("组内「或」任一条命中即按该组规则平仓，盘中触价按目标价成交", () => {
