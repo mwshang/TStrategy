@@ -280,20 +280,23 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            #[cfg(target_os = "macos")]
-            {
-                if let tauri::WindowEvent::Focused(true) = event {
-                    if window.label() == "main" {
-                        let _ = window.emit("main-window-activated", ());
-                    }
-                }
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
                     api.prevent_close();
+                    #[cfg(target_os = "macos")]
                     let _ = window.hide();
+                    #[cfg(target_os = "windows")]
+                    let _ = window.minimize();
+                    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                    let _ = window.minimize();
                 }
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (window, event);
+            #[cfg(target_os = "macos")]
+            if let tauri::WindowEvent::Focused(true) = event {
+                if window.label() == "main" {
+                    let _ = window.emit("main-window-activated", ());
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             status_bar::update_status_bar,

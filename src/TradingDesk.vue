@@ -1242,7 +1242,7 @@ onBeforeUnmount(() => {
             { id: 'market', name: '自选与持仓' },
             { id: 'trades', name: '历史成交' },
             { id: 'analysis', name: '盈亏分析' },
-            { id: 'autotrade', name: '自动做T模拟' },
+            { id: 'autotrade', name: 'T策略' },
             { id: 'cash', name: '资金流水' },
             { id: 'settings', name: '设置' },
             { id: 'backup', name: '备份恢复' },

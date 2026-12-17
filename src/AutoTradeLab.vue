@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import Decimal from "decimal.js";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { Account, Security } from "./sim/model";
-import { shanghaiDate } from "./sim/model";
+import { isDomesticTradingSession, shanghaiDate } from "./sim/model";
 import { replay } from "./sim/ledger";
 import {
   loadAutoTradeSettings,
@@ -38,16 +38,30 @@ import {
 } from "./kline";
 import {
   runAutoT,
+  closeOpenLegAtPrice,
   demoPoints,
   parseTimeWindows,
   encodeTimeWindows,
   timeWindowLabel,
+  type AutoTCheckpoint,
   type AutoTConfig,
   type AutoTResult,
   type BarDiagnostic,
   type PricePoint,
+  type SimCycle,
   type TimeWindowText,
 } from "./sim/autoT";
+import {
+  closeManualTrade,
+  loadManualTrades,
+  manualDaysHeld,
+  manualFloating,
+  manualNowText,
+  manualTradeMatchesMode,
+  manualTradeToCycle,
+  saveManualTrades,
+  type ManualTrade,
+} from "./sim/autoTradeManual";
 import type { ChartData } from "./sim/chart";
 import type { Quote } from "./quotes";
 import AutoTTradeManager from "./AutoTTradeManager.vue";
@@ -69,6 +83,8 @@ const period = ref<KlinePeriod>(loadActivePeriod() as KlinePeriod);
 const mode = ref<"backtest" | "live">("backtest");
 const source = ref<"demo" | "kline" | "chart">("kline");
 const running = ref(false);
+const backtesting = ref(false);
+const liveStartedIds = ref<string[]>([]);
 const status = ref("选择证券与参数后运行回测");
 const error = ref("");
 const result = ref<AutoTResult | null>(null);
@@ -160,6 +176,10 @@ const config = computed<AutoTConfig | null>(() => {
     deviation: settings.deviation,
     movePercent: effectiveMovePercent.value,
     maxCycles: Number(settings.maxCycles) || 0,
+    openCooldownBars: (() => {
+      const cooldown = Number(settings.openCooldownBars);
+      return Number.isInteger(cooldown) && cooldown >= 0 ? cooldown : 1;
+    })(),
     maxHoldBars: 0,
     forceCloseAtEnd: mode.value === "backtest",
     seed: seed.value,
@@ -372,12 +392,13 @@ const sourceLabel = computed(() =>
 );
 
 // 启动时按「当前证券 + 当前周期」载入专属参数；没有则用全局值作种子。
-const initialScopeParams = loadScopeParams(settings.securityId, period.value);
+const initialScopeParams = loadScopeParams(settings.securityId, period.value, "backtest");
 if (initialScopeParams) applyPeriodParams(settings, initialScopeParams);
 syncRuleGroups();
 
-// 切换证券/周期时会批量改写 settings，用标记避免把旧参数误存到新作用域。
+// 切换证券/周期/模式时会批量改写 settings，用标记避免把旧参数误存到新作用域。
 let applyingScope = false;
+let paramMode: "backtest" | "live" = "backtest";
 const defaultParams = () => periodParamsFrom(autoTradeDefaults());
 const currentScope = () => `${settings.securityId} · ${klinePeriodLabel(period.value)}`;
 
@@ -604,7 +625,7 @@ watch(
   () => {
     if (applyingScope) return;
     saveAutoTradeSettings(settings);
-    saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings));
+    saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
   },
   { deep: true },
 );
@@ -623,17 +644,21 @@ function clearResults(message: string) {
 function onPeriodChange(next: KlinePeriod) {
   if (next === period.value) return;
   parkLiveSession();
-  saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings));
+  saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
   applyingScope = true;
   period.value = next;
   saveActivePeriod(next);
-  const saved = loadScopeParams(settings.securityId, next);
+  const saved = loadScopeParams(settings.securityId, next, paramMode);
   if (saved) applyPeriodParams(settings, saved);
+  else if (paramMode === "live") {
+    const seed = loadScopeParams(settings.securityId, next, "backtest");
+    applyPeriodParams(settings, seed ?? defaultParams());
+  }
   syncWindowRows();
   syncRuleGroups();
   applyingScope = false;
   saveAutoTradeSettings(settings);
-  saveScopeParams(settings.securityId, next, periodParamsFrom(settings));
+  saveScopeParams(settings.securityId, next, periodParamsFrom(settings), paramMode);
   clearResults(
     `已切换到${currentScope()} · ${saved ? "载入该证券该周期专属参数" : "以当前参数作为该周期初始值"}`,
   );
@@ -645,17 +670,21 @@ function onSecurityChange(next: string) {
   const previous = settings.securityId;
   // 默认/已移除的证券不必产生空存档；真实参数在输入时已持续写入。
   if (securities.value.some((s) => s.id === previous))
-    saveScopeParams(previous, period.value, periodParamsFrom(settings));
+    saveScopeParams(previous, period.value, periodParamsFrom(settings), paramMode);
   applyingScope = true;
   settings.securityId = next;
-  const saved = loadScopeParams(next, period.value);
+  const saved = loadScopeParams(next, period.value, paramMode);
   // 新证券没有专属参数时用全局默认值，避免把上一只证券的仓位/阈值带过来。
-  applyPeriodParams(settings, saved ?? defaultParams());
+  if (saved) applyPeriodParams(settings, saved);
+  else if (paramMode === "live") {
+    const seed = loadScopeParams(next, period.value, "backtest");
+    applyPeriodParams(settings, seed ?? defaultParams());
+  } else applyPeriodParams(settings, defaultParams());
   syncWindowRows();
   syncRuleGroups();
   applyingScope = false;
   saveAutoTradeSettings(settings);
-  saveScopeParams(next, period.value, periodParamsFrom(settings));
+  saveScopeParams(next, period.value, periodParamsFrom(settings), paramMode);
   clearResults(
     `已切换到${currentScope()} · ${saved ? "载入该证券该周期专属参数" : "已载入默认参数"}`,
   );
@@ -851,7 +880,7 @@ async function runBacktest() {
     error.value = "请选择证券并确认费率";
     return;
   }
-  running.value = true;
+  backtesting.value = true;
   status.value = "正在准备价格序列…";
   try {
     const { points, label, seed: barSeed, sessionEnds: breaks } = await resolvePoints();
@@ -876,7 +905,7 @@ async function runBacktest() {
     error.value = e instanceof Error ? e.message : String(e);
     status.value = "回测未执行";
   } finally {
-    running.value = false;
+    backtesting.value = false;
   }
 }
 
@@ -888,13 +917,26 @@ const liveFeed = ref<"quote" | "replay">("replay");
 const LIVE_KEY = "t-calculator.autotrade.live.v1";
 let restoringLive = false;
 
+interface LiveLedger {
+  length: number;
+  committed: boolean;
+  beforeLast: AutoTCheckpoint | null;
+  result: AutoTResult;
+}
+
 interface LiveSession {
   mode: "backtest" | "live";
   feed: "quote" | "replay";
   running: boolean;
   cursor: number;
   points: PricePoint[];
+  seed?: { price: string; volume?: string };
+  ledger?: LiveLedger;
 }
+
+let liveBeforeLast: AutoTCheckpoint | null = null;
+let liveLastCommitted = false;
+let liveLedgerLength = 0;
 
 function liveScopeKey(securityId = settings.securityId, scopePeriod = period.value) {
   return `${securityId}|${scopePeriod}`;
@@ -923,6 +965,16 @@ function validLivePoints(value: unknown): PricePoint[] {
     .slice(-500);
 }
 
+function refreshLiveStarted() {
+  const ids = new Set<string>();
+  for (const [key, session] of Object.entries(readLiveMap())) {
+    const securityId = key.split("|")[0];
+    if (session?.running && securityId) ids.add(securityId);
+  }
+  if (running.value) ids.add(settings.securityId);
+  liveStartedIds.value = [...ids];
+}
+
 function persistLiveSession(securityId = settings.securityId, scopePeriod = period.value) {
   if (restoringLive) return;
   try {
@@ -937,12 +989,23 @@ function persistLiveSession(securityId = settings.securityId, scopePeriod = peri
         running: running.value,
         cursor: liveCursor,
         points: livePoints.value.slice(-500),
+        seed: liveSeed.value,
+        ledger:
+          liveResult.value && liveLedgerLength === livePoints.value.length
+            ? {
+                length: liveLedgerLength,
+                committed: liveLastCommitted,
+                beforeLast: liveBeforeLast,
+                result: liveResult.value,
+              }
+            : undefined,
       };
     }
     localStorage.setItem(LIVE_KEY, JSON.stringify(map));
   } catch {
-    /* 本地存储不可用时，实时模拟只保留在当前页面。 */
+    /* 本地存储不可用时，实时模式只保留在当前页面。 */
   }
+  refreshLiveStarted();
 }
 
 function stopLiveTimer() {
@@ -950,20 +1013,237 @@ function stopLiveTimer() {
   liveTimer = undefined;
 }
 
+const liveSeed = ref<{ price: string; volume?: string } | undefined>();
+
+function liveDayKey(time: string) {
+  return time.includes("/") ? time.slice(0, 5) : time;
+}
+
+function liveBarVolume(point: PricePoint, prev?: PricePoint) {
+  if (point.barVolume && Number(point.barVolume) > 0) return point.barVolume;
+  if (!point.volume || !(Number(point.volume) > 0)) return undefined;
+  if (prev?.volume && liveDayKey(point.time) === liveDayKey(prev.time)) {
+    const inc = Number(point.volume) - Number(prev.volume);
+    if (inc > 0) return String(inc);
+  }
+  return point.volume;
+}
+
+function normalizeLiveBar(point: PricePoint, prev?: PricePoint): PricePoint {
+  const volume = liveBarVolume(point, prev);
+  return volume ? { ...point, barVolume: volume } : { ...point };
+}
+
+function seedBeforeBar(
+  points: PricePoint[],
+  index: number,
+  fallback?: { price: string; volume?: string },
+) {
+  if (index <= 0) return fallback;
+  const prev = points[index - 1];
+  return { price: prev.price, volume: liveBarVolume(prev, points[index - 2]) };
+}
+
+function liveSessionEnds(points: PricePoint[]) {
+  const ends: number[] = [];
+  for (let i = 1; i < points.length; i++)
+    if (liveDayKey(points[i].time) !== liveDayKey(points[i - 1].time)) ends.push(i - 1);
+  return ends;
+}
+
+function sameLiveBar(left: PricePoint, right: PricePoint) {
+  return (
+    left.time === right.time &&
+    left.price === right.price &&
+    left.high === right.high &&
+    left.low === right.low &&
+    left.barVolume === right.barVolume
+  );
+}
+
+/** 实时开仓从最新K线开始，前面的K线只提供昨收和上一根成交量。 */
+function applyFetchedBars(points: PricePoint[], seed?: { price: string; volume?: string }) {
+  if (!points.length) return false;
+  const kept = livePoints.value.filter((point) => point.barVolume || point.volume);
+  if (!kept.length) {
+    const last = points.length - 1;
+    liveSeed.value = seedBeforeBar(points, last, seed);
+    livePoints.value = [normalizeLiveBar(points[last], points[last - 1])];
+    return true;
+  }
+  const lastTime = kept[kept.length - 1].time;
+  const index = points.findIndex((point) => point.time === lastTime);
+  if (index < 0) return false;
+  const next = [
+    ...kept.slice(0, -1),
+    ...points.slice(index).map((point, offset) => normalizeLiveBar(point, points[index + offset - 1])),
+  ];
+  const changed =
+    next.length !== kept.length || !sameLiveBar(next[next.length - 1], kept[kept.length - 1]);
+  if (!changed) return false;
+  livePoints.value = next;
+  return true;
+}
+
+function liveRunConfig(
+  points: PricePoint[],
+  resume?: AutoTCheckpoint | null,
+  startIndex?: number,
+): AutoTConfig {
+  return {
+    ...config.value!,
+    forceCloseAtEnd: false,
+    seed: liveSeed.value,
+    sessionEnds: liveSessionEnds(points),
+    lastSessionOpen: liveKlineWindow.value?.lastSessionComplete === false,
+    streakSeries: liveKlineStreak.value,
+    resume: resume && startIndex !== undefined ? { ...resume, startIndex } : undefined,
+  };
+}
+
+function clearLiveLedger() {
+  liveBeforeLast = null;
+  liveLastCommitted = false;
+  liveLedgerLength = 0;
+}
+
+function barCommitted(result: AutoTResult, index: number) {
+  return result.trades.some((trade) => trade.index === index);
+}
+
+function mergeLiveRun(previous: AutoTResult | null, next: AutoTResult, startIndex: number): AutoTResult {
+  if (!previous || startIndex <= 0) return next;
+  return {
+    ...next,
+    diagnostics: [...previous.diagnostics.slice(0, startIndex), ...next.diagnostics],
+    equity: [...previous.equity.slice(0, startIndex), ...next.equity],
+  };
+}
+
+function refreshLockedMark() {
+  const current = liveResult.value;
+  const last = livePoints.value[livePoints.value.length - 1];
+  if (!current?.openPosition || !last || !config.value) return;
+  const qty = new Decimal(config.value.quantity);
+  const openPrice = new Decimal(current.openPosition.openPrice);
+  const mark = new Decimal(last.price);
+  const floating =
+    current.openPosition.type === "forward"
+      ? mark.minus(openPrice).mul(qty)
+      : openPrice.minus(mark).mul(qty);
+  const realized = new Decimal(current.summary.totalNet);
+  liveResult.value = {
+    ...current,
+    openPosition: {
+      ...current.openPosition,
+      lastTime: last.time,
+      lastPrice: last.price,
+      floating: floating.toFixed(2),
+    },
+    summary: {
+      ...current.summary,
+      floatingNet: floating.toFixed(2),
+      cumulativeWithFloating: realized.plus(floating).toFixed(2),
+    },
+  };
+}
+
+function rebuildLiveLedger() {
+  const points = livePoints.value;
+  let state: AutoTCheckpoint | null = null;
+  let shownResult: AutoTResult | null = null;
+  let beforeLast: AutoTCheckpoint | null = null;
+  for (let index = 0; index < points.length; index++) {
+    const upto = points.slice(0, index + 1);
+    const run = runAutoT(
+      liveRunConfig(upto, state, state ? index : undefined),
+      upto,
+    );
+    shownResult = mergeLiveRun(shownResult, run, state ? index : 0);
+    if (index === points.length - 1) beforeLast = state;
+    state = run.checkpoint;
+  }
+  liveResult.value = shownResult;
+  liveLedgerLength = points.length;
+  liveLastCommitted = shownResult ? barCommitted(shownResult, points.length - 1) : false;
+  liveBeforeLast = beforeLast;
+}
+
 function recomputeLiveResult() {
   if (!config.value || !livePoints.value.length) {
     liveResult.value = null;
+    clearLiveLedger();
     return;
   }
   try {
-    liveResult.value = runAutoT(
-      { ...config.value, forceCloseAtEnd: false },
-      livePoints.value,
-    );
+    const points = livePoints.value;
+    const n = points.length;
+    if (!liveResult.value || liveLedgerLength <= 0 || n < liveLedgerLength) {
+      rebuildLiveLedger();
+      return;
+    }
+    if (n > liveLedgerLength) {
+      let state = liveResult.value.checkpoint;
+      let shownResult = liveResult.value;
+      for (let index = liveLedgerLength; index < n; index++) {
+        const upto = points.slice(0, index + 1);
+        const resumed = runAutoT(liveRunConfig(upto, state, index), upto);
+        shownResult = mergeLiveRun(shownResult, resumed, index);
+        if (index === n - 1) liveBeforeLast = state;
+        state = resumed.checkpoint;
+      }
+      liveResult.value = shownResult;
+      liveLedgerLength = n;
+      liveLastCommitted = barCommitted(shownResult, n - 1);
+      return;
+    }
+    if (liveLastCommitted) {
+      refreshLockedMark();
+      return;
+    }
+    if (!liveBeforeLast && n > 1) {
+      liveLastCommitted = true;
+      refreshLockedMark();
+      return;
+    }
+    const start = liveBeforeLast ? n - 1 : 0;
+    const resumed = runAutoT(liveRunConfig(points, liveBeforeLast, start), points);
+    liveResult.value = mergeLiveRun(liveResult.value, resumed, start);
+    liveLastCommitted = barCommitted(resumed, n - 1);
   } catch (e) {
     liveResult.value = null;
+    clearLiveLedger();
     error.value = e instanceof Error ? e.message : String(e);
   }
+}
+
+function applyLiveParamChange() {
+  if (mode.value !== "live" || !livePoints.value.length || !config.value) return;
+  try {
+    if (liveLastCommitted && liveResult.value && liveLedgerLength === livePoints.value.length) {
+      refreshLockedMark();
+      return;
+    }
+    recomputeLiveResult();
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+function restoreLiveLedger(saved?: LiveLedger) {
+  if (
+    saved?.result &&
+    saved.length === livePoints.value.length &&
+    Array.isArray(saved.result.cycles) &&
+    saved.result.checkpoint
+  ) {
+    liveResult.value = saved.result;
+    liveLedgerLength = saved.length;
+    liveLastCommitted = !!saved.committed;
+    liveBeforeLast = saved.beforeLast ?? null;
+    return;
+  }
+  recomputeLiveResult();
 }
 
 function restoreLiveSession() {
@@ -971,17 +1251,20 @@ function restoreLiveSession() {
   stopLiveTimer();
   running.value = false;
   const saved = readLiveMap()[liveScopeKey()];
-  const points = validLivePoints(saved?.points);
+  const points = validLivePoints(saved?.points).filter((point) => point.barVolume || point.volume);
   liveFeed.value = saved?.feed === "quote" ? "quote" : "replay";
   liveCursor = Number.isFinite(saved?.cursor) ? Number(saved?.cursor) : 0;
+  liveSeed.value =
+    saved?.seed && typeof saved.seed.price === "string" ? saved.seed : undefined;
   livePoints.value = points;
   if (saved?.mode === "live") mode.value = "live";
-  recomputeLiveResult();
+  restoreLiveLedger(saved?.ledger);
   restoringLive = false;
   if (saved?.running && points.length) startLive();
   else if (points.length) {
-    status.value = `实时模拟已恢复 · 已接收 ${points.length} 个报价点`;
+    status.value = `实时模式已恢复 · 已接收 ${points.length} 个报价点`;
   }
+  refreshLiveStarted();
 }
 
 function parkLiveSession() {
@@ -990,53 +1273,70 @@ function parkLiveSession() {
   running.value = false;
 }
 
-function stepLive(price?: string) {
+function stepLive() {
   if (!config.value) return;
-  let p = price;
-  if (p === undefined) {
-    const demo = fetchDemoPoints();
-    const next = demo[liveCursor % demo.length];
-    liveCursor++;
-    p = next.price;
+  if (liveFeed.value !== "replay") {
+    void refreshLiveKline(true);
+    return;
   }
-  const time = new Date().toLocaleTimeString("zh-CN", {
-    hour12: false,
-    timeZone: "Asia/Shanghai",
-  });
-  livePoints.value.push({ time, price: p });
-  if (livePoints.value.length > 500) livePoints.value.shift();
+  const demo = fetchDemoPoints();
+  if (!demo.length) return;
+  const index = liveCursor % demo.length;
+  const next = demo[index];
+  const prev = index > 0 ? demo[index - 1] : undefined;
+  liveCursor++;
+  if (!livePoints.value.length)
+    liveSeed.value = prev
+      ? { price: prev.price, volume: liveBarVolume(prev, index > 1 ? demo[index - 2] : undefined) }
+      : undefined;
+  livePoints.value.push(normalizeLiveBar(next, prev));
+  if (livePoints.value.length > 240) livePoints.value.shift();
   recomputeLiveResult();
-  status.value = `实时模拟 · 已接收 ${livePoints.value.length} 个报价点`;
+  status.value = `实时模式 · 已接收 ${livePoints.value.length} 根K线`;
   persistLiveSession();
 }
 
-function startLive() {
+async function startLive() {
   error.value = "";
   if (!config.value) {
     error.value = "请先选择证券并确认费率";
     return;
   }
-  if (!livePoints.value.length) {
-    livePoints.value = [];
-    liveCursor = 0;
-    stepLive(quote.value?.latest);
+  if (liveFeed.value === "replay") {
+    if (!livePoints.value.length) {
+      liveCursor = 0;
+      stepLive();
+    }
+    if (error.value) {
+      running.value = false;
+      persistLiveSession();
+      return;
+    }
+  running.value = true;
+  status.value = "实时模式运行中";
+  stopLiveTimer();
+  stopLiveKlineTimer();
+  liveTimer = setInterval(() => stepLive(), 1000);
+    persistLiveSession();
+    return;
   }
-  if (error.value) {
+  await refreshLiveKline(true);
+  const latest = livePoints.value[livePoints.value.length - 1];
+  if (error.value || !latest || !liveBarVolume(latest)) {
     running.value = false;
+    if (!error.value) error.value = liveKlineError.value || "最新K线还没有成交量，无法按成交量规则判断";
     persistLiveSession();
     return;
   }
   running.value = true;
-  status.value = "实时模拟运行中";
-  if (liveFeed.value === "replay") {
-    liveTimer = setInterval(() => stepLive(), 1000);
-  } else {
-    if (!quote.value) {
-      running.value = false;
-      error.value = "当前无实时报价，请切换到演示步进或打开桌面版行情";
-      return;
-    }
-    liveTimer = setInterval(() => stepLive(quote.value?.latest), 3000);
+  status.value = `实时模式运行中 · 已接收 ${livePoints.value.length} 根K线`;
+  stopLiveTimer();
+  stopLiveKlineTimer();
+  if (isDomesticTradingSession()) {
+    liveTimer = setInterval(
+      () => void refreshLiveKline(true),
+      LIVE_KLINE_REFRESH_QUOTE_SEC * 1000,
+    );
   }
   persistLiveSession();
 }
@@ -1044,8 +1344,9 @@ function startLive() {
 function stopLive() {
   running.value = false;
   stopLiveTimer();
-  status.value = "实时模拟已暂停";
+  status.value = "实时模式已暂停";
   persistLiveSession();
+  if (mode.value === "live") syncLiveKlineView();
 }
 
 function resetLive() {
@@ -1053,8 +1354,11 @@ function resetLive() {
   running.value = false;
   livePoints.value = [];
   liveResult.value = null;
+  clearLiveLedger();
+  liveSeed.value = undefined;
   liveCursor = 0;
-  status.value = "实时模拟已重置";
+  status.value = "实时模式已重置";
+  if (mode.value === "live") syncLiveKlineView();
   persistLiveSession();
 }
 
@@ -1071,24 +1375,57 @@ onBeforeUnmount(() => {
   persistLiveSession();
   stopLiveTimer();
   stopLiveKlineTimer();
+  stopLiveKlineTick();
   liveKlineSeq += 1;
 });
 
+function switchParamMode(next: "backtest" | "live") {
+  if (paramMode === next) return;
+  saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
+  applyingScope = true;
+  paramMode = next;
+  const saved = loadScopeParams(settings.securityId, period.value, next);
+  if (saved) applyPeriodParams(settings, saved);
+  else if (next === "live") {
+    const seed = loadScopeParams(settings.securityId, period.value, "backtest") ?? defaultParams();
+    applyPeriodParams(settings, seed);
+    saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), "live");
+  } else applyPeriodParams(settings, defaultParams());
+  syncWindowRows();
+  syncRuleGroups();
+  applyingScope = false;
+  saveAutoTradeSettings(settings);
+  saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
+}
+
 watch(mode, () => {
+  switchParamMode(mode.value);
   result.value = null;
   error.value = "";
   if (mode.value === "live" && livePoints.value.length) {
     status.value = running.value
-      ? `实时模拟运行中 · 已接收 ${livePoints.value.length} 个报价点`
-      : `实时模拟已暂停 · 已接收 ${livePoints.value.length} 个报价点`;
+      ? `实时模式运行中 · 已接收 ${livePoints.value.length} 个报价点`
+      : `实时模式已暂停 · 已接收 ${livePoints.value.length} 个报价点`;
   } else if (!restoringLive) {
-    status.value = mode.value === "backtest" ? "选择参数后运行回测" : "配置后启动实时模拟";
+    status.value = mode.value === "backtest" ? "选择参数后运行回测" : "配置后启动实时模式";
   }
   persistLiveSession();
   syncLiveKlineView();
 });
 
-watch(liveFeed, () => persistLiveSession());
+watch(liveFeed, () => {
+  persistLiveSession();
+  if (mode.value === "live") {
+    startLiveKlinePanelTimer();
+    armLiveKlineCountdown();
+  }
+});
+
+watch(running, () => {
+  if (mode.value !== "live") return;
+  startLiveKlinePanelTimer();
+  armLiveKlineCountdown();
+});
 
 watch(
   [() => settings.securityId, period],
@@ -1100,7 +1437,9 @@ watch(
 watch(
   config,
   () => {
-    if (mode.value === "live") recomputeLiveKlineResult();
+    if (mode.value !== "live") return;
+    recomputeLiveKlineResult();
+    if (livePoints.value.length) applyLiveParamChange();
   },
   { deep: true },
 );
@@ -1116,7 +1455,89 @@ const liveKlineNote = ref("");
 const liveKlineLoading = ref(false);
 let liveKlineSeq = 0;
 let liveKlineScope = "";
+/** 与桌面行情轮询一致（见报价来源文案「每3秒」）。 */
+const LIVE_KLINE_REFRESH_QUOTE_SEC = 3;
+/** 演示报价、未启动时的预览面板刷新。 */
+const LIVE_KLINE_REFRESH_REPLAY_IDLE_SEC = 15;
 let liveKlineTimer: ReturnType<typeof setInterval> | undefined;
+let liveKlineTickTimer: ReturnType<typeof setInterval> | undefined;
+const liveKlineNextRefreshAt = ref<number | null>(null);
+const liveKlineSecondsLeft = ref<number | null>(null);
+let lastTradingSession: boolean | undefined;
+
+function liveKlineAutoRefreshSec(): number | null {
+  if (mode.value !== "live") return null;
+  if (liveFeed.value === "quote") {
+    return isDomesticTradingSession() ? LIVE_KLINE_REFRESH_QUOTE_SEC : null;
+  }
+  if (!running.value) return LIVE_KLINE_REFRESH_REPLAY_IDLE_SEC;
+  return null;
+}
+
+function syncLiveTradingPoll() {
+  if (mode.value !== "live") return;
+  const open = isDomesticTradingSession();
+  if (lastTradingSession === open) return;
+  lastTradingSession = open;
+  startLiveKlinePanelTimer();
+  armLiveKlineCountdown();
+  if (running.value && liveFeed.value === "quote") {
+    stopLiveTimer();
+    if (open) {
+      liveTimer = setInterval(
+        () => void refreshLiveKline(true),
+        LIVE_KLINE_REFRESH_QUOTE_SEC * 1000,
+      );
+    }
+  }
+}
+
+/** 启动后实时行情由 liveTimer 轮询；面板定时器只负责未启动或其它来源。 */
+function startLiveKlinePanelTimer() {
+  stopLiveKlineTimer();
+  const sec = liveKlineAutoRefreshSec();
+  if (sec == null || (running.value && liveFeed.value === "quote")) return;
+  liveKlineTimer = setInterval(() => void refreshLiveKline(false), sec * 1000);
+}
+
+function updateLiveKlineCountdown() {
+  syncLiveTradingPoll();
+  const at = liveKlineNextRefreshAt.value;
+  if (!at) {
+    liveKlineSecondsLeft.value = null;
+    return;
+  }
+  liveKlineSecondsLeft.value = Math.max(0, Math.ceil((at - Date.now()) / 1000));
+}
+
+function armLiveKlineCountdown() {
+  const sec = liveKlineAutoRefreshSec();
+  if (sec == null || sec !== LIVE_KLINE_REFRESH_QUOTE_SEC) {
+    liveKlineNextRefreshAt.value = null;
+    liveKlineSecondsLeft.value = null;
+    return;
+  }
+  liveKlineNextRefreshAt.value = Date.now() + sec * 1000;
+  updateLiveKlineCountdown();
+}
+
+function ensureLiveKlineTick() {
+  if (liveKlineTickTimer) return;
+  liveKlineTickTimer = setInterval(updateLiveKlineCountdown, 500);
+}
+
+function stopLiveKlineTick() {
+  if (liveKlineTickTimer) clearInterval(liveKlineTickTimer);
+  liveKlineTickTimer = undefined;
+  liveKlineNextRefreshAt.value = null;
+  liveKlineSecondsLeft.value = null;
+}
+
+const liveKlineRefreshLabel = computed(() => {
+  if (liveKlineLoading.value) return "读取中…";
+  if (liveKlineSecondsLeft.value != null) return `刷新 ${liveKlineSecondsLeft.value}s`;
+  return "刷新";
+});
 
 function stopLiveKlineTimer() {
   if (liveKlineTimer) clearInterval(liveKlineTimer);
@@ -1125,9 +1546,15 @@ function stopLiveKlineTimer() {
 
 function syncLiveKlineView() {
   stopLiveKlineTimer();
-  if (mode.value !== "live") return;
-  void refreshLiveKline();
-  liveKlineTimer = setInterval(() => void refreshLiveKline(), 15000);
+  if (mode.value !== "live") {
+    stopLiveKlineTick();
+    lastTradingSession = undefined;
+    return;
+  }
+  lastTradingSession = isDomesticTradingSession();
+  ensureLiveKlineTick();
+  void refreshLiveKline(running.value);
+  startLiveKlinePanelTimer();
 }
 
 /** 连续涨跌规则按自己的周期取真实K线；取不到时，日线才退回用主周期合成。 */
@@ -1173,12 +1600,16 @@ function recomputeLiveKlineResult() {
       {
         ...config.value,
         forceCloseAtEnd: false,
-        seed: liveKlineSeed.value ? { price: liveKlineSeed.value } : undefined,
-        sessionEnds: liveKlineWindow.value?.sessionEnds ?? [],
+        seed: seedBeforeBar(
+          liveKlinePoints.value,
+          liveKlinePoints.value.length - 1,
+          liveKlineSeed.value ? { price: liveKlineSeed.value } : undefined,
+        ),
+        sessionEnds: [],
         lastSessionOpen: liveKlineWindow.value?.lastSessionComplete === false,
         streakSeries: liveKlineStreak.value,
       },
-      liveKlinePoints.value,
+      [normalizeLiveBar(liveKlinePoints.value[liveKlinePoints.value.length - 1], liveKlinePoints.value[liveKlinePoints.value.length - 2])],
     );
     liveKlineError.value = "";
   } catch (e) {
@@ -1187,8 +1618,9 @@ function recomputeLiveKlineResult() {
   }
 }
 
-async function refreshLiveKline() {
+async function refreshLiveKline(applyLive = false) {
   if (mode.value !== "live" || !selected.value) return;
+  if (liveKlineLoading.value && !applyLive) return;
   const scope = liveScopeKey();
   const seq = ++liveKlineSeq;
   if (liveKlineScope !== scope) {
@@ -1221,12 +1653,26 @@ async function refreshLiveKline() {
     liveKlineSeed.value = fetched.seed?.price;
     liveKlineStreak.value = streakSeries;
     liveKlineLabel.value = `${klinePeriodLabel(period.value)} · ${klineSourceLabel(fetched.source)}`;
+    if (applyLive || running.value) {
+      if (applyFetchedBars(fetched.points, fetched.seed)) {
+        recomputeLiveResult();
+        status.value = running.value
+          ? `实时模式运行中 · 已接收 ${livePoints.value.length} 根K线`
+          : `实时模式 · 已接收 ${livePoints.value.length} 根K线`;
+        persistLiveSession();
+      } else if (!livePoints.value.length) {
+        liveKlineError.value = "最新K线还没有成交量，无法按成交量规则判断";
+      }
+    }
     recomputeLiveKlineResult();
   } catch (e) {
     if (seq !== liveKlineSeq || mode.value !== "live") return;
     liveKlineError.value = e instanceof Error ? e.message : String(e);
   } finally {
-    if (seq === liveKlineSeq) liveKlineLoading.value = false;
+    if (seq === liveKlineSeq) {
+      liveKlineLoading.value = false;
+      armLiveKlineCountdown();
+    }
   }
 }
 
@@ -1236,7 +1682,7 @@ const liveLatestBar = computed(() => {
   const index = points.length - 1;
   const bar = ohlcvAt(points, index, liveKlineSeed.value);
   if (!bar) return null;
-  const diagnosed = liveKlineResult.value?.diagnostics?.[index]?.changePct;
+  const diagnosed = liveLatestDiagnosis.value?.changePct ?? liveKlineResult.value?.diagnostics?.[0]?.changePct;
   const prevText = index > 0 ? points[index - 1]?.price : liveKlineSeed.value;
   const prev = Number(prevText);
   const close = Number(bar.close);
@@ -1254,12 +1700,167 @@ const liveLatestBar = computed(() => {
 });
 
 const liveLatestDiagnosis = computed(() => {
+  const liveRows = liveResult.value?.diagnostics;
+  if (liveRows?.length) return liveRows[liveRows.length - 1];
   const rows = liveKlineResult.value?.diagnostics;
   return rows?.length ? rows[rows.length - 1] : null;
 });
 
 const shown = computed(() => (mode.value === "backtest" ? result.value : liveResult.value));
 const summary = computed(() => shown.value?.summary ?? null);
+
+const manualTrades = ref<ManualTrade[]>(loadManualTrades());
+watch(manualTrades, () => saveManualTrades(manualTrades.value), { deep: true });
+
+type OpenPositionRow = {
+  key: string;
+  manualId?: string;
+  manual: boolean;
+  cycle: string | number;
+  type: "forward" | "reverse";
+  quantity: string;
+  openTime: string;
+  openPrice: string;
+  lastTime: string;
+  lastPrice: string;
+  calendarDays: number;
+  floating: string;
+  openReason: string;
+  reason: string;
+};
+
+const markPrice = computed(() => {
+  const latest = quote.value?.latest?.trim();
+  if (latest) return latest;
+  const bar = liveLatestBar.value;
+  return bar?.close ?? "";
+});
+
+const openPositionRows = computed((): OpenPositionRow[] => {
+  const rows: OpenPositionRow[] = [];
+  const pos = shown.value?.openPosition;
+  if (pos) {
+    rows.push({
+      key: `strategy-${pos.cycle}`,
+      manual: false,
+      cycle: pos.cycle,
+      type: pos.type,
+      quantity: pos.quantity,
+      openTime: pos.openTime,
+      openPrice: pos.openPrice,
+      lastTime: pos.lastTime,
+      lastPrice: pos.lastPrice,
+      calendarDays: pos.calendarDays,
+      floating: pos.floating,
+      openReason: pos.openReason,
+      reason: pos.reason,
+    });
+  }
+  const asset = selected.value?.asset ?? "stock";
+  const feeProfile = fees.value;
+  const mark = markPrice.value;
+  const lastTime =
+    liveLatestBar.value?.time ?? pos?.lastTime ?? manualNowText();
+  let manualNo = 0;
+  for (const trade of manualTrades.value) {
+    if (
+      trade.closeTime ||
+      trade.securityId !== settings.securityId ||
+      !manualTradeMatchesMode(trade, mode.value)
+    )
+      continue;
+    manualNo++;
+    rows.push({
+      key: `manual-${trade.id}`,
+      manualId: trade.id,
+      manual: true,
+      cycle: `M${manualNo}`,
+      type: trade.direction,
+      quantity: trade.quantity,
+      openTime: trade.openTime,
+      openPrice: trade.openPrice,
+      lastTime: mark ? lastTime : "—",
+      lastPrice: mark || "—",
+      calendarDays: manualDaysHeld(trade),
+      floating: feeProfile ? manualFloating(trade, mark, asset, feeProfile) : "0.00",
+      openReason: "手动开仓",
+      reason: "等待手动平仓",
+    });
+  }
+  return rows;
+});
+
+const displayCycles = computed((): SimCycle[] => {
+  const base = shown.value?.cycles ?? [];
+  const asset = selected.value?.asset ?? "stock";
+  const feeProfile = fees.value;
+  if (!feeProfile) return [...base];
+  let index = base.length;
+  const extra: SimCycle[] = [];
+  for (const trade of manualTrades.value) {
+    if (
+      !trade.closeTime ||
+      trade.securityId !== settings.securityId ||
+      !manualTradeMatchesMode(trade, mode.value)
+    )
+      continue;
+    index += 1;
+    const cycle = manualTradeToCycle(trade, index, asset, feeProfile);
+    if (cycle) extra.push(cycle);
+  }
+  return [...base, ...extra];
+});
+
+const hasResultView = computed(
+  () => !!shown.value || displayCycles.value.length > 0 || openPositionRows.value.length > 0,
+);
+
+function closeOpenRow(row: OpenPositionRow) {
+  error.value = "";
+  const price = markPrice.value.trim();
+  if (!price || Number(price) <= 0) {
+    error.value = "暂无可用现价，无法平仓";
+    return;
+  }
+  if (row.manual && row.manualId) {
+    const feeProfile = fees.value;
+    const asset = selected.value?.asset;
+    if (!feeProfile || !asset) {
+      error.value = "请先确认费率";
+      return;
+    }
+    const trade = manualTrades.value.find((item) => item.id === row.manualId);
+    if (!trade) return;
+    const closed = closeManualTrade(trade, price, asset, feeProfile);
+    if (!closed) {
+      error.value = "平仓价无效";
+      return;
+    }
+    manualTrades.value = manualTrades.value.map((item) => (item.id === row.manualId ? closed : item));
+    status.value = `平仓 @ ${price}，净利 ${fmt(closed.net)} 元 · 已写入配对明细`;
+    return;
+  }
+  if (!config.value) {
+    error.value = "请先确认参数与费率";
+    return;
+  }
+  const current = shown.value;
+  if (!current?.openPosition) return;
+  const closeTime = liveLatestBar.value?.time ?? current.openPosition.lastTime ?? manualNowText();
+  const next = closeOpenLegAtPrice(current, config.value, price, closeTime, "手动平仓");
+  if (!next) {
+    error.value = "平仓价无效";
+    return;
+  }
+  if (mode.value === "live") {
+    liveResult.value = next;
+    liveLastCommitted = true;
+    persistLiveSession();
+  } else {
+    result.value = next;
+  }
+  status.value = `平仓 @ ${price}，净利 ${fmt(next.cycles[next.cycles.length - 1]?.net)} 元 · 已写入配对明细`;
+}
 
 /** Plain-language meaning of every rule kind, shown by the 规则明细 button. */
 const RULE_EXPLAIN: Record<RuleKindConfig, string> = {
@@ -1539,12 +2140,12 @@ const stepChart = computed(() => {
   <section class="auto-lab">
     <div class="lab-head">
       <div>
-        <h2>自动做 T 模拟</h2>
-        <p>可组合信号（单根涨跌幅 / 成交量倍数 / 均价线偏离）+ 可配置平仓规则 · 先回测验证，再实时模拟 · 不连接券商</p>
+        <h2>T策略</h2>
+        <p>可组合信号（单根涨跌幅 / 成交量倍数 / 均价线偏离）+ 可配置平仓规则 · 先回测验证，再实时模式 · 不连接券商</p>
       </div>
       <div class="segmented">
         <button :class="{ active: mode === 'backtest' }" @click="mode = 'backtest'">历史回测</button>
-        <button :class="{ active: mode === 'live' }" @click="mode = 'live'">实时模拟</button>
+        <button :class="{ active: mode === 'live' }" @click="mode = 'live'">实时模式</button>
       </div>
     </div>
 
@@ -1554,11 +2155,23 @@ const stepChart = computed(() => {
 
         <label class="lab-field">
           <span>证券（每证券 + 每周期独立参数）</span>
-          <select :value="settings.securityId" @change="onSecurityChange(($event.target as HTMLSelectElement).value)">
-            <option v-for="s in securities" :key="s.id" :value="s.id">
-              {{ s.name }} {{ s.code }}（{{ s.asset === "stock" ? "股票" : "ETF" }}）
-            </option>
-          </select>
+          <div class="lab-security-pick">
+            <select
+              :class="{ 'is-live-started': liveStartedIds.includes(settings.securityId) }"
+              :value="settings.securityId"
+              @change="onSecurityChange(($event.target as HTMLSelectElement).value)"
+            >
+              <option
+                v-for="s in securities"
+                :key="s.id"
+                :value="s.id"
+                :class="{ 'is-live-started': liveStartedIds.includes(s.id) }"
+              >
+                {{ s.name }} {{ s.code }}（{{ s.asset === "stock" ? "股票" : "ETF" }}）{{ liveStartedIds.includes(s.id) ? " · 已启动" : "" }}
+              </option>
+            </select>
+            <span v-if="liveStartedIds.includes(settings.securityId)" class="lab-live-flag">已启动</span>
+          </div>
         </label>
 
         <button
@@ -1617,6 +2230,10 @@ const stepChart = computed(() => {
           <label class="lab-field">
             <span>最多次数（0不限）</span>
             <input v-model="settings.maxCycles" inputmode="numeric" />
+          </label>
+          <label class="lab-field">
+            <span>开仓冷却K线根数</span>
+            <input v-model="settings.openCooldownBars" inputmode="numeric" />
           </label>
         </div>
 
@@ -1999,12 +2616,14 @@ const stepChart = computed(() => {
         >
           <span class="lab-collapse-arrow">{{ showTradeManager ? "▾" : "▸" }}</span>
           <span>做T交易管理（可过夜）</span>
-          <span class="lab-collapse-tag">手动开仓 · 查看 · 平仓</span>
+          <span class="lab-collapse-tag">手动开仓 · 右侧未平仓持仓平仓</span>
         </button>
         <div v-show="showTradeManager" class="lab-trade-manager">
           <AutoTTradeManager
+            v-model:trades="manualTrades"
             :security-id="selected?.id ?? ''"
             :security-name="selected?.name ?? ''"
+            :origin-mode="mode"
             :asset="selected?.asset ?? 'stock'"
             :fees="fees"
             :price="quote?.latest ?? ''"
@@ -2052,8 +2671,8 @@ const stepChart = computed(() => {
               </label>
             </div>
           </div>
-          <button class="primary wide" :disabled="running" @click="runBacktest">
-            {{ running ? "回测中…" : "运行回测" }}
+          <button class="primary wide" :disabled="backtesting" @click="runBacktest">
+            {{ backtesting ? "回测中…" : "运行回测" }}
           </button>
         </template>
 
@@ -2068,7 +2687,7 @@ const stepChart = computed(() => {
           <div class="lab-actions">
             <button v-if="!running" class="primary" @click="startLive">启动</button>
             <button v-else @click="stopLive">暂停</button>
-            <button @click="stepLive(quote?.latest)">手动走一步</button>
+            <button @click="stepLive()">手动走一步</button>
             <button @click="resetLive">重置</button>
           </div>
         </template>
@@ -2156,8 +2775,8 @@ const stepChart = computed(() => {
         <div v-if="mode === 'live'" class="lab-panel lab-live-kline">
           <div class="section-heading">
             <h3>最新K线与规则比较</h3>
-            <button type="button" class="lab-live-refresh" :disabled="liveKlineLoading" @click="refreshLiveKline">
-              {{ liveKlineLoading ? "读取中…" : "刷新" }}
+            <button type="button" class="lab-live-refresh" :disabled="liveKlineLoading" @click="refreshLiveKline()">
+              {{ liveKlineRefreshLabel }}
             </button>
           </div>
           <p v-if="liveKlineError" class="lab-error">{{ liveKlineError }}</p>
@@ -2210,7 +2829,7 @@ const stepChart = computed(() => {
               <p v-else class="lab-step-detail">当前K线暂无规则比较结果。</p>
             </div>
             <p class="lab-footnote">
-              按当前证券与当前K线周期各自的参数，比较最新一根K线。盘中未收盘的K线按已经出现的最高价、最低价判断。
+              实时开仓按当前证券、当前周期的最新K线判断，成交量倍数用这根K线和上一根K线的成交量。盘中未收盘的K线按已经出现的最高价、最低价判断。
               <template v-if="liveKlineNote">{{ liveKlineNote }}</template>
             </p>
           </template>
@@ -2377,37 +2996,44 @@ const stepChart = computed(() => {
           </p>
         </div>
 
-        <div v-if="shown?.openPosition" class="lab-panel lab-open-position">
+        <div v-if="openPositionRows.length" class="lab-panel lab-open-position">
           <div class="section-heading"><h3>未平仓持仓（可跨日）</h3></div>
           <div class="lab-table-scroll">
             <table>
               <thead>
                 <tr>
                   <th>#</th><th>类型</th><th>数量</th><th>开仓时间</th><th>开仓价</th>
-                  <th>最新时间</th><th>最新价</th><th>持有天数</th><th>浮动盈亏</th><th>开仓原因</th><th>状态</th>
+                  <th>最新时间</th><th>最新价</th><th>持有天数</th><th>浮动盈亏</th><th>开仓原因</th><th>状态</th><th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr>
-                  <td>{{ shown.openPosition.cycle }}</td>
-                  <td>{{ shown.openPosition.type === "forward" ? "正T" : "反T" }}</td>
-                  <td class="mono">{{ fmt(shown.openPosition.quantity, 0) }}</td>
-                  <td>{{ shown.openPosition.openTime }}</td>
-                  <td class="mono">{{ shown.openPosition.openPrice }}</td>
-                  <td>{{ shown.openPosition.lastTime }}</td>
-                  <td class="mono">{{ shown.openPosition.lastPrice }}</td>
-                  <td>{{ shown.openPosition.calendarDays }}</td>
-                  <td class="mono" :class="tone(shown.openPosition.floating)">{{ fmt(shown.openPosition.floating) }}</td>
-                  <td>{{ shown.openPosition.openReason }}</td>
-                  <td>{{ shown.openPosition.reason }}</td>
+                <tr v-for="row in openPositionRows" :key="row.key">
+                  <td>{{ row.cycle }}</td>
+                  <td>{{ row.type === "forward" ? "正T" : "反T" }}</td>
+                  <td class="mono">{{ fmt(row.quantity, 0) }}</td>
+                  <td>{{ row.openTime }}</td>
+                  <td class="mono">{{ row.openPrice }}</td>
+                  <td>{{ row.lastTime }}</td>
+                  <td class="mono">{{ row.lastPrice }}</td>
+                  <td>{{ row.calendarDays }}</td>
+                  <td class="mono" :class="tone(row.floating)">{{ fmt(row.floating) }}</td>
+                  <td>{{ row.openReason }}</td>
+                  <td>{{ row.reason }}</td>
+                  <td>
+                    <button type="button" class="lab-position-close" @click="closeOpenRow(row)">
+                      平仓
+                    </button>
+                  </td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p class="lab-note">这条腿尚未平仓，不在「配对明细」里；其浮动盈亏已计入上方做T累计收益（含浮动）。手动开的仓请在左侧「做T交易管理」中查看。</p>
+          <p class="lab-note">
+            未平仓腿不在「配对明细」里，浮动盈亏计入上方做T累计收益（含浮动）。任意行可点「平仓」按现价了结；平仓原因为「手动平仓」并写入配对明细。
+          </p>
         </div>
 
-        <div v-if="shown" class="lab-panel lab-trades">
+        <div v-if="shown || displayCycles.length" class="lab-panel lab-trades">
           <div class="section-heading"><h3>配对明细</h3></div>
           <div class="lab-table-scroll">
             <table>
@@ -2418,7 +3044,7 @@ const stepChart = computed(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="c in shown.cycles" :key="c.index">
+                <tr v-for="c in displayCycles" :key="`${c.index}-${c.openTime}-${c.closeTime}`">
                   <td>{{ c.index }}</td>
                   <td>{{ c.type === "forward" ? "正T" : "反T" }}</td>
                   <td class="mono">{{ fmt(c.quantity, 0) }}</td>
@@ -2434,17 +3060,17 @@ const stepChart = computed(() => {
                 </tr>
               </tbody>
             </table>
-            <p v-if="!shown.cycles.length" class="lab-empty">尚未产生配对，试着调低开仓规则阈值，或调低平仓规则中「达到涨跌幅度」的浮度百分比。</p>
+            <p v-if="!displayCycles.length" class="lab-empty">尚未产生配对，试着调低开仓规则阈值，或调低平仓规则中「达到涨跌幅度」的浮度百分比。</p>
           </div>
-          <p v-for="n in shown.notes" :key="n" class="lab-note">{{ n }}</p>
+          <p v-for="n in shown?.notes ?? []" :key="n" class="lab-note">{{ n }}</p>
         </div>
 
-        <div v-if="!shown" class="lab-empty-main">
+        <div v-if="!hasResultView" class="lab-empty-main">
           <b>还没有模拟结果</b>
           <p>
             {{ mode === "backtest"
               ? "点击「运行回测」查看策略在价格序列上的表现。"
-              : "点击「启动」或「手动走一步」开始实时模拟。" }}
+              : "点击「启动」或「手动走一步」开始实时模式。" }}
           </p>
         </div>
       </div>

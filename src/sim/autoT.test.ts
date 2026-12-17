@@ -201,7 +201,7 @@ describe("绩效统计", () => {
       floating: "20.00",
       calendarDays: 0,
     });
-    expect(r.openPosition!.reason).toContain("实时模拟");
+    expect(r.openPosition!.reason).toContain("实时模式");
     expect(r.openPosition!.openReason).toContain("正T买入");
 
     const closed = runAutoT(
@@ -1874,6 +1874,63 @@ describe("时间平仓（天）与隔夜持仓", () => {
     const invalid = overnightCfg();
     invalid.exitGroups = [{ logic: "or", rules: [{ kind: "holdDays", bars: 61 }] }];
     expect(() => runAutoT(invalid, overnightBars)).toThrow("天数须为 1 至 60 的整数");
+  });
+});
+
+describe("开仓冷却", () => {
+  const volumeOnly = { change: false, changeThreshold: "0", volume: true, volumeMultiple: "3", deviation: false };
+  const bars: PricePoint[] = [
+    { time: "T0", price: "10", volume: "100" },
+    { time: "T1", price: "9.7", high: "9.90", low: "9.70", volume: "400" },
+    { time: "T2", price: "9.4", high: "9.50", low: "9.40", volume: "1600" },
+    { time: "T3", price: "9.1", high: "9.20", low: "9.10", volume: "6000" },
+  ];
+
+  it("默认冷却1根：A根开仓后，A+1才能再开仓", () => {
+    const r = runAutoT(
+      cfg({ direction: "forward", movePercent: "1", rules: volumeOnly, forceCloseAtEnd: false }),
+      bars,
+    );
+    const opens = r.trades.filter((trade) => trade.reason.includes("正T买入"));
+    expect(opens.map((trade) => trade.time)).toEqual(["T1", "T2", "T3"]);
+    expect(r.diagnostics[1].detail + r.diagnostics[1].action).toContain("正T买入");
+  });
+
+  it("冷却2根时，开仓后的下一根不再开仓", () => {
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "1",
+        rules: volumeOnly,
+        openCooldownBars: 2,
+        forceCloseAtEnd: false,
+      }),
+      bars,
+    );
+    const opens = r.trades.filter((trade) => trade.reason.includes("正T买入"));
+    expect(opens.map((trade) => trade.time)).toEqual(["T1", "T3"]);
+    expect(r.diagnostics[2].blocked).toContain("开仓冷却中");
+    expect(() =>
+      runAutoT(cfg({ direction: "forward", openCooldownBars: -1 }), bars),
+    ).toThrow("开仓冷却K线根数");
+  });
+
+  it("从检查点续跑不会改写已经走过的成交", () => {
+    const config = cfg({
+      direction: "forward",
+      movePercent: "1",
+      rules: volumeOnly,
+      forceCloseAtEnd: false,
+    });
+    const full = runAutoT(config, bars);
+    const first = runAutoT(config, bars.slice(0, 2));
+    const resumed = runAutoT(
+      { ...config, resume: { ...first.checkpoint, startIndex: 2 } },
+      bars,
+    );
+    expect(resumed.trades).toEqual(full.trades);
+    expect(resumed.cycles).toEqual(full.cycles);
+    expect(resumed.openPosition?.cycle ?? null).toBe(full.openPosition?.cycle ?? null);
   });
 });
 

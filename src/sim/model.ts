@@ -108,6 +108,28 @@ export interface DayPair {
   unpairedSell: string;
   cashFlow: string;
 }
+/** A 股 / 场内 ETF 连续竞价时段（上海时区，周一至周五 9:30–11:30、13:00–15:00）。 */
+export function isDomesticTradingSession(now = new Date()): boolean {
+  const weekday = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Shanghai",
+    weekday: "short",
+  }).format(now);
+  if (weekday === "Sat" || weekday === "Sun") return false;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Shanghai",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const hour = Number(parts.find((p) => p.type === "hour")!.value);
+  const minute = Number(parts.find((p) => p.type === "minute")!.value);
+  const mins = hour * 60 + minute;
+  return (
+    (mins >= 9 * 60 + 30 && mins <= 11 * 60 + 30) ||
+    (mins >= 13 * 60 && mins <= 15 * 60)
+  );
+}
+
 export function shanghaiDate(now = new Date()): string {
   const p = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Shanghai",

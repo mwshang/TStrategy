@@ -163,6 +163,11 @@ export interface AutoTConfig {
   movePercent: string;
   /** Maximum completed cycles in the session; 0 means unlimited. */
   maxCycles: number;
+  /**
+   * Bars to wait after an open before another open is allowed.
+   * 1 means a leg opened on bar A can open again from bar A+1. Default 1.
+   */
+  openCooldownBars?: number;
   /** Force-close an open leg after this many sampled bars; 0 means hold to end. */
   maxHoldBars: number;
   /** Backtests close at the last bar; live simulation keeps the open leg. */
@@ -218,6 +223,8 @@ export interface AutoTConfig {
    * already-closed bar of that period to avoid look-ahead bias.
    */
   streakSeries?: Record<string, PricePoint[]>;
+  /** Continue from a previous live checkpoint instead of replaying earlier bars. */
+  resume?: AutoTResume;
 }
 
 export interface SimTrade {
@@ -343,6 +350,37 @@ export interface AutoTResult {
   sessionEnds: number[];
   /** One diagnosis row per bar, in the same order as points. */
   diagnostics: BarDiagnostic[];
+  /** State after the last processed bar, used to continue a live run. */
+  checkpoint: AutoTCheckpoint;
+}
+
+/** Serializable engine state after a bar, for continuing a live simulation. */
+export interface AutoTCheckpoint {
+  cash: string;
+  available: string;
+  cycleNo: number;
+  open: {
+    type: "forward" | "reverse";
+    price: string;
+    time: string;
+    index: number;
+    cycle: number;
+    reason: string;
+  } | null;
+  cycles: SimCycle[];
+  trades: SimTrade[];
+  cumulativeNet: string;
+  peak: string;
+  maxDrawdown: string;
+  favorableSeen: boolean;
+  stagnationCount: number;
+  lastOpenIndex: number | null;
+  nextIndex: number;
+}
+
+/** Continue a run from a prior checkpoint. Earlier bars stay untouched. */
+export interface AutoTResume extends AutoTCheckpoint {
+  startIndex: number;
 }
 
 const D = (value: Decimal.Value) => new Decimal(value);
@@ -772,6 +810,9 @@ function validateConfig(config: AutoTConfig): void {
   if (move.lt(0) || move.gt(50)) throw new Error("单股涨跌幅度须在 0 至 50 之间");
   if (!Number.isInteger(config.maxCycles) || config.maxCycles < 0)
     throw new Error("最多做T次数须为非负整数");
+  const cooldown = config.openCooldownBars ?? 1;
+  if (!Number.isInteger(cooldown) || cooldown < 0)
+    throw new Error("开仓冷却K线根数须为非负整数");
   if (!Number.isInteger(config.maxHoldBars) || config.maxHoldBars < 0)
     throw new Error("最长持有分钟数须为非负整数");
   if (config.rules) {
@@ -944,16 +985,26 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const trades: SimTrade[] = [];
   const cycles: SimCycle[] = [];
   const equity: EquityPoint[] = [];
-  let cash = D(config.cash);
-  let available = tradable;
-  let open: OpenLeg | null = null;
-  let cycleNo = 0;
+  const resume = config.resume;
+  const startIndex = resume ? resume.startIndex : 0;
+  if (resume && (startIndex < 0 || startIndex > points.length))
+    throw new Error("续跑起点无效");
+  let cash = resume ? D(resume.cash) : D(config.cash);
+  let available = resume ? D(resume.available) : tradable;
+  let open: OpenLeg | null = resume?.open ? { ...resume.open } : null;
+  let cycleNo = resume ? resume.cycleNo : 0;
   // Profit-protection exit state, reset on every new leg and every close.
-  let favorableSeen = false;
-  let stagnationCount = 0;
-  let cumulativeNet = D(0);
-  let peak = D(0),
-    maxDrawdown = D(0);
+  let favorableSeen = resume ? resume.favorableSeen : false;
+  let stagnationCount = resume ? resume.stagnationCount : 0;
+  let cumulativeNet = resume ? D(resume.cumulativeNet) : D(0);
+  let peak = resume ? D(resume.peak) : D(0),
+    maxDrawdown = resume ? D(resume.maxDrawdown) : D(0);
+  let lastOpenIndex: number | null = resume ? resume.lastOpenIndex : null;
+  if (resume) {
+    cycles.push(...resume.cycles);
+    trades.push(...resume.trades);
+  }
+  const openCooldown = config.openCooldownBars ?? 1;
 
   const closeLeg = (
     p: PricePoint,
@@ -1488,7 +1539,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const multiSession = sessionEndList.length > 1;
   const closeAtDayEnd = multiSession ? "当日收盘平仓" : "收盘平仓";
   const diagnostics: BarDiagnostic[] = [];
-  for (let i = 0; i < points.length; i++) {
+  for (let i = startIndex; i < points.length; i++) {
     const p = points[i];
     const price = D(p.price);
     const avg = D(avgLine[i]);
@@ -1893,9 +1944,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       }
     }
 
+    const cooling = lastOpenIndex !== null && i < lastOpenIndex + openCooldown;
     const canOpen: boolean =
       !open &&
       !closedThisBar &&
+      !cooling &&
       (live || !isSessionEnd[i]) &&
       !lateBlocked &&
       (config.maxCycles === 0 || cycleNo < config.maxCycles) &&
@@ -1922,6 +1975,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         exitStates.clear();
         const openReason: string = `${forwardHit.reasons.join("·")}·正T买入`;
         open = { type: "forward", price: fill, time: p.time, index: i, cycle: cycleNo, reason: openReason };
+        lastOpenIndex = i;
         action = "正T买入";
         trades.push({
           index: i, time: p.time, side: "buy", price: fill, quantity: config.quantity,
@@ -1942,6 +1996,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       exitStates.clear();
       const openReason: string = `${reverseHit.reasons.join("·")}·反T卖出`;
       open = { type: "reverse", price: fill, time: p.time, index: i, cycle: cycleNo, reason: openReason };
+      lastOpenIndex = i;
       action = "反T卖出";
       trades.push({
         index: i, time: p.time, side: "sell", price: fill, quantity: config.quantity,
@@ -2011,6 +2066,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         ? "当根已平仓，不再开新仓"
         : open
         ? "已有未平仓腿"
+        : cooling
+          ? `开仓冷却中（${openCooldown}根）`
         : !live && isSessionEnd[i]
           ? "当日末根禁止开仓"
           : lateBlocked
@@ -2085,7 +2142,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         calendarDays: elapsedCalendarDays(open.time, lastPoint.time),
         openReason: open.reason,
         reason: live
-          ? "实时模拟中，等待平仓规则"
+          ? "实时模式中，等待平仓规则"
           : overnightExit
             ? "时间平仓可过夜，持有满规则天数前不平仓"
             : config.lastSessionOpen
@@ -2217,7 +2274,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           : "价格序列结束时仍有未平仓腿；已在最后一根价格按收盘口径强制平仓",
     );
   } else if (open) {
-    notes.push("当前仍有未平仓腿，实时模拟继续等待下一次报价平仓");
+    notes.push("当前仍有未平仓腿，实时模式继续等待下一次报价平仓");
   }
 
   const wins = cycles.filter((c) => D(c.net).gt(0)).length;
@@ -2266,6 +2323,143 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       sessions: sessionEndList.length,
     },
     notes,
+    checkpoint: {
+      cash: cash.toString(),
+      available: available.toString(),
+      cycleNo,
+      open: open ? { ...open } : null,
+      cycles: cycles.map((cycle) => ({ ...cycle })),
+      trades: trades.map((trade) => ({ ...trade })),
+      cumulativeNet: cumulativeNet.toString(),
+      peak: peak.toString(),
+      maxDrawdown: maxDrawdown.toString(),
+      favorableSeen,
+      stagnationCount,
+      lastOpenIndex,
+      nextIndex: points.length,
+    },
+  };
+}
+
+/** 按现价平掉 result 中的未平仓腿（用于界面「平仓」按钮）。 */
+export function closeOpenLegAtPrice(
+  result: AutoTResult,
+  config: AutoTConfig,
+  closePrice: string,
+  closeTime: string,
+  closeReason = "手动平仓",
+): AutoTResult | null {
+  const pos = result.openPosition;
+  if (!pos) return null;
+  let price: Decimal;
+  try {
+    price = D(closePrice);
+    if (!price.gt(0)) return null;
+  } catch {
+    return null;
+  }
+  const priceText = closePrice;
+  const openTrade = result.trades.find(
+    (t) =>
+      t.cycle === pos.cycle &&
+      ((pos.type === "forward" && t.side === "buy") || (pos.type === "reverse" && t.side === "sell")),
+  );
+  const avg = openTrade?.avg ?? priceText;
+  const tradeIndex =
+    result.trades.length > 0 ? Math.max(...result.trades.map((t) => t.index)) + 1 : 0;
+  let gross: string;
+  let fees: string;
+  let net: string;
+  let side: "buy" | "sell";
+  if (pos.type === "forward") {
+    const trip = calculateRoundTrip({
+      asset: config.asset,
+      buyPrice: pos.openPrice,
+      sellPrice: priceText,
+      quantity: config.quantity,
+      fees: config.fees,
+    });
+    gross = trip.gross;
+    fees = trip.totalFees;
+    net = trip.net;
+    side = "sell";
+  } else {
+    const plan = estimatePlan({
+      asset: config.asset,
+      buyPrice: priceText,
+      sellPrice: pos.openPrice,
+      buyQty: config.quantity,
+      sellQty: config.quantity,
+      fees: config.fees,
+    });
+    gross = plan.gross;
+    fees = plan.fees;
+    net = plan.exactProfit;
+    side = "buy";
+  }
+  const cycle: SimCycle = {
+    index: pos.cycle,
+    type: pos.type,
+    quantity: pos.quantity,
+    openTime: pos.openTime,
+    openPrice: pos.openPrice,
+    closeTime,
+    closePrice: priceText,
+    gross,
+    fees,
+    net,
+    openReason: pos.openReason,
+    closeReason,
+  };
+  const trades = [
+    ...result.trades,
+    {
+      index: tradeIndex,
+      time: closeTime,
+      side,
+      price: priceText,
+      quantity: config.quantity,
+      avg,
+      cycle: pos.cycle,
+      reason: closeReason,
+    },
+  ];
+  const cycles = [...result.cycles, cycle];
+  const totalNet = D(result.summary.totalNet).plus(net);
+  const totalGross = D(result.summary.totalGross).plus(gross);
+  const totalFees = D(result.summary.totalFees).plus(fees);
+  const wins = result.summary.wins + (D(net).gt(0) ? 1 : 0);
+  const losses = result.summary.losses + (D(net).lt(0) ? 1 : 0);
+  const flats = result.summary.flats + (D(net).eq(0) ? 1 : 0);
+  const cycleCount = cycles.length;
+  return {
+    ...result,
+    trades,
+    cycles,
+    openPosition: null,
+    summary: {
+      ...result.summary,
+      cycles: cycleCount,
+      wins,
+      losses,
+      flats,
+      winRate: cycleCount ? D(wins).div(cycleCount).mul(100).toFixed(1) : "0.0",
+      totalNet: totalNet.toFixed(2),
+      totalGross: totalGross.toFixed(2),
+      totalFees: totalFees.toFixed(2),
+      avgNetPerCycle: cycleCount ? totalNet.div(cycleCount).toFixed(2) : "0.00",
+      floatingNet: "0.00",
+      cumulativeWithFloating: totalNet.toFixed(2),
+    },
+    checkpoint: {
+      ...result.checkpoint,
+      open: null,
+      cycles: cycles.map((c) => ({ ...c })),
+      trades: trades.map((t) => ({ ...t })),
+      cumulativeNet: totalNet.toString(),
+      favorableSeen: false,
+      stagnationCount: 0,
+    },
   };
 }
 

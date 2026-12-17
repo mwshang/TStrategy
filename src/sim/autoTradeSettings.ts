@@ -39,6 +39,8 @@ export interface AutoTradeSettings {
   movePercent: string;
   maxCycles: string;
   maxHoldBars: string;
+  /** Bars after an open before another open is allowed. Default "1". */
+  openCooldownBars: string;
   demoCount: string;
   startPrice: string;
   volatility: string;
@@ -379,9 +381,10 @@ export function autoTradeDefaults(firstId = "sh510300"): AutoTradeSettings {
     stagnationStartBar: "1",
     stagnationBars: "3",
     movePercent: "1.5",
-    maxCycles: "0",
-    maxHoldBars: "0",
-    demoCount: "240",
+  maxCycles: "0",
+  maxHoldBars: "0",
+  openCooldownBars: "1",
+  demoCount: "240",
     startPrice: "10.00",
     volatility: "0.004",
     seed: "20261214",
@@ -465,10 +468,14 @@ export interface PeriodParams {
   movePercent: string;
   maxCycles: string;
   maxHoldBars: string;
+  openCooldownBars: string;
 }
 
 const SCOPES_KEY = "t-calculator.autotrade.scopes.v1";
+const LIVE_SCOPES_KEY = "t-calculator.autotrade.live-scopes.v1";
 const LEGACY_PERIODS_KEY = "t-calculator.autotrade.periods.v1";
+/** 历史回测与实时模拟各自保存策略参数。 */
+export type ParamMode = "backtest" | "live";
 const ACTIVE_PERIOD_KEY = "t-calculator.autotrade.period.v1";
 const PERIODS = /^(1|5|15|30|60|day)$/;
 export const DEFAULT_PERIOD = "5";
@@ -483,6 +490,7 @@ const OPTIONAL_FIELDS = new Set<keyof PeriodParams>([
   "ruleLogic", "ruleGroups", "exitRuleGroups", "ruleStop", "stopPercent", "ruleLate", "lateBars",
   "ruleTime", "timeFrom", "timeTo",
   "entryWindows", "exitWindows", "ruleStagnation", "stagnationStartBar", "stagnationBars",
+  "openCooldownBars", "maxHoldBars",
 ]);
 
 /** Parse and validate a stored params map (keys are scope or legacy period keys). */
@@ -507,6 +515,8 @@ function parseParamsMap(raw: string): Record<string, PeriodParams> {
     }
     if (params.ruleLogic !== "and" && params.ruleLogic !== "or")
       params.ruleLogic = template.ruleLogic;
+    if (!/^\d+$/.test(params.openCooldownBars))
+      params.openCooldownBars = template.openCooldownBars;
     params.ruleGroups = encodeRuleGroups(parseRuleGroups(params.ruleGroups, params));
     params.exitRuleGroups = encodeExitGroups(parseExitGroups(params.exitRuleGroups, params));
     if (valid && ["both", "forward", "reverse"].includes(params.direction))
@@ -540,23 +550,39 @@ function readScopeMap(): Record<string, PeriodParams> {
   }
 }
 
-/** 读取某证券某周期保存的参数；未保存过返回 null。 */
+function readLiveScopeMap(): Record<string, PeriodParams> {
+  try {
+    const raw = localStorage.getItem(LIVE_SCOPES_KEY);
+    if (raw) return parseParamsMap(raw);
+    const seeded = readScopeMap();
+    localStorage.setItem(LIVE_SCOPES_KEY, JSON.stringify(seeded));
+    return seeded;
+  } catch {
+    return {};
+  }
+}
+
+/** 读取某证券某周期的参数。默认历史回测；实时模拟使用另一份存档。 */
 export function loadScopeParams(
   securityId: string,
   period: string,
+  mode: ParamMode = "backtest",
 ): PeriodParams | null {
-  return readScopeMap()[scopeKey(securityId, period)] ?? null;
+  const map = mode === "live" ? readLiveScopeMap() : readScopeMap();
+  return map[scopeKey(securityId, period)] ?? null;
 }
 
 export function saveScopeParams(
   securityId: string,
   period: string,
   params: PeriodParams,
+  mode: ParamMode = "backtest",
 ): void {
   try {
-    const map = readScopeMap();
+    const key = mode === "live" ? LIVE_SCOPES_KEY : SCOPES_KEY;
+    const map = mode === "live" ? readLiveScopeMap() : readScopeMap();
     map[scopeKey(securityId, period)] = params;
-    localStorage.setItem(SCOPES_KEY, JSON.stringify(map));
+    localStorage.setItem(key, JSON.stringify(map));
   } catch {
     /* 本机存储不可用时静默跳过。 */
   }
@@ -609,6 +635,7 @@ export function periodParamsFrom(settings: AutoTradeSettings): PeriodParams {
     movePercent: settings.movePercent,
     maxCycles: settings.maxCycles,
     maxHoldBars: settings.maxHoldBars,
+    openCooldownBars: settings.openCooldownBars,
   };
 }
 
@@ -644,4 +671,5 @@ export function applyPeriodParams(
   settings.movePercent = params.movePercent;
   settings.maxCycles = params.maxCycles;
   settings.maxHoldBars = params.maxHoldBars;
+  settings.openCooldownBars = params.openCooldownBars || "1";
 }

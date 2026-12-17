@@ -114,7 +114,7 @@ describe("重构工作台集成", () => {
     vi.useFakeTimers();
     try {
     await start();
-    await button("自动做T模拟").trigger("click");
+    await button("T策略").trigger("click");
     await flushPromises();
     const security = wrapper
       .get(".auto-lab")
@@ -132,7 +132,7 @@ describe("重构工作台集成", () => {
     await flushPromises();
     expect(wrapper.get(".auto-lab").isVisible()).toBe(false);
     await vi.advanceTimersByTimeAsync(2000);
-    await button("自动做T模拟").trigger("click");
+    await button("T策略").trigger("click");
     await flushPromises();
     expect(wrapper.get(".auto-lab").isVisible()).toBe(true);
     expect(wrapper.get(".auto-lab .lab-actions").text()).toContain("暂停");

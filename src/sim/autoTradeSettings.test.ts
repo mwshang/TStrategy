@@ -38,6 +38,35 @@ describe("按证券 + 周期隔离的做T参数", () => {
     expect(scopeKey("sh600975", "15")).toBe("sh600975|15");
   });
 
+  it("历史回测和实时模拟分开保存，首次读取实时参数时沿用当时的回测参数", () => {
+    const backtest = periodParamsFrom(autoTradeDefaults());
+    backtest.quantity = "300";
+    backtest.deviation = "0.4";
+    saveScopeParams("sh600519", "5", backtest, "backtest");
+    expect(loadScopeParams("sh600519", "5", "live")?.quantity).toBe("300");
+
+    const live = { ...backtest, quantity: "400", deviation: "1.1", openCooldownBars: "2" };
+    saveScopeParams("sh600519", "5", live, "live");
+    backtest.quantity = "350";
+    saveScopeParams("sh600519", "5", backtest, "backtest");
+
+    expect(loadScopeParams("sh600519", "5", "backtest")?.quantity).toBe("350");
+    expect(loadScopeParams("sh600519", "5", "live")?.quantity).toBe("400");
+    expect(loadScopeParams("sh600519", "5", "live")?.openCooldownBars).toBe("2");
+    expect(loadScopeParams("sh600519", "5")?.quantity).toBe("350");
+  });
+
+  it("旧参数没有开仓冷却时按默认1根读取", () => {
+    const p = periodParamsFrom(autoTradeDefaults());
+    const raw = { ...p } as Record<string, string>;
+    delete raw.openCooldownBars;
+    localStorage.setItem(
+      "t-calculator.autotrade.scopes.v1",
+      JSON.stringify({ "sh600519|5": raw }),
+    );
+    expect(loadScopeParams("sh600519", "5")?.openCooldownBars).toBe("1");
+  });
+
   it("同一证券同一周期再次保存会覆盖", () => {
     const p = periodParamsFrom(autoTradeDefaults());
     p.deviation = "0.3";
