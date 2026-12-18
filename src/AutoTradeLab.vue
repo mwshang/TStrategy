@@ -1127,7 +1127,7 @@ async function runTune(kind: "strategy" | "params" = "strategy") {
     error.value = "请选择证券并确认费率";
     return;
   }
-  const title = kind === "params" ? "参数调优" : "调优";
+  const title = kind === "params" ? "参数调优" : "组合调优";
   lastTuneKind.value = kind;
   tuningMode.value = kind;
   backtesting.value = true;
@@ -2512,6 +2512,7 @@ const stepChart = computed(() => {
           <h3>策略参数</h3>
           <div class="lab-quick">
             <button type="button" @click="exportStrategyParams">导出策略参数</button>
+            <button type="button" @click="strategyFileInput?.click()">导入策略参数</button>
             <select
               v-model="importSourceMode"
               class="lab-import-source"
@@ -2522,7 +2523,6 @@ const stepChart = computed(() => {
               <option value="backtest">导入：用回测参数覆盖当前页</option>
               <option value="live">导入：用实时参数覆盖当前页</option>
             </select>
-            <button type="button" @click="strategyFileInput?.click()">导入策略参数</button>
             <input
               ref="strategyFileInput"
               class="lab-file"
@@ -3077,7 +3077,7 @@ const stepChart = computed(() => {
             {{ backtesting && !tuning ? "回测中…" : "运行回测" }}
           </button>
           <button class="wide lab-tune" :disabled="backtesting" @click="runTune('strategy')">
-            {{ tuningMode === "strategy" ? "调优中…" : "调优" }}
+            {{ tuningMode === "strategy" ? "组合调优中…" : "组合调优" }}
           </button>
           <button class="wide lab-tune" :disabled="backtesting" @click="runTune('params')">
             {{ tuningMode === "params" ? "参数调优中…" : "参数调优" }}

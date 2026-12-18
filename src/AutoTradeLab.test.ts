@@ -512,7 +512,7 @@ describe("回测结果展示", () => {
     expect(wrapper.text()).toContain("做T累计收益（含浮动）");
     expect(wrapper.text()).toContain("相对持有超额 = 配对净收益");
     expect(wrapper.find(".lab-error").exists()).toBe(false);
-    expect(wrapper.find("button.lab-tune").text()).toBe("调优");
+    expect(wrapper.find("button.lab-tune").text()).toBe("组合调优");
   });
 
   it("调优只出现在历史回测，实时模式不显示", async () => {
