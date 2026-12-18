@@ -1396,7 +1396,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
 
   /** Each group evaluates its own rule instances; groups are OR'ed. Time is a
    * regular rule with its own windows, unless legacy global windows are used. */
-  type EntryHit = { reasons: string[]; fill: string; triggers: Decimal[]; logic: "and" | "or" };
+  type EntryHit = {
+    reasons: string[];
+    fill: string;
+    triggers: Decimal[];
+    logic: "and" | "or";
+    pathLocated?: LocatedPathEntry | null;
+  };
   const entryFillFromTriggers = (
     type: "forward" | "reverse",
     i: number,
@@ -1487,6 +1493,105 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     };
     return { period: item.period, points: srcPoints, days, shift, slice };
   });
+  const mainUseTurnover =
+    points.length > 0 &&
+    points.some((p) => p.amount != null && p.volume != null && num(p.volume!, "成交量").gt(0));
+  const priorWeighted: Decimal[] = [];
+  const priorWeight: Decimal[] = [];
+  {
+    let wp = D(0);
+    let wSum = D(0);
+    for (let i = 0; i < points.length; i++) {
+      if (i > 0 && sessionStartList[sessionOf[i]] === i) {
+        wp = D(0);
+        wSum = D(0);
+      }
+      priorWeighted.push(wp);
+      priorWeight.push(wSum);
+      const px = num(points[i].price, "价格");
+      const w = points[i].volume != null && num(points[i].volume!, "成交量").gt(0)
+        ? num(points[i].volume!, "成交量")
+        : D(1);
+      wp = wp.plus(px.mul(w));
+      wSum = wSum.plus(w);
+    }
+  }
+  const pathAvgSeries = (src: CompiledPathSource, i: number, ids: number[]): Decimal[] => {
+    const srcUseTurnover =
+      mainUseTurnover &&
+      src.points.some((p) => p.amount != null && p.volume != null && num(p.volume!, "成交量").gt(0));
+    const sameDayPrev = i > sessionStartList[sessionOf[i]];
+    if (srcUseTurnover) {
+      let cumAmt =
+        sameDayPrev && points[i - 1].amount != null ? num(points[i - 1].amount!, "成交额") : D(0);
+      let cumVol =
+        sameDayPrev && points[i - 1].volume != null ? num(points[i - 1].volume!, "成交量") : D(0);
+      return ids.map((j) => {
+        const bar = src.points[j];
+        if (bar.amount != null && bar.volume != null) {
+          const curAmt = num(bar.amount, "成交额");
+          const curVol = num(bar.volume, "成交量");
+          const hasPrev =
+            j > 0 &&
+            src.days[j] === src.days[j - 1] &&
+            src.points[j - 1].amount != null &&
+            src.points[j - 1].volume != null;
+          const incAmt = hasPrev ? curAmt.minus(num(src.points[j - 1].amount!, "成交额")) : curAmt;
+          const incVol = hasPrev ? curVol.minus(num(src.points[j - 1].volume!, "成交量")) : curVol;
+          if (incAmt.gt(0) && incVol.gt(0)) {
+            cumAmt = cumAmt.plus(incAmt);
+            cumVol = cumVol.plus(incVol);
+          }
+        }
+        return cumVol.gt(0) ? cumAmt.div(cumVol.mul(100)) : num(bar.price, "价格");
+      });
+    }
+    let wp = priorWeighted[i];
+    let wSum = priorWeight[i];
+    return ids.map((j) => {
+      const bar = src.points[j];
+      const close = num(bar.price, "价格");
+      let w = D(1);
+      if (bar.volume != null) {
+        const curVol = num(bar.volume, "成交量");
+        const hasPrev =
+          j > 0 && src.days[j] === src.days[j - 1] && src.points[j - 1].volume != null;
+        const incVol = hasPrev ? curVol.minus(num(src.points[j - 1].volume!, "成交量")) : curVol;
+        if (incVol.gt(0)) w = incVol;
+      }
+      wp = wp.plus(close.mul(w));
+      wSum = wSum.plus(w);
+      return wSum.gt(0) ? wp.div(wSum) : close;
+    });
+  };
+  type PathDevView = {
+    source: CompiledPathSource;
+    ids: number[];
+    closes: Decimal[];
+    avgs: Decimal[];
+    devs: Decimal[];
+  };
+  const live = config.forceCloseAtEnd === false;
+  const pathDevCache = new Map<number, PathDevView | null>();
+  const getPathDevView = (i: number): PathDevView | null => {
+    if (live) return null;
+    if (pathDevCache.has(i)) return pathDevCache.get(i)!;
+    for (const src of pathSources) {
+      const ids = src.slice(i);
+      if (!ids) continue;
+      const avgs = pathAvgSeries(src, i, ids);
+      const closes = ids.map((j) => num(src.points[j].price, "价格"));
+      const devs = closes.map((c, idx) =>
+        avgs[idx].gt(0) ? c.minus(avgs[idx]).div(avgs[idx]).mul(100) : D(0),
+      );
+      const view: PathDevView = { source: src, ids, closes, avgs, devs };
+      pathDevCache.set(i, view);
+      return view;
+    }
+    pathDevCache.set(i, null);
+    return null;
+  };
+
   const pathOpenPx = (src: CompiledPathSource, j: number) =>
     src.points[j].open ? num(src.points[j].open!, "开盘价") : num(src.points[j].price, "价格");
   const pathHighPx = (src: CompiledPathSource, j: number) =>
@@ -1748,7 +1853,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const entrySignal = (
     type: "forward" | "reverse",
     i: number,
-    _price: Decimal,
+    price: Decimal,
     avg: Decimal,
   ): EntryHit | null => {
     // Legacy global windows gate every mode; rule definitions carry their own.
@@ -1760,13 +1865,113 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const prev = prevCloseOf(i);
     const changeTrigger = (pct: Decimal) =>
       prev ? entryTriggerPrice(prev, pct, type, config.asset) : null;
-    const deviationTrigger = (pct: Decimal) => {
-      const raw = type === "reverse" ? avg.mul(D(1).plus(pct.div(100))) : avg.mul(D(1).minus(pct.div(100)));
-      const tick = D(tickSize(config.asset));
-      const units = raw.div(tick);
-      return (type === "reverse" ? units.ceil() : units.floor()).mul(tick);
+    const devView = getPathDevView(i);
+    const barDevNow = avg.gt(0) ? price.minus(avg).div(avg).mul(100) : D(0);
+    const devPass = (d: Decimal, pct: Decimal) =>
+      type === "forward" ? d.lte(pct.neg()) : d.gte(pct);
+    const side = type === "reverse" ? "up" : "down";
+    const locateStaticOnView = (
+      view: PathDevView,
+      triggers: Decimal[],
+      logic: "and" | "or",
+    ): LocatedPathEntry | null => {
+      if (!triggers.length) return null;
+      for (const j of view.ids) {
+        const fill = fillOnPathBar(view.source, type, j, triggers, logic);
+        if (fill) {
+          return {
+            source: view.source,
+            fill,
+            time: view.source.points[j].time,
+            entryPath: j,
+            period: view.source.period || undefined,
+          };
+        }
+      }
+      return null;
     };
-    const allChecks: { key: "change" | "volume" | "deviation"; ok: boolean; reason: string; trigger: Decimal | null }[] = [];
+    const matchDeviationSingle = (
+      pct: Decimal,
+      timeRangeGroups?: WindowRange[][],
+    ): { ok: boolean; devPct: Decimal | null; located: LocatedPathEntry | null } => {
+      if (devView) {
+        for (let k = 0; k < devView.ids.length; k++) {
+          const j = devView.ids[k];
+          const barTime = devView.source.points[j].time;
+          if (
+            timeRangeGroups?.length &&
+            !timeRangeGroups.every((ranges) => inWindows(barTime, ranges, true))
+          ) {
+            continue;
+          }
+          if (devPass(devView.devs[k], pct)) {
+            return {
+              ok: true,
+              devPct: devView.devs[k],
+              located: {
+                source: devView.source,
+                fill: formatPrice(devView.closes[k]),
+                time: barTime,
+                entryPath: j,
+                period: devView.source.period || undefined,
+              },
+            };
+          }
+        }
+        return { ok: false, devPct: null, located: null };
+      }
+      const ok = devPass(barDevNow, pct);
+      return { ok, devPct: ok ? barDevNow : null, located: null };
+    };
+    const matchDeviationAndOnView = (
+      view: PathDevView,
+      devThresholds: Decimal[],
+      staticTriggers: Decimal[],
+      timeRangeGroups: WindowRange[][],
+    ): { devPct: Decimal; located: LocatedPathEntry } | null => {
+      const seen = staticTriggers.map(() => false);
+      for (let k = 0; k < view.ids.length; k++) {
+        const j = view.ids[k];
+        const barTime = view.source.points[j].time;
+        const openPx = pathOpenPx(view.source, j);
+        const high = pathHighPx(view.source, j);
+        const low = pathLowPx(view.source, j);
+        for (let t = 0; t < staticTriggers.length; t++) {
+          if (!seen[t] && touchFillPrice(staticTriggers[t], openPx, high, low, side) !== null) {
+            seen[t] = true;
+          }
+        }
+        if (
+          timeRangeGroups.length &&
+          !timeRangeGroups.every((ranges) => inWindows(barTime, ranges, true))
+        ) {
+          continue;
+        }
+        if (!devThresholds.every((pct) => devPass(view.devs[k], pct))) continue;
+        if (!seen.every(Boolean)) continue;
+        return {
+          devPct: view.devs[k],
+          located: {
+            source: view.source,
+            fill: formatPrice(view.closes[k]),
+            time: barTime,
+            entryPath: j,
+            period: view.source.period || undefined,
+          },
+        };
+      }
+      return null;
+    };
+
+    const legacyWindowRanges = !entryCompositeMode && entryRanges.length ? [entryRanges] : [];
+    const allChecks: {
+      key: "change" | "volume" | "deviation";
+      ok: boolean;
+      reason: string;
+      trigger: Decimal | null;
+      devLocated?: LocatedPathEntry | null;
+      devThreshold?: Decimal;
+    }[] = [];
     if (rules.change) {
       const need = num(rules.changeThreshold, "单根涨跌幅阈值");
       const move = change ? (type === "forward" ? change.neg() : change) : null;
@@ -1783,14 +1988,16 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       allChecks.push({ key: "volume", ok, reason: `量${times ? times.toFixed(2) : "无"}倍`, trigger: null });
     }
     if (rules.deviation) {
-      const lower = avg.mul(D(1).minus(dev));
-      const upper = avg.mul(D(1).plus(dev));
-      const ok = type === "forward" ? barLowPx(i).lte(lower) : barHighPx(i).gte(upper);
+      const needPct = dev.mul(100);
+      const matched = matchDeviationSingle(needPct, legacyWindowRanges);
+      const baseLabel = type === "forward" ? "低于均价线" : "高于均价线";
       allChecks.push({
         key: "deviation",
-        ok,
-        reason: type === "forward" ? "低于均价线" : "高于均价线",
-        trigger: ok ? deviationTrigger(dev.mul(100)) : null,
+        ok: matched.ok,
+        reason: matched.devPct ? `${baseLabel}(${matched.devPct.toFixed(2)}%)` : baseLabel,
+        trigger: null,
+        devLocated: matched.located,
+        devThreshold: needPct,
       });
     }
     // Legacy-switch checks are not the signal source when independent rule
@@ -1815,6 +2022,63 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       }
       const used = logic === "and" ? checks : passed;
       const triggers = used.map((c) => c.trigger).filter((v): v is Decimal => v !== null);
+      const devChecks = used.filter((c) => c.key === "deviation");
+      if (devChecks.length) {
+        if (logic === "and") {
+          if (devView) {
+            const matched = matchDeviationAndOnView(
+              devView,
+              devChecks.map((c) => c.devThreshold!),
+              triggers,
+              legacyWindowRanges,
+            );
+            if (!matched) return null;
+            const baseLabel = type === "forward" ? "低于均价线" : "高于均价线";
+            return {
+              reasons: used.map((c) =>
+                c.key === "deviation" ? `${baseLabel}(${matched.devPct.toFixed(2)}%)` : c.reason,
+              ),
+              fill: matched.located.fill,
+              triggers: [],
+              logic,
+              pathLocated: matched.located,
+            };
+          }
+          return {
+            reasons: used.map((c) => c.reason),
+            fill: formatPrice(price),
+            triggers: [],
+            logic,
+          };
+        }
+        if (devView) {
+          const devLocs = devChecks
+            .map((c) => c.devLocated)
+            .filter((v): v is LocatedPathEntry => Boolean(v));
+          const earliestDev = devLocs.length
+            ? devLocs.reduce((a, b) => (a.entryPath <= b.entryPath ? a : b))
+            : null;
+          const staticLoc = locateStaticOnView(devView, triggers, "or");
+          if (earliestDev && (!staticLoc || earliestDev.entryPath < staticLoc.entryPath)) {
+            return {
+              reasons: used.map((c) => c.reason),
+              fill: earliestDev.fill,
+              triggers: [],
+              logic,
+              pathLocated: earliestDev,
+            };
+          }
+          if (staticLoc) {
+            return {
+              reasons: used.map((c) => c.reason),
+              fill: staticLoc.fill,
+              triggers,
+              logic,
+              pathLocated: staticLoc,
+            };
+          }
+        }
+      }
       return {
         reasons: used.map((c) => c.reason),
         fill: entryFillFromTriggers(type, i, triggers, logic),
@@ -1830,6 +2094,23 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       };
       for (const group of entryGroups) {
         const groupRules = entryRulesOf(group);
+        const groupName = () => {
+          const defaultName = groupRules
+            .map((rule) => {
+              const short =
+                rule.name?.trim() ||
+                labels[rule.kind as AutoEntryRuleKind] ||
+                rule.kind;
+              return `${short}${rule.threshold ? ` ${rule.threshold}` : ""}${rule.kind === "streak" ? `/${rule.bars || 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
+            })
+            .join(group.logic === "and" ? "且" : "或");
+          return group.name?.trim() || defaultName;
+        };
+        const hasDeviation = groupRules.some((r) => r.kind === "deviation");
+        const groupWindowRanges =
+          group.logic === "and"
+            ? groupRules.filter((r) => r.kind === "time").map((r) => r.ranges)
+            : [];
         const checks = groupRules.map((rule) => {
           if (rule.kind === "change") {
             const move = change ? (type === "forward" ? change.neg() : change) : null;
@@ -1839,6 +2120,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               ok,
               reason: `${rule.threshold!.toFixed(2)}%`,
               trigger: ok ? changeTrigger(rule.threshold!) : null,
+              devLocated: null as LocatedPathEntry | null,
+              devThreshold: undefined as Decimal | undefined,
             };
           }
           if (rule.kind === "volume")
@@ -1847,17 +2130,20 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               ok: times !== null && times.gte(rule.threshold!),
               reason: `量${rule.threshold!.toFixed(2)}倍`,
               trigger: null,
+              devLocated: null as LocatedPathEntry | null,
+              devThreshold: undefined as Decimal | undefined,
             };
           if (rule.kind === "deviation") {
-            const factor = rule.threshold!.div(100);
-            const lower = avg.mul(D(1).minus(factor));
-            const upper = avg.mul(D(1).plus(factor));
-            const ok = type === "forward" ? barLowPx(i).lte(lower) : barHighPx(i).gte(upper);
+            const matched = matchDeviationSingle(rule.threshold!, groupWindowRanges);
             return {
               kind: rule.kind,
-              ok,
-              reason: `${rule.threshold!.toFixed(2)}%`,
-              trigger: ok ? deviationTrigger(rule.threshold!) : null,
+              ok: matched.ok,
+              reason: matched.devPct
+                ? `偏离${matched.devPct.toFixed(2)}%`
+                : `偏离${rule.threshold!.toFixed(2)}%`,
+              trigger: null,
+              devLocated: matched.located,
+              devThreshold: rule.threshold!,
             };
           }
           if (rule.kind === "streak") {
@@ -1877,13 +2163,21 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               ok,
               reason: `连${type === "forward" ? "跌" : "涨"}${bars}根${info ? info.pct.toFixed(2) : "无"}%`,
               trigger: ok && streakStart ? entryTriggerPrice(streakStart, rule.threshold!, type, config.asset) : null,
+              devLocated: null as LocatedPathEntry | null,
+              devThreshold: undefined as Decimal | undefined,
             };
           }
+          const timeOk =
+            devView && hasDeviation && group.logic === "and"
+              ? devView.ids.some((j) => inWindows(devView.source.points[j].time, rule.ranges, true))
+              : inWindows(points[i].time, rule.ranges, true);
           return {
             kind: rule.kind,
-            ok: inWindows(points[i].time, rule.ranges, true),
+            ok: timeOk,
             reason: "开仓时段",
             trigger: null,
+            devLocated: null as LocatedPathEntry | null,
+            devThreshold: undefined as Decimal | undefined,
           };
         });
         const passed = checks.filter((c) => c.ok);
@@ -1896,18 +2190,68 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           if (!volumeDirectionOk) continue;
           passed[passed.length - 1].reason += type === "forward" ? "·当根下跌" : "·当根上涨";
         }
-        const defaultName = groupRules
-          .map((rule) => {
-            const short =
-              rule.name?.trim() ||
-              labels[rule.kind as AutoEntryRuleKind] ||
-              rule.kind;
-            return `${short}${rule.threshold ? ` ${rule.threshold}` : ""}${rule.kind === "streak" ? `/${rule.bars || 3}根·${streakPeriodLabel(rule.period)}` : ""}`;
-          })
-          .join(group.logic === "and" ? "且" : "或");
-        const name = group.name?.trim() || defaultName;
+        const name = groupName();
         const used = group.logic === "and" ? checks : passed;
         const triggers = used.map((c) => c.trigger).filter((v): v is Decimal => v !== null);
+        const devUsed = used.filter((c) => c.kind === "deviation");
+        if (devUsed.length) {
+          if (group.logic === "and") {
+            if (devView) {
+              const matched = matchDeviationAndOnView(
+                devView,
+                devUsed.map((c) => c.devThreshold!),
+                triggers,
+                groupWindowRanges,
+              );
+              if (!matched) continue;
+              return {
+                reasons: [
+                  `组[${name}]`,
+                  ...used.map((c) =>
+                    c.kind === "deviation" ? `偏离${matched.devPct.toFixed(2)}%` : c.reason,
+                  ),
+                ],
+                fill: matched.located.fill,
+                triggers: [],
+                logic: group.logic,
+                pathLocated: matched.located,
+              };
+            }
+            return {
+              reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+              fill: formatPrice(price),
+              triggers: [],
+              logic: group.logic,
+            };
+          }
+          if (devView) {
+            const devLocs = devUsed
+              .map((c) => c.devLocated)
+              .filter((v): v is LocatedPathEntry => Boolean(v));
+            const earliestDev = devLocs.length
+              ? devLocs.reduce((a, b) => (a.entryPath <= b.entryPath ? a : b))
+              : null;
+            const staticLoc = locateStaticOnView(devView, triggers, "or");
+            if (earliestDev && (!staticLoc || earliestDev.entryPath < staticLoc.entryPath)) {
+              return {
+                reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+                fill: earliestDev.fill,
+                triggers: [],
+                logic: group.logic,
+                pathLocated: earliestDev,
+              };
+            }
+            if (staticLoc) {
+              return {
+                reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+                fill: staticLoc.fill,
+                triggers,
+                logic: group.logic,
+                pathLocated: staticLoc,
+              };
+            }
+          }
+        }
         return {
           reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
           fill: entryFillFromTriggers(type, i, triggers, group.logic),
@@ -1944,7 +2288,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             )
             .map(([, label]) => label)
             .join(group.logic === "and" ? "且" : "或");
-          return { reasons: [`组[${name}]`, ...hit.reasons], fill: hit.fill, triggers: hit.triggers, logic: hit.logic };
+          return {
+            reasons: [`组[${name}]`, ...hit.reasons],
+            fill: hit.fill,
+            triggers: hit.triggers,
+            logic: hit.logic,
+            ...(hit.pathLocated !== undefined ? { pathLocated: hit.pathLocated } : {}),
+          };
         }
       }
       return null;
@@ -2057,7 +2407,6 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     exitRulesOf(group).some((rule) => rule.kind === "holdDays"),
   );
 
-  const live = config.forceCloseAtEnd === false;
   const multiSession = sessionEndList.length > 1;
   const closeAtDayEnd = multiSession ? "当日收盘平仓" : "收盘平仓";
   const diagnostics: BarDiagnostic[] = [];
@@ -2110,10 +2459,16 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             ok = times !== null && times.gte(rule.threshold!);
             text = `${name}${times ? times.toFixed(2) : "无"}/${rule.threshold}倍`;
           } else if (rule.kind === "deviation") {
-            const highDev = avg.gt(0) ? barHighPx(i).minus(avg).div(avg).mul(100) : D(0);
-            const lowDev = avg.gt(0) ? barLowPx(i).minus(avg).div(avg).mul(100) : D(0);
-            ok = highDev.gte(rule.threshold!) || lowDev.neg().gte(rule.threshold!);
-            text = `${name}最高${highDev.toFixed(2)}%/最低${lowDev.toFixed(2)}%/${rule.threshold}%`;
+            const view = getPathDevView(i);
+            if (view) {
+              const highDev = Decimal.max(...view.devs);
+              const lowDev = Decimal.min(...view.devs);
+              ok = highDev.gte(rule.threshold!) || lowDev.neg().gte(rule.threshold!);
+              text = `${name}最高${highDev.toFixed(2)}%/最低${lowDev.toFixed(2)}%/${rule.threshold}%`;
+            } else {
+              ok = deviationPct.abs().gte(rule.threshold!);
+              text = `${name}${deviationPct.gt(0) ? "+" : ""}${deviationPct.toFixed(2)}%/${rule.threshold}%`;
+            }
           } else if (rule.kind === "streak") {
             const bars = rule.bars || 3;
             const info = streakInfo(i, bars, rule.period);
@@ -2167,13 +2522,21 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         detailParts.push(`量倍数 ${times ? times.toFixed(2) : "无"}/${need} ${pass ? "✓" : "✗"}`);
       }
       if (rules.deviation) {
-        const highDev = avg.gt(0) ? barHighPx(i).minus(avg).div(avg).mul(100) : D(0);
-        const lowDev = avg.gt(0) ? barLowPx(i).minus(avg).div(avg).mul(100) : D(0);
+        const view = getPathDevView(i);
         const need = dev.mul(100);
-        const pass = highDev.gte(need) || lowDev.neg().gte(need);
-        detailParts.push(
-          `均价线偏离 最高${highDev.toFixed(2)}%/最低${lowDev.toFixed(2)}%/${need.toFixed(2)}% ${pass ? "✓" : "✗"}`,
-        );
+        if (view) {
+          const highDev = Decimal.max(...view.devs);
+          const lowDev = Decimal.min(...view.devs);
+          const pass = highDev.gte(need) || lowDev.neg().gte(need);
+          detailParts.push(
+            `均价线偏离 最高${highDev.toFixed(2)}%/最低${lowDev.toFixed(2)}%/${need.toFixed(2)}% ${pass ? "✓" : "✗"}`,
+          );
+        } else {
+          const pass = deviationPct.abs().gte(need);
+          detailParts.push(
+            `均价线偏离 ${deviationPct.gt(0) ? "+" : ""}${deviationPct.toFixed(2)}%/${need.toFixed(2)}% ${pass ? "✓" : "✗"}`,
+          );
+        }
       }
       const upChange = changeAt(i, barHighPx(i));
       const downChange = changeAt(i, barLowPx(i));
@@ -2184,10 +2547,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           (downChange !== null && downChange.neg().gte(changeNeed)),
         volume: times !== null && times.gte(num(rules.volumeMultiple, "成交量倍数")),
         deviation: (() => {
-          const highDev = avg.gt(0) ? barHighPx(i).minus(avg).div(avg).mul(100) : D(0);
-          const lowDev = avg.gt(0) ? barLowPx(i).minus(avg).div(avg).mul(100) : D(0);
+          const view = getPathDevView(i);
           const need = dev.mul(100);
-          return highDev.gte(need) || lowDev.neg().gte(need);
+          if (view) {
+            const highDev = Decimal.max(...view.devs);
+            const lowDev = Decimal.min(...view.devs);
+            return highDev.gte(need) || lowDev.neg().gte(need);
+          }
+          return deviationPct.abs().gte(need);
         })(),
       };
       const describeGroup = (group: AutoTRuleGroup) => {
@@ -2520,7 +2887,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const reverseReasons = reverseHit?.reasons ?? null;
 
     const pathHit = (type: "forward" | "reverse", hit: EntryHit) =>
-      live ? null : locatePathEntry(type, i, hit);
+      live ? null : (hit.pathLocated !== undefined ? hit.pathLocated : locatePathEntry(type, i, hit));
     let entryLocated: LocatedPathEntry | null = null;
     if (forwardHit) {
       entryLocated = pathHit("forward", forwardHit);

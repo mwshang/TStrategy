@@ -62,7 +62,7 @@ import {
   type SimCycle,
   type TimeWindowText,
 } from "./sim/autoT";
-import { tuneAutoStrategy, type TuneResult } from "./sim/autoTune";
+import { tuneAutoStrategy, tuneCurrentParams, type TuneResult } from "./sim/autoTune";
 import {
   closeManualTrade,
   loadManualTrades,
@@ -96,7 +96,9 @@ const mode = ref<"backtest" | "live">("backtest");
 const source = computed(() => (settings.klineProvider === "chart" ? "chart" : "kline"));
 const running = ref(false);
 const backtesting = ref(false);
-const tuning = ref(false);
+const tuningMode = ref<"strategy" | "params" | null>(null);
+const lastTuneKind = ref<"strategy" | "params">("strategy");
+const tuning = computed(() => tuningMode.value !== null);
 const tuneResult = ref<TuneResult | null>(null);
 const liveStartedIds = ref<string[]>([]);
 const status = ref("选择证券与参数后运行回测");
@@ -1070,22 +1072,28 @@ async function runBacktest() {
   }
 }
 
-async function runTune() {
+async function runTune(kind: "strategy" | "params" = "strategy") {
   error.value = "";
   tuneResult.value = null;
   if (!config.value) {
     error.value = "请选择证券并确认费率";
     return;
   }
-  tuning.value = true;
+  const title = kind === "params" ? "参数调优" : "调优";
+  lastTuneKind.value = kind;
+  tuningMode.value = kind;
   backtesting.value = true;
-  status.value = "正在准备调优用的价格序列…";
+  status.value = `正在准备${title}用的价格序列…`;
   try {
     const { points, seed: barSeed, sessionEnds: breaks } = await resolvePoints();
     const streakSeries = await fetchStreakSeries(points);
     const path = await fetchPathSeries();
-    status.value = "正在搜索当前证券和当前周期的策略组合…";
-    const found = await tuneAutoStrategy({
+    status.value =
+      kind === "params"
+        ? "正在调优当前开启的开仓/平仓规则参数…"
+        : "正在搜索当前证券和当前周期的策略组合…";
+    const tuneFn = kind === "params" ? tuneCurrentParams : tuneAutoStrategy;
+    const found = await tuneFn({
       config: {
         ...config.value,
         seed: barSeed,
@@ -1095,21 +1103,29 @@ async function runTune() {
         pathSeriesList: path.list,
       },
       points,
-      entryGroups: groupRows.value,
-      exitGroups: exitGroupRows.value,
+      entryGroups:
+        kind === "params"
+          ? ruleGroups.value.filter((g) => groupType(g) !== "exit")
+          : groupRows.value,
+      exitGroups:
+        kind === "params"
+          ? ruleGroups.value.filter((g) => groupType(g) === "exit")
+          : exitGroupRows.value,
       onProgress: (done, total) => {
-        status.value = `调优中 · ${done}/${total}`;
+        status.value = `${title}中 · ${done}/${total}`;
       },
     });
     tuneResult.value = found;
     status.value = found.best
-      ? `调优完成 · 比较了 ${found.tried} 组 · 最佳累计收益 ${found.best.net}`
-      : `调优完成 · 比较了 ${found.tried} 组 · 没有找到能开仓的组合`;
+      ? `${title}完成 · 比较了 ${found.tried} 组${kind === "params" ? "参数" : ""} · 最佳累计收益 ${found.best.net}`
+      : kind === "params"
+        ? `参数调优完成 · 比较了 ${found.tried} 组参数 · 当前开启的规则在各组参数下均未触发开仓`
+        : `调优完成 · 比较了 ${found.tried} 组 · 没有找到能开仓的组合`;
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
-    status.value = "调优未执行";
+    status.value = `${title}未执行`;
   } finally {
-    tuning.value = false;
+    tuningMode.value = null;
     backtesting.value = false;
   }
 }
@@ -1118,12 +1134,24 @@ function applyTuneResult() {
   const best = tuneResult.value?.best;
   if (!best || best.label === "当前参数") return;
   settings.direction = best.direction;
-  const others = ruleGroups.value.filter((group) => groupType(group) === "both");
-  ruleGroups.value = [
-    { ...best.entryGroup, rules: best.entryGroup.rules.map((rule) => ({ ...rule })) },
-    { ...best.exitGroup, rules: best.exitGroup.rules.map((rule) => ({ ...rule })) },
-    ...others,
-  ];
+  if (best.entryGroups && best.exitGroups) {
+    const nextEntry = best.entryGroups.map((group) => ({
+      ...group,
+      rules: group.rules.map((rule) => ({ ...rule })),
+    }));
+    const nextExit = best.exitGroups.map((group) => ({
+      ...group,
+      rules: group.rules.map((rule) => ({ ...rule })),
+    }));
+    ruleGroups.value = [...nextEntry, ...nextExit];
+  } else {
+    const others = ruleGroups.value.filter((group) => groupType(group) === "both");
+    ruleGroups.value = [
+      { ...best.entryGroup, rules: best.entryGroup.rules.map((rule) => ({ ...rule })) },
+      { ...best.exitGroup, rules: best.exitGroup.rules.map((rule) => ({ ...rule })) },
+      ...others,
+    ];
+  }
   tuneResult.value = null;
   void runBacktest();
 }
@@ -2986,8 +3014,11 @@ const stepChart = computed(() => {
           <button class="primary wide" :disabled="backtesting" @click="runBacktest">
             {{ backtesting && !tuning ? "回测中…" : "运行回测" }}
           </button>
-          <button class="wide lab-tune" :disabled="backtesting" @click="runTune">
-            {{ tuning ? "调优中…" : "调优" }}
+          <button class="wide lab-tune" :disabled="backtesting" @click="runTune('strategy')">
+            {{ tuningMode === "strategy" ? "调优中…" : "调优" }}
+          </button>
+          <button class="wide lab-tune" :disabled="backtesting" @click="runTune('params')">
+            {{ tuningMode === "params" ? "参数调优中…" : "参数调优" }}
           </button>
           <div v-if="tuneResult" class="lab-tune-result">
             <template v-if="tuneResult.best">
@@ -3000,7 +3031,13 @@ const stepChart = computed(() => {
               >采用这组参数</button>
               <p v-else class="lab-hint">当前参数已经是这次搜索里最好的一组。</p>
             </template>
-            <p v-else class="lab-hint">这次搜索没有找到能完成开仓的组合。</p>
+            <p v-else class="lab-hint">
+              {{
+                lastTuneKind === "params"
+                  ? "当前开启的规则在尝试的参数下均未触发开仓。"
+                  : "这次搜索没有找到能完成开仓的组合。"
+              }}
+            </p>
           </div>
         </template>
 

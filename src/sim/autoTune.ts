@@ -6,6 +6,8 @@ export interface TuneCandidate {
   label: string;
   entryGroup: RuleGroupConfig;
   exitGroup: RuleGroupConfig;
+  entryGroups?: RuleGroupConfig[];
+  exitGroups?: RuleGroupConfig[];
   net: string;
   cycles: number;
   winRate: string;
@@ -314,6 +316,355 @@ export async function tuneAutoStrategy(input: TuneInput): Promise<TuneResult> {
           await tick();
         }
       }
+    }
+  }
+
+  return {
+    best,
+    currentNet: current?.net ?? "0.00",
+    tried: done,
+  };
+}
+
+const PARAM_CHANGE = ["0.2", "0.3", "0.5", "0.8", "1.0", "1.2", "1.5", "2.0", "2.5"];
+const PARAM_VOLUME = ["1.2", "1.5", "2", "2.5", "3", "4"];
+const PARAM_DEVIATION = ["0.1", "0.2", "0.3", "0.5", "0.8", "1.0", "1.5", "2.0"];
+const PARAM_STREAK = ["0.5", "0.8", "1.2", "1.5", "2.0", "3.0"];
+const PARAM_STREAK_BARS = [2, 3, 4, 5];
+const PARAM_TAKE = ["0.3", "0.5", "0.8", "1.0", "1.2", "1.5", "2.0", "2.5", "3.0"];
+const PARAM_STOP = ["0.5", "0.8", "1.0", "1.5", "2.0"];
+const PARAM_COOLDOWN = [1, 2, 3];
+const PARAM_HOLD = [3, 5, 8, 12, 16];
+const PARAM_HOLD_DAYS = [2, 3, 5, 10];
+const PARAM_STAGNATION_BARS = [2, 3, 4, 5];
+
+function cloneGroups(groups: RuleGroupConfig[]): RuleGroupConfig[] {
+  return groups.map((group) => ({
+    ...group,
+    rules: group.rules.map((rule) => ({ ...rule })),
+  }));
+}
+
+function uniqueStrings(base: string[], current?: string): string[] {
+  const list = current && current.trim() ? [current.trim(), ...base] : [...base];
+  return Array.from(new Set(list));
+}
+
+function uniqueNumbers(base: number[], current?: number): number[] {
+  const list = typeof current === "number" && Number.isFinite(current) ? [current, ...base] : [...base];
+  return Array.from(new Set(list));
+}
+
+interface ParamSlot {
+  side: "entry" | "exit";
+  groupIndex: number;
+  ruleIndex: number;
+  field: "threshold" | "bars" | "cooldownBars";
+  values: Array<string | number>;
+}
+
+function collectParamSlots(
+  entryGroups: RuleGroupConfig[],
+  exitGroups: RuleGroupConfig[],
+): ParamSlot[] {
+  const slots: ParamSlot[] = [];
+  const pushFrom = (side: "entry" | "exit", groups: RuleGroupConfig[]) => {
+    groups.forEach((group, groupIndex) => {
+      if (group.enabled === false) return;
+      group.rules.forEach((rule, ruleIndex) => {
+        if (rule.kind === "change") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "threshold",
+            values: uniqueStrings(PARAM_CHANGE, rule.threshold),
+          });
+        } else if (rule.kind === "volume") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "threshold",
+            values: uniqueStrings(PARAM_VOLUME, rule.threshold),
+          });
+        } else if (rule.kind === "deviation") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "threshold",
+            values: uniqueStrings(PARAM_DEVIATION, rule.threshold),
+          });
+        } else if (rule.kind === "streak") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "threshold",
+            values: uniqueStrings(PARAM_STREAK, rule.threshold),
+          });
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "bars",
+            values: uniqueNumbers(PARAM_STREAK_BARS, rule.bars),
+          });
+        } else if (rule.kind === "move" || rule.kind === "profit") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "threshold",
+            values: uniqueStrings(PARAM_TAKE, rule.threshold),
+          });
+        } else if (rule.kind === "stop") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "threshold",
+            values: uniqueStrings(PARAM_STOP, rule.threshold),
+          });
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "cooldownBars",
+            values: uniqueNumbers(PARAM_COOLDOWN, rule.cooldownBars),
+          });
+        } else if (rule.kind === "hold") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "bars",
+            values: uniqueNumbers(PARAM_HOLD, rule.bars),
+          });
+        } else if (rule.kind === "holdDays") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "bars",
+            values: uniqueNumbers(PARAM_HOLD_DAYS, rule.bars),
+          });
+        } else if (rule.kind === "stagnation") {
+          slots.push({
+            side,
+            groupIndex,
+            ruleIndex,
+            field: "bars",
+            values: uniqueNumbers(PARAM_STAGNATION_BARS, rule.bars),
+          });
+        }
+      });
+    });
+  };
+  pushFrom("entry", entryGroups);
+  pushFrom("exit", exitGroups);
+  return slots;
+}
+
+function summarizeRuleParam(rule: RuleDefConfig): string | null {
+  if (rule.kind === "change") return `涨跌${rule.threshold}%`;
+  if (rule.kind === "volume") return `量${rule.threshold}倍`;
+  if (rule.kind === "deviation") return `均价偏离${rule.threshold}%`;
+  if (rule.kind === "streak") return `连涨跌${rule.threshold}%/${rule.bars ?? 3}根`;
+  if (rule.kind === "move") return `浮度${rule.threshold}%`;
+  if (rule.kind === "profit") return `盈利${rule.threshold}%`;
+  if (rule.kind === "stop") return `止损${rule.threshold}%/${rule.cooldownBars ?? 2}根`;
+  if (rule.kind === "hold") return `持有${rule.bars ?? 8}根`;
+  if (rule.kind === "holdDays") return `持有${rule.bars ?? 5}天`;
+  if (rule.kind === "stagnation") return `回落${rule.bars ?? 3}根`;
+  return null;
+}
+
+function summarizeGroups(entryGroups: RuleGroupConfig[], exitGroups: RuleGroupConfig[]): string {
+  const parts: string[] = [];
+  for (const group of [...entryGroups, ...exitGroups]) {
+    if (group.enabled === false) continue;
+    for (const rule of group.rules) {
+      const text = summarizeRuleParam(rule);
+      if (text) parts.push(text);
+    }
+  }
+  return parts.length ? `参数调优 · ${parts.join(" · ")}` : "参数调优";
+}
+
+function runGroupsCandidate(
+  input: TuneInput,
+  entryGroups: RuleGroupConfig[],
+  exitGroups: RuleGroupConfig[],
+  label: string,
+): TuneCandidate | null {
+  const clonedEntry = cloneGroups(entryGroups);
+  const clonedExit = cloneGroups(exitGroups);
+  const take = clonedExit
+    .filter((group) => group.enabled !== false)
+    .flatMap((group) => group.rules)
+    .find((rule) => rule.kind === "move" || rule.kind === "profit");
+  try {
+    const result = runAutoT(
+      {
+        ...input.config,
+        forceCloseAtEnd: true,
+        movePercent: take?.threshold || input.config.movePercent,
+        rules: {
+          change: false,
+          changeThreshold: input.config.rules?.changeThreshold ?? "1.2",
+          volume: false,
+          volumeMultiple: input.config.rules?.volumeMultiple ?? "2",
+          deviation: false,
+          logic: "and",
+          groups: clonedEntry,
+          stop: input.config.rules?.stop,
+          stopPercent: input.config.rules?.stopPercent,
+          lateBars: input.config.rules?.lateBars,
+          time: input.config.rules?.time,
+          timeFrom: input.config.rules?.timeFrom,
+          timeTo: input.config.rules?.timeTo,
+        },
+        exitGroups: clonedExit,
+        exitComposite: true,
+      },
+      input.points,
+    );
+    const score = scoreOf(result);
+    return {
+      direction: input.config.direction,
+      label,
+      entryGroup: clonedEntry[0] ?? { logic: "and", type: "entry", rules: [] },
+      exitGroup: clonedExit[0] ?? { logic: "or", type: "exit", rules: [] },
+      entryGroups: clonedEntry,
+      exitGroups: clonedExit,
+      net: score.net,
+      cycles: score.cycles,
+      winRate: score.winRate,
+      maxDrawdown: score.maxDrawdown,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 只调当前已选中（已启用）开仓/平仓规则的数值参数，不增删或替换规则类型与组合结构。
+ */
+export async function tuneCurrentParams(input: TuneInput): Promise<TuneResult> {
+  const baseEntry = cloneGroups(input.entryGroups);
+  const baseExit = cloneGroups(input.exitGroups);
+  const slots = collectParamSlots(baseEntry, baseExit);
+
+  let current = runGroupsCandidate(input, baseEntry, baseExit, "当前参数");
+  if (!current) {
+    try {
+      const result = runAutoT({ ...input.config, forceCloseAtEnd: true }, input.points);
+      const score = scoreOf(result);
+      current = {
+        direction: input.config.direction,
+        label: "当前参数",
+        entryGroup: baseEntry[0] ?? { logic: "and", type: "entry", rules: [] },
+        exitGroup: baseExit[0] ?? { logic: "or", type: "exit", rules: [] },
+        entryGroups: baseEntry,
+        exitGroups: baseExit,
+        net: score.net,
+        cycles: score.cycles,
+        winRate: score.winRate,
+        maxDrawdown: score.maxDrawdown,
+      };
+    } catch {
+      current = null;
+    }
+  }
+
+  let best = current && current.cycles > 0 ? current : null;
+  if (!slots.length) {
+    input.onProgress?.(1, 1);
+    return { best, currentNet: current?.net ?? "0.00", tried: 1 };
+  }
+
+  const cartesianSize = slots.reduce((acc, slot) => acc * slot.values.length, 1);
+  const useFullGrid = cartesianSize <= 200;
+  const total = useFullGrid
+    ? 1 + cartesianSize
+    : 1 + slots.reduce((acc, slot) => acc + slot.values.length, 0) * 2;
+  let done = 1;
+  input.onProgress?.(done, total);
+  const tick = async () => {
+    done += 1;
+    input.onProgress?.(done, total);
+    if (done % 16 === 0) await pause();
+  };
+
+  const applySlot = (
+    entry: RuleGroupConfig[],
+    exit: RuleGroupConfig[],
+    slot: ParamSlot,
+    value: string | number,
+  ) => {
+    const target = slot.side === "entry" ? entry : exit;
+    const rule = target[slot.groupIndex].rules[slot.ruleIndex];
+    if (slot.field === "threshold") rule.threshold = String(value);
+    else if (slot.field === "bars") rule.bars = Number(value);
+    else rule.cooldownBars = Number(value);
+  };
+
+  if (useFullGrid) {
+    const curEntry = cloneGroups(baseEntry);
+    const curExit = cloneGroups(baseExit);
+    const walk = async (slotIndex: number) => {
+      if (slotIndex === slots.length) {
+        const candidate = runGroupsCandidate(
+          input,
+          curEntry,
+          curExit,
+          summarizeGroups(curEntry, curExit),
+        );
+        if (candidate && better(candidate, best)) best = candidate;
+        await tick();
+        return;
+      }
+      const slot = slots[slotIndex];
+      for (const value of slot.values) {
+        applySlot(curEntry, curExit, slot, value);
+        await walk(slotIndex + 1);
+      }
+    };
+    await walk(0);
+  } else {
+    let bestEntry = cloneGroups(baseEntry);
+    let bestExit = cloneGroups(baseExit);
+    for (let round = 0; round < 2; round++) {
+      let improved = false;
+      for (const slot of slots) {
+        let localBest = best;
+        let localEntry = bestEntry;
+        let localExit = bestExit;
+        for (const value of slot.values) {
+          const nextEntry = cloneGroups(bestEntry);
+          const nextExit = cloneGroups(bestExit);
+          applySlot(nextEntry, nextExit, slot, value);
+          const candidate = runGroupsCandidate(
+            input,
+            nextEntry,
+            nextExit,
+            summarizeGroups(nextEntry, nextExit),
+          );
+          if (candidate && better(candidate, localBest)) {
+            localBest = candidate;
+            localEntry = nextEntry;
+            localExit = nextExit;
+            improved = true;
+          }
+          await tick();
+        }
+        best = localBest;
+        bestEntry = localEntry;
+        bestExit = localExit;
+      }
+      if (!improved) break;
     }
   }
 

@@ -485,13 +485,13 @@ describe("盘中最高/最低价触发平仓", () => {
     const r = runAutoT(forward(), bars);
     expect(r.cycles).toHaveLength(1);
     expect(r.cycles[0]).toMatchObject({
-      openPrice: "9.85",
+      openPrice: "9.80",
       closeTime: "T2",
-      closePrice: "10.05",
+      closePrice: "10.00",
       closeReason: "达到涨跌幅度（盘中触价）",
     });
     expect(Number(r.cycles[0].gross)).toBeGreaterThan(0);
-    expect(r.diagnostics[2].exitDetail).toContain("盘中最高 10.10/目标 10.05 ✓");
+    expect(r.diagnostics[2].exitDetail).toContain("盘中最高 10.10/目标 10.00 ✓");
     expect(r.diagnostics[2].high).toBe("10.1");
     expect(r.notes.some((n) => n.includes("触发价"))).toBe(true);
   });
@@ -562,7 +562,7 @@ describe("盘中最高/最低价触发平仓", () => {
     ];
     // 1分钟只覆盖 11/18，11/17 需要回退到 5分钟
     const oneMin: PricePoint[] = [
-      { time: "2026/11/18 09:31", price: "9.90", high: "9.95", low: "9.88", open: "9.90" },
+      { time: "2026/11/18 09:31", price: "9.95", high: "9.98", low: "9.92", open: "9.98" },
       { time: "2026/11/18 09:33", price: "9.75", high: "9.85", low: "9.70", open: "9.88" },
       { time: "2026/11/18 09:38", price: "10.12", high: "10.20", low: "9.90", open: "9.90" },
       { time: "2026/11/18 09:45", price: "9.80", high: "9.90", low: "9.78", open: "10.12" },
@@ -691,10 +691,225 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.cycles).toHaveLength(1);
     expect(r.cycles[0]).toMatchObject({
       type: "reverse",
-      closePrice: "9.95",
+      closePrice: "9.99",
       closeReason: "达到涨跌幅度（盘中触价）",
     });
-    expect(r.diagnostics[2].exitDetail).toContain("盘中最低 9.90/目标 9.95 ✓");
+    expect(r.diagnostics[2].exitDetail).toContain("盘中最低 9.90/目标 9.99 ✓");
+  });
+
+  it("均价线偏离：开盘先低后拉升时，不会用收盘后抬高的均价线在09:30误触发正T买入", () => {
+    const bars: PricePoint[] = [
+      {
+        time: "2026/12/18 09:45",
+        open: "4.61",
+        high: "4.74",
+        low: "4.61",
+        price: "4.72",
+        volume: "1000",
+        amount: "468000.00",
+      },
+      {
+        time: "2026/12/18 15:00",
+        open: "4.72",
+        high: "4.75",
+        low: "4.70",
+        price: "4.73",
+        volume: "2000",
+        amount: "940000.00",
+      },
+    ];
+    const oneMin: PricePoint[] = [
+      { time: "2026/12/18 09:30", open: "4.61", high: "4.63", low: "4.61", price: "4.62", volume: "100", amount: "46150.00" },
+      { time: "2026/12/18 09:33", open: "4.62", high: "4.68", low: "4.62", price: "4.67", volume: "350", amount: "162650.00" },
+      { time: "2026/12/18 09:36", open: "4.67", high: "4.72", low: "4.67", price: "4.70", volume: "650", amount: "303650.00" },
+      { time: "2026/12/18 09:45", open: "4.70", high: "4.74", low: "4.70", price: "4.72", volume: "1000", amount: "468000.00" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: {
+          change: false,
+          changeThreshold: "0",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: false,
+          groups: [
+            {
+              logic: "and",
+              rules: [
+                { kind: "deviation", threshold: "1" },
+                { kind: "time", windows: "09:30~14:45" },
+              ],
+            },
+          ],
+        },
+        pathSeriesList: [{ period: "1", points: oneMin }],
+      }),
+      bars,
+    );
+    expect(r.trades).toHaveLength(0);
+    expect(r.cycles).toHaveLength(0);
+  });
+
+  it("均价线偏离：更小周期盘中真实跌破当时实时均价线时才触发，并展示真实偏离幅度", () => {
+    const bars: PricePoint[] = [
+      {
+        time: "2026/12/18 09:45",
+        open: "5.00",
+        high: "5.02",
+        low: "4.99",
+        price: "5.00",
+        volume: "1000",
+        amount: "500000.00",
+      },
+      {
+        time: "2026/12/18 10:00",
+        open: "5.00",
+        high: "5.06",
+        low: "4.90",
+        price: "5.01",
+        volume: "1400",
+        amount: "699600.00",
+      },
+      {
+        time: "2026/12/18 15:00",
+        open: "5.01",
+        high: "5.02",
+        low: "5.00",
+        price: "5.01",
+        volume: "1600",
+        amount: "799800.00",
+      },
+    ];
+    // 10:00 这根 15 分钟在 09:50 急跌至 4.90（当时实时均价约 4.995，偏离约 -1.90%），随后 09:58 拉升至 5.05 止盈
+    const oneMin: PricePoint[] = [
+      { time: "2026/12/18 09:45", open: "5.00", high: "5.02", low: "4.99", price: "5.00", volume: "1000", amount: "500000.00" },
+      { time: "2026/12/18 09:46", open: "5.00", high: "5.01", low: "4.98", price: "4.99", volume: "1050", amount: "524950.00" },
+      { time: "2026/12/18 09:50", open: "4.99", high: "4.99", low: "4.90", price: "4.90", volume: "1100", amount: "549450.00" },
+      { time: "2026/12/18 09:58", open: "4.92", high: "5.06", low: "4.92", price: "5.05", volume: "1300", amount: "649450.00" },
+      { time: "2026/12/18 10:00", open: "5.05", high: "5.05", low: "5.00", price: "5.01", volume: "1400", amount: "699600.00" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "2",
+        rules: {
+          change: false,
+          changeThreshold: "0",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: false,
+          groups: [
+            {
+              logic: "and",
+              rules: [
+                { kind: "deviation", threshold: "1" },
+                { kind: "time", windows: "09:30~14:45" },
+              ],
+            },
+          ],
+        },
+        pathSeriesList: [{ period: "1", points: oneMin }],
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0]).toMatchObject({
+      openTime: "2026/12/18 09:50",
+      openPrice: "4.90",
+      openPathPeriod: "1",
+      closeTime: "2026/12/18 09:58",
+    });
+    expect(r.cycles[0].openReason).toContain("偏离-1.90%");
+    expect(r.cycles[0].openReason).not.toContain("·1.00%·");
+  });
+
+  it("均价线偏离：实时模式按当前最新价对比实时均价，不用过去最低价误触发", () => {
+    const risingBar: PricePoint[] = [
+      {
+        time: "2026/12/18 09:45",
+        open: "4.61",
+        high: "4.70",
+        low: "4.61",
+        price: "4.70",
+        volume: "650",
+        amount: "303650.00",
+      },
+    ];
+    const baseCfg = cfg({
+      direction: "forward",
+      movePercent: "50",
+      forceCloseAtEnd: false,
+      liveExecutionTime: "2026/12/18 09:36",
+      rules: {
+        change: false,
+        changeThreshold: "0",
+        volume: false,
+        volumeMultiple: "0",
+        deviation: false,
+        groups: [{ logic: "and", rules: [{ kind: "deviation", threshold: "1" }] }],
+      },
+    });
+    const noHit = runAutoT(baseCfg, risingBar);
+    expect(noHit.trades).toHaveLength(0);
+
+    // 当现价真正跌破实时均价 1% 时才按现价成交
+    const fallingBar: PricePoint[] = [
+      {
+        time: "2026/12/18 09:45",
+        open: "4.70",
+        high: "4.72",
+        low: "4.60",
+        price: "4.60",
+        volume: "700",
+        amount: "326900.00",
+      },
+    ];
+    const hit = runAutoT(baseCfg, fallingBar);
+    expect(hit.trades).toHaveLength(1);
+    expect(hit.trades[0]).toMatchObject({
+      side: "buy",
+      time: "2026/12/18 09:36",
+      price: "4.60",
+    });
+  });
+
+  it("均价线偏离：无更小周期回测时，开盘低走但收盘高于均价的阳线不误触发正T", () => {
+    const bars: PricePoint[] = [
+      {
+        time: "2026/12/18 09:45",
+        open: "4.61",
+        high: "4.72",
+        low: "4.61",
+        price: "4.70",
+        volume: "1000",
+        amount: "468000.00",
+      },
+      {
+        time: "2026/12/18 15:00",
+        open: "4.70",
+        high: "4.72",
+        low: "4.69",
+        price: "4.71",
+        volume: "1500",
+        amount: "703500.00",
+      },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        rules: {
+          change: false,
+          changeThreshold: "0",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: false,
+          groups: [{ logic: "and", rules: [{ kind: "deviation", threshold: "1" }] }],
+        },
+      }),
+      bars,
+    );
+    expect(r.trades).toHaveLength(0);
   });
 
   it("收盘价已达标时仍按盘中触发价平仓，不用收盘价", () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { defaults } from "../core/calculator";
 import type { AutoTConfig, PricePoint } from "./autoT";
-import { tuneAutoStrategy } from "./autoTune";
+import { tuneAutoStrategy, tuneCurrentParams } from "./autoTune";
 
 const config: AutoTConfig = {
   asset: "stock",
@@ -56,5 +56,84 @@ describe("策略调优", () => {
     expect(found.best!.cycles).toBeGreaterThan(0);
     expect(Number(found.best!.net)).toBeGreaterThan(Number(found.currentNet));
     expect(found.best!.label).not.toBe("当前参数");
+  });
+
+  it("参数调优只调整当前选中开仓与平仓规则的数值参数，不改变规则类型与方向", async () => {
+    const entryGroups = [
+      {
+        logic: "and" as const,
+        type: "entry" as const,
+        enabled: true,
+        rules: [
+          { kind: "change" as const, threshold: "5" },
+          { kind: "time" as const, windows: "09:30~14:45" },
+        ],
+      },
+    ];
+    const exitGroups = [
+      {
+        logic: "or" as const,
+        type: "exit" as const,
+        enabled: true,
+        rules: [
+          { kind: "profit" as const, threshold: "8" },
+          { kind: "stop" as const, threshold: "1", cooldownBars: 2 },
+        ],
+      },
+    ];
+    const found = await tuneCurrentParams({
+      config: { ...config, direction: "forward" },
+      points,
+      entryGroups,
+      exitGroups,
+    });
+    expect(found.best).not.toBeNull();
+    expect(found.best!.direction).toBe("forward");
+    expect(found.best!.entryGroups).toHaveLength(1);
+    expect(found.best!.entryGroups![0].rules.map((r) => r.kind)).toEqual(["change", "time"]);
+    expect(found.best!.exitGroups).toHaveLength(1);
+    expect(found.best!.exitGroups![0].rules.map((r) => r.kind)).toEqual(["profit", "stop"]);
+    expect(found.best!.cycles).toBeGreaterThan(0);
+    expect(Number(found.best!.net)).toBeGreaterThan(Number(found.currentNet));
+  });
+
+  it("参数调优只调整已开启的规则组，未开启的规则组参数保持原样", async () => {
+    const entryGroups = [
+      {
+        logic: "and" as const,
+        type: "entry" as const,
+        enabled: true,
+        rules: [{ kind: "change" as const, threshold: "5" }],
+      },
+      {
+        logic: "and" as const,
+        type: "entry" as const,
+        enabled: false,
+        rules: [{ kind: "deviation" as const, threshold: "9.9" }],
+      },
+    ];
+    const exitGroups = [
+      {
+        logic: "or" as const,
+        type: "exit" as const,
+        enabled: true,
+        rules: [{ kind: "profit" as const, threshold: "8" }],
+      },
+      {
+        logic: "or" as const,
+        type: "exit" as const,
+        enabled: false,
+        rules: [{ kind: "stop" as const, threshold: "7.7", cooldownBars: 4 }],
+      },
+    ];
+    const found = await tuneCurrentParams({
+      config: { ...config, direction: "forward" },
+      points,
+      entryGroups,
+      exitGroups,
+    });
+    expect(found.best).not.toBeNull();
+    expect(found.best!.entryGroups![1]).toEqual(entryGroups[1]);
+    expect(found.best!.exitGroups![1]).toEqual(exitGroups[1]);
   });
 });
