@@ -313,6 +313,7 @@ pub fn run() {
             storage::load_account,
             storage::save_account,
             storage::export_account,
+            storage::save_strategy_params,
             storage::read_backup,
             storage::list_recovery,
             storage::read_recovery,

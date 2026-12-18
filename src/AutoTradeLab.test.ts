@@ -247,6 +247,7 @@ describe("T策略参数面板折叠", () => {
       await quantity.setValue("700");
       const exportBtn = wrapper.findAll("button").find((btn) => btn.text() === "导出策略参数")!;
       await exportBtn.trigger("click");
+      await flushPromises();
       expect(createObjectURL).toHaveBeenCalled();
       expect(click).toHaveBeenCalled();
       expect(wrapper.get(".lab-status").text()).toContain("已导出策略参数");
@@ -467,8 +468,9 @@ describe("回测结果展示", () => {
     expect(row.exists()).toBe(true);
     const cells = row.findAll("td").map((td) => td.text());
     expect(cells[3]).toBe("T1");
-    expect(cells[5]).toBe("T2");
-    expect(cells[6]).toBe("10.2");
+    expect(cells[5]).toBe("5分钟（主周期）");
+    expect(cells[6]).toBe("T2");
+    expect(cells[7]).toBe("10.2");
   });
 
   it("配对明细的开仓时间和平仓时间显示年份", async () => {
@@ -500,7 +502,7 @@ describe("回测结果展示", () => {
 
     const cells = wrapper.find(".lab-trades tbody tr").findAll("td").map((td) => td.text());
     expect(cells[3]).toBe("2026/12/14 09:40");
-    expect(cells[5]).toBe("2026/12/14 10:15");
+    expect(cells[6]).toBe("2026/12/14 10:15");
   });
 
   it("旧的月日开平仓时间补上年份后，K线刷新也不会退回月日", async () => {
@@ -539,12 +541,12 @@ describe("回测结果展示", () => {
     await nextTick();
     const cells = wrapper.find(".lab-trades tbody tr").findAll("td").map((td) => td.text());
     expect(cells[3]).toBe("2026/12/14 09:40");
-    expect(cells[5]).toBe("2026/12/14 10:15");
+    expect(cells[6]).toBe("2026/12/14 10:15");
     vm.backtestPoints = [];
     await nextTick();
     const again = wrapper.find(".lab-trades tbody tr").findAll("td").map((td) => td.text());
     expect(again[3]).toBe("2026/12/14 09:40");
-    expect(again[5]).toBe("2026/12/14 10:15");
+    expect(again[6]).toBe("2026/12/14 10:15");
   });
 
   it("持仓面板显示序列结束时仍未平仓的腿，并给出止损价和止盈价", async () => {
@@ -1393,26 +1395,43 @@ describe("实时模式最新K线与规则比较", () => {
     expect(wrapper.find(".lab-live-kline").exists()).toBe(false);
   });
 
-  it("实时行情在交易时段显示 3 秒刷新倒计时，非交易时段不显示", async () => {
+  it("实时行情未启动时不显示倒计时，启动后在交易时段显示 0.5–2 秒随机刷新倒计时，获取出错时显示红色错误次数", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-17T02:00:00.000Z"));
+    const rand = vi.spyOn(Math, "random").mockReturnValue(0.5);
     try {
-      fetchKlineWithSource.mockResolvedValue(
-        klineFixture([{ time: "12/17 10:00", price: "10.40", high: "10.55", low: "10.08" }]),
-      );
+      const fixture = klineFixture([{ time: "12/17 10:00", price: "10.40", high: "10.55", low: "10.08" }]);
+      fixture.points[0].barVolume = "1000";
+      fetchKlineWithSource.mockResolvedValue(fixture);
       wrapper = mount(AutoTradeLab, {
         props: { account: makeAccount(), symbol: "", quotes: {} },
       });
       await flushPromises();
       await wrapper.get(".segmented button:nth-child(2)").trigger("click");
       await flushPromises();
-      expect(wrapper.get(".lab-live-refresh").text()).toMatch(/刷新 3s/);
+      expect(wrapper.get(".lab-live-refresh").text()).toBe("刷新");
+      expect(wrapper.find(".lab-live-error-count").exists()).toBe(false);
+
+      await wrapper.get(".lab-actions .primary").trigger("click");
+      await flushPromises();
+      expect(wrapper.get(".lab-live-refresh").text()).toMatch(/刷新 (?:0\.[5-9]|1\.\d|2\.0)s/);
+
+      fetchKlineWithSource.mockRejectedValueOnce(new Error("网络超时"));
+      await wrapper.get(".lab-live-refresh").trigger("click");
+      await flushPromises();
+      expect(wrapper.get(".lab-live-error-count").text()).toBe("错误 1 次");
+
+      fetchKlineWithSource.mockRejectedValueOnce(new Error("网络超时"));
+      await wrapper.get(".lab-live-refresh").trigger("click");
+      await flushPromises();
+      expect(wrapper.get(".lab-live-error-count").text()).toBe("错误 2 次");
 
       vi.setSystemTime(new Date("2026-12-17T04:00:00.000Z"));
-      await vi.advanceTimersByTimeAsync(600);
+      await vi.advanceTimersByTimeAsync(250);
       await flushPromises();
       expect(wrapper.get(".lab-live-refresh").text()).toBe("刷新");
     } finally {
+      rand.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -1560,70 +1579,81 @@ describe("实时模式最新K线与规则比较", () => {
     expect((quantity.element as HTMLInputElement).value).toBe("400");
   });
 
-  it("实时配对明细在改动策略参数后仍保留已平仓记录", async () => {
-    const saved = periodParamsFrom(autoTradeDefaults());
-    saved.quantity = "100";
-    saved.baseQuantity = "1000";
-    saved.tradableQuantity = "1000";
-    saved.ruleGroups = encodeRuleGroups([
-      { logic: "and", rules: [{ kind: "volume", threshold: "0.2" }] },
-    ]);
-    saved.exitRuleGroups = encodeExitGroups([
-      { logic: "or", rules: [{ kind: "move", threshold: "1" }] },
-    ]);
-    saveScopeParams("sh600519", "5", saved);
-    const openFixture = klineFixture([
-      { time: "2026/12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
-    ]);
-    openFixture.points[0].barVolume = "1000";
-    const closeFixture = klineFixture([
-      { time: "2026/12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
-      { time: "2026/12/17 10:10", price: "9.80", high: "9.90", low: "9.70" },
-    ]);
-    closeFixture.points[0].barVolume = "1000";
-    closeFixture.points[1].barVolume = "900";
-    fetchKlineWithSource.mockResolvedValue(openFixture);
-    wrapper = mount(AutoTradeLab, {
-      props: {
-        account: makeAccount(),
-        symbol: "",
-        quotes: {
-          sh600519: {
-            market: "sh",
-            code: "600519",
-            name: "贵州茅台",
-            latest: "10.20",
-            bid: null,
-            ask: null,
-            quoteTime: "20261217100500",
-            fetchedAt: "2026-12-17T02:05:00.000Z",
-            kind: "stock",
+  it("实时配对明细在改动策略参数后仍保留已平仓记录，且按当前时间成交、不显示确认周期列", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-17T02:06:00.000Z"));
+      const saved = periodParamsFrom(autoTradeDefaults());
+      saved.quantity = "100";
+      saved.baseQuantity = "1000";
+      saved.tradableQuantity = "1000";
+      saved.ruleGroups = encodeRuleGroups([
+        { logic: "and", rules: [{ kind: "volume", threshold: "0.2" }] },
+      ]);
+      saved.exitRuleGroups = encodeExitGroups([
+        { logic: "or", rules: [{ kind: "move", threshold: "1" }] },
+      ]);
+      saveScopeParams("sh600519", "5", saved);
+      const openFixture = klineFixture([
+        { time: "2026/12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
+      ]);
+      openFixture.points[0].barVolume = "1000";
+      const closeFixture = klineFixture([
+        { time: "2026/12/17 10:05", price: "10.20", high: "10.22", low: "10.16" },
+        { time: "2026/12/17 10:10", price: "9.80", high: "9.90", low: "9.70" },
+      ]);
+      closeFixture.points[0].barVolume = "1000";
+      closeFixture.points[1].barVolume = "900";
+      fetchKlineWithSource.mockResolvedValue(openFixture);
+      wrapper = mount(AutoTradeLab, {
+        props: {
+          account: makeAccount(),
+          symbol: "",
+          quotes: {
+            sh600519: {
+              market: "sh",
+              code: "600519",
+              name: "贵州茅台",
+              latest: "10.20",
+              bid: null,
+              ask: null,
+              quoteTime: "20261217100500",
+              fetchedAt: "2026-12-17T02:05:00.000Z",
+              kind: "stock",
+            },
           },
         },
-      },
-    });
-    await flushPromises();
-    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
-    await wrapper.get(".lab-actions .primary").trigger("click");
-    await flushPromises();
-    expect(wrapper.find(".lab-open-position").exists()).toBe(true);
+      });
+      await flushPromises();
+      await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+      await wrapper.get(".lab-actions .primary").trigger("click");
+      await flushPromises();
+      expect(wrapper.find(".lab-open-position").exists()).toBe(true);
 
-    fetchKlineWithSource.mockResolvedValue(closeFixture);
-    await wrapper.get(".lab-live-refresh").trigger("click");
-    await flushPromises();
-    const pairs = wrapper.get(".lab-trades").text();
-    expect(pairs).toContain("2026/12/17 10:05");
-    expect(pairs).toContain("2026/12/17 10:10");
-    expect(wrapper.find(".lab-open-position").exists()).toBe(false);
+      vi.setSystemTime(new Date("2026-12-17T02:08:00.000Z"));
+      fetchKlineWithSource.mockResolvedValue(closeFixture);
+      await wrapper.get(".lab-live-refresh").trigger("click");
+      await flushPromises();
+      const headers = wrapper.findAll(".lab-trades th").map((th) => th.text());
+      expect(headers).not.toContain("确认周期");
+      const pairs = wrapper.get(".lab-trades").text();
+      expect(pairs).toContain("2026/12/17 10:06");
+      expect(pairs).toContain("2026/12/17 10:08");
+      expect(pairs).not.toContain("2026/12/17 10:05");
+      expect(pairs).not.toContain("2026/12/17 10:10");
+      expect(wrapper.find(".lab-open-position").exists()).toBe(false);
 
-    const rulesBtn = wrapper
-      .findAll(".lab-collapse-toggle")
-      .find((btn) => btn.text().includes("做T触发规则"))!;
-    await rulesBtn.trigger("click");
-    await wrapper.get(".lab-rule-row input").setValue("2");
-    await flushPromises();
-    const kept = wrapper.get(".lab-trades").text();
-    expect(kept).toContain("2026/12/17 10:05");
-    expect(kept).toContain("2026/12/17 10:10");
+      const rulesBtn = wrapper
+        .findAll(".lab-collapse-toggle")
+        .find((btn) => btn.text().includes("做T触发规则"))!;
+      await rulesBtn.trigger("click");
+      await wrapper.get(".lab-rule-row input").setValue("2");
+      await flushPromises();
+      const kept = wrapper.get(".lab-trades").text();
+      expect(kept).toContain("2026/12/17 10:06");
+      expect(kept).toContain("2026/12/17 10:08");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -57,6 +57,7 @@ import {
   type AutoTConfig,
   type AutoTResult,
   type BarDiagnostic,
+  type PathSeriesItem,
   type PricePoint,
   type SimCycle,
   type TimeWindowText,
@@ -687,22 +688,67 @@ function persistCurrentParams() {
   saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
 }
 
-function exportStrategyParams() {
+async function exportStrategyParams() {
   persistCurrentParams();
   const backup = buildStrategyParamBackup({
     securityId: settings.securityId,
     period: period.value,
     mode: paramMode,
   });
-  const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+  const filename = `T刻-策略参数-${settings.securityId}-${period.value}.json`;
+  const payload = JSON.stringify(backup, null, 2);
+  const summary = `回测 ${Object.keys(backup.backtest).length} 组，实时 ${Object.keys(backup.live).length} 组`;
+  error.value = "";
+  if (isTauri()) {
+    try {
+      const saved = await invoke<string | null>("save_strategy_params", { filename, payload });
+      status.value = saved
+        ? `已导出策略参数（${summary}）：${saved}`
+        : "已取消导出策略参数";
+      return;
+    } catch {
+      /* 旧桌面二进制尚未包含 save_strategy_params 命令时，回退到浏览器保存。 */
+    }
+  }
+  const picker = (
+    window as Window & {
+      showSaveFilePicker?: (opts: {
+        suggestedName?: string;
+        types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+      }) => Promise<{
+        createWritable: () => Promise<{ write: (data: string) => Promise<void>; close: () => Promise<void> }>;
+      }>;
+    }
+  ).showSaveFilePicker;
+  if (typeof picker === "function") {
+    try {
+      const handle = await picker({
+        suggestedName: filename,
+        types: [{ description: "策略参数", accept: { "application/json": [".json"] } }],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(payload);
+      await writable.close();
+      status.value = `已导出策略参数：${summary}`;
+      return;
+    } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") {
+        status.value = "已取消导出策略参数";
+        return;
+      }
+    }
+  }
+  const blob = new Blob([payload], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `T刻-策略参数-${settings.securityId}-${period.value}.json`;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
   link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  error.value = "";
-  status.value = `已导出策略参数：回测 ${Object.keys(backup.backtest).length} 组，实时 ${Object.keys(backup.live).length} 组`;
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  status.value = `已导出策略参数：${summary}`;
 }
 
 function readStrategyFile(file: File): Promise<string> {
@@ -958,20 +1004,25 @@ function pathFetchLimit(current: KlinePeriod, path: KlinePeriod): number {
   return Math.max(length, Math.ceil((length * pathBars) / mainBars));
 }
 
-async function fetchPathSeries(): Promise<{ points?: PricePoint[]; period?: KlinePeriod }> {
-  if (source.value !== "kline" || !selected.value) return {};
+async function fetchPathSeries(): Promise<{ list: PathSeriesItem[]; periods: KlinePeriod[] }> {
+  if (source.value !== "kline" || !selected.value) return { list: [], periods: [] };
+  const list: PathSeriesItem[] = [];
+  const periods: KlinePeriod[] = [];
   for (const p of pathPeriods(period.value)) {
     try {
       const fetched = await fetchKlineWithSource(selected.value.market, selected.value.code, p, {
         ...klineFetchOptions(),
         limit: pathFetchLimit(period.value, p),
       });
-      if (fetched.points.length) return { points: fetched.points, period: p };
+      if (fetched.points.length) {
+        list.push({ period: p, points: fetched.points });
+        periods.push(p);
+      }
     } catch {
       // 更小周期取不到时继续试下一档；都没有则开仓当根不平仓。
     }
   }
-  return {};
+  return { list, periods };
 }
 
 async function runBacktest() {
@@ -997,7 +1048,7 @@ async function runBacktest() {
           sessionEnds: breaks,
           lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
           streakSeries,
-          pathSeries: path.points,
+          pathSeriesList: path.list,
         },
         points,
       ),
@@ -1006,9 +1057,10 @@ async function runBacktest() {
     backtestPoints.value = points;
     stepIndex.value = 0;
     const days = result.value.summary.sessions;
+    const pathLabel = path.periods.map((p) => klinePeriodLabel(p)).join("→");
     status.value =
       `回测完成 · ${label} · ${points.length} 个采样点 · ${days} 个交易日` +
-      (path.period ? ` · 开仓当根按${klinePeriodLabel(path.period)}确认价格走向` : period.value === "1" ? "" : " · 更小周期未取到，开仓当根不平仓") +
+      (pathLabel ? ` · 盘中价格走向按${pathLabel}确认` : period.value === "1" ? "" : " · 更小周期未取到，开仓当根不平仓") +
       (dataWindow.value && !dataWindow.value.lastSessionComplete ? " · 当日未收盘，未平仓腿继续持有" : "");
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
@@ -1040,7 +1092,7 @@ async function runTune() {
         sessionEnds: breaks,
         lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
         streakSeries,
-        pathSeries: path.points,
+        pathSeriesList: path.list,
       },
       points,
       entryGroups: groupRows.value,
@@ -1078,7 +1130,7 @@ function applyTuneResult() {
 
 const livePoints = ref<PricePoint[]>([]);
 const liveResult = ref<AutoTResult | null>(null);
-let liveTimer: ReturnType<typeof setInterval> | undefined;
+let liveTimer: ReturnType<typeof setTimeout> | undefined;
 let liveCursor = 0;
 const liveFeed = ref<"quote" | "replay">("quote");
 const LIVE_KEY = "t-calculator.autotrade.live.v1";
@@ -1176,7 +1228,7 @@ function persistLiveSession(securityId = settings.securityId, scopePeriod = peri
 }
 
 function stopLiveTimer() {
-  if (liveTimer) clearInterval(liveTimer);
+  if (liveTimer) clearTimeout(liveTimer);
   liveTimer = undefined;
 }
 
@@ -1264,6 +1316,7 @@ function liveRunConfig(
     sessionEnds: liveSessionEnds(points),
     lastSessionOpen: liveKlineWindow.value?.lastSessionComplete === false,
     streakSeries: liveKlineStreak.value,
+    liveExecutionTime: manualNowText(),
     resume: resume && startIndex !== undefined ? { ...resume, startIndex } : undefined,
   };
 }
@@ -1464,12 +1517,7 @@ async function startLive() {
   status.value = `实时模式运行中 · 已接收 ${livePoints.value.length} 根K线`;
   stopLiveTimer();
   stopLiveKlineTimer();
-  if (isDomesticTradingSession()) {
-    liveTimer = setInterval(
-      () => void refreshLiveKline(true),
-      LIVE_KLINE_REFRESH_QUOTE_SEC * 1000,
-    );
-  }
+  scheduleNextLiveRefresh();
   persistLiveSession();
 }
 
@@ -1489,6 +1537,7 @@ function resetLive() {
   clearLiveLedger();
   liveSeed.value = undefined;
   liveCursor = 0;
+  liveKlineErrorCount.value = 0;
   status.value = "实时模式已重置";
   if (mode.value === "live") syncLiveKlineView();
   persistLiveSession();
@@ -1583,27 +1632,58 @@ const liveKlineSeed = ref<string | undefined>(undefined);
 const liveKlineStreak = ref<Record<string, PricePoint[]>>({});
 const liveKlineLabel = ref("");
 const liveKlineError = ref("");
+const liveKlineErrorCount = ref(0);
 const liveKlineNote = ref("");
 const liveKlineLoading = ref(false);
 let liveKlineSeq = 0;
 let liveKlineScope = "";
-/** 与桌面行情轮询一致（见报价来源文案「每3秒」）。 */
-const LIVE_KLINE_REFRESH_QUOTE_SEC = 3;
+/** 交易时段按 0.5–2 秒随机间隔刷新实时K线。 */
+const LIVE_REFRESH_MIN_MS = 500;
+const LIVE_REFRESH_MAX_MS = 2000;
 /** 演示报价、未启动时的预览面板刷新。 */
-const LIVE_KLINE_REFRESH_REPLAY_IDLE_SEC = 15;
-let liveKlineTimer: ReturnType<typeof setInterval> | undefined;
+const LIVE_KLINE_REFRESH_REPLAY_IDLE_MS = 15000;
+let liveKlineTimer: ReturnType<typeof setTimeout> | undefined;
 let liveKlineTickTimer: ReturnType<typeof setInterval> | undefined;
 const liveKlineNextRefreshAt = ref<number | null>(null);
-const liveKlineSecondsLeft = ref<number | null>(null);
+const liveKlineSecondsLeft = ref<string | null>(null);
 let lastTradingSession: boolean | undefined;
 
-function liveKlineAutoRefreshSec(): number | null {
-  if (mode.value !== "live") return null;
+function nextLiveRefreshMs(): number {
+  return (
+    LIVE_REFRESH_MIN_MS +
+    Math.floor(Math.random() * (LIVE_REFRESH_MAX_MS - LIVE_REFRESH_MIN_MS + 1))
+  );
+}
+
+function liveKlineAutoRefreshMs(): number | null {
+  if (mode.value !== "live" || !running.value) return null;
   if (liveFeed.value === "quote") {
-    return isDomesticTradingSession() ? LIVE_KLINE_REFRESH_QUOTE_SEC : null;
+    return isDomesticTradingSession() ? nextLiveRefreshMs() : null;
   }
-  if (!running.value) return LIVE_KLINE_REFRESH_REPLAY_IDLE_SEC;
   return null;
+}
+
+function scheduleNextLiveRefresh() {
+  stopLiveTimer();
+  stopLiveKlineTimer();
+  const ms = liveKlineAutoRefreshMs();
+  if (ms == null) {
+    liveKlineNextRefreshAt.value = null;
+    liveKlineSecondsLeft.value = null;
+    return;
+  }
+  if (liveFeed.value === "quote") {
+    liveKlineNextRefreshAt.value = Date.now() + ms;
+    updateLiveKlineCountdown();
+  } else {
+    liveKlineNextRefreshAt.value = null;
+    liveKlineSecondsLeft.value = null;
+  }
+  if (running.value && liveFeed.value === "quote") {
+    liveTimer = setTimeout(() => void refreshLiveKline(true), ms);
+  } else {
+    liveKlineTimer = setTimeout(() => void refreshLiveKline(false), ms);
+  }
 }
 
 function syncLiveTradingPoll() {
@@ -1611,25 +1691,12 @@ function syncLiveTradingPoll() {
   const open = isDomesticTradingSession();
   if (lastTradingSession === open) return;
   lastTradingSession = open;
-  startLiveKlinePanelTimer();
-  armLiveKlineCountdown();
-  if (running.value && liveFeed.value === "quote") {
-    stopLiveTimer();
-    if (open) {
-      liveTimer = setInterval(
-        () => void refreshLiveKline(true),
-        LIVE_KLINE_REFRESH_QUOTE_SEC * 1000,
-      );
-    }
-  }
+  scheduleNextLiveRefresh();
 }
 
 /** 启动后实时行情由 liveTimer 轮询；面板定时器只负责未启动或其它来源。 */
 function startLiveKlinePanelTimer() {
-  stopLiveKlineTimer();
-  const sec = liveKlineAutoRefreshSec();
-  if (sec == null || (running.value && liveFeed.value === "quote")) return;
-  liveKlineTimer = setInterval(() => void refreshLiveKline(false), sec * 1000);
+  scheduleNextLiveRefresh();
 }
 
 function updateLiveKlineCountdown() {
@@ -1639,23 +1706,16 @@ function updateLiveKlineCountdown() {
     liveKlineSecondsLeft.value = null;
     return;
   }
-  liveKlineSecondsLeft.value = Math.max(0, Math.ceil((at - Date.now()) / 1000));
+  liveKlineSecondsLeft.value = Math.max(0, (at - Date.now()) / 1000).toFixed(1);
 }
 
 function armLiveKlineCountdown() {
-  const sec = liveKlineAutoRefreshSec();
-  if (sec == null || sec !== LIVE_KLINE_REFRESH_QUOTE_SEC) {
-    liveKlineNextRefreshAt.value = null;
-    liveKlineSecondsLeft.value = null;
-    return;
-  }
-  liveKlineNextRefreshAt.value = Date.now() + sec * 1000;
-  updateLiveKlineCountdown();
+  scheduleNextLiveRefresh();
 }
 
 function ensureLiveKlineTick() {
   if (liveKlineTickTimer) return;
-  liveKlineTickTimer = setInterval(updateLiveKlineCountdown, 500);
+  liveKlineTickTimer = setInterval(updateLiveKlineCountdown, 200);
 }
 
 function stopLiveKlineTick() {
@@ -1672,7 +1732,7 @@ const liveKlineRefreshLabel = computed(() => {
 });
 
 function stopLiveKlineTimer() {
-  if (liveKlineTimer) clearInterval(liveKlineTimer);
+  if (liveKlineTimer) clearTimeout(liveKlineTimer);
   liveKlineTimer = undefined;
 }
 
@@ -1761,6 +1821,8 @@ async function refreshLiveKline(applyLive = false) {
     liveKlineStreak.value = {};
     liveKlineLabel.value = "";
     liveKlineNote.value = "";
+    liveKlineError.value = "";
+    liveKlineErrorCount.value = 0;
   }
   liveKlineLoading.value = true;
   try {
@@ -1804,6 +1866,7 @@ async function refreshLiveKline(applyLive = false) {
     recomputeLiveKlineResult();
   } catch (e) {
     if (seq !== liveKlineSeq || mode.value !== "live") return;
+    liveKlineErrorCount.value += 1;
     liveKlineError.value = e instanceof Error ? e.message : String(e);
   } finally {
     if (seq === liveKlineSeq) {
@@ -2015,6 +2078,11 @@ const displayCycles = computed((): SimCycle[] => {
   return [...base, ...extra];
 });
 
+function cycleConfirmPeriodText(cycle: SimCycle): string {
+  if (cycle.openPathPeriod) return klinePeriodLabel(cycle.openPathPeriod as KlinePeriod);
+  return `${klinePeriodLabel(period.value)}（主周期）`;
+}
+
 const hasResultView = computed(
   () => !!shown.value || displayCycles.value.length > 0 || openPositionRows.value.length > 0,
 );
@@ -2050,7 +2118,10 @@ function closeOpenRow(row: OpenPositionRow) {
   }
   const current = shown.value;
   if (!current?.openPosition) return;
-  const closeTime = liveLatestBar.value?.time ?? current.openPosition.lastTime ?? manualNowText();
+  const closeTime =
+    mode.value === "live"
+      ? manualNowText()
+      : (liveLatestBar.value?.time ?? current.openPosition.lastTime ?? manualNowText());
   const next = closeOpenLegAtPrice(current, config.value, price, closeTime, "手动平仓");
   if (!next) {
     error.value = "平仓价无效";
@@ -2934,7 +3005,7 @@ const stepChart = computed(() => {
         </template>
 
         <template v-else>
-          <p class="lab-hint">实时模式按所选数据源读取最新K线，失败时自动回退到其他数据源，交易时段每3秒刷新。</p>
+          <p class="lab-hint">实时模式按所选数据源读取最新K线，失败时自动回退到其他数据源，交易时段每 0.5–2 秒随机刷新。</p>
           <div class="lab-actions">
             <button v-if="!running" class="primary" @click="startLive">启动</button>
             <button v-else @click="stopLive">暂停</button>
@@ -3026,9 +3097,18 @@ const stepChart = computed(() => {
         <div v-if="mode === 'live'" class="lab-panel lab-live-kline">
           <div class="section-heading">
             <h3>{{ selected ? `${selected.name} ${selected.code}` : "" }}</h3>
-            <button type="button" class="lab-live-refresh" :disabled="liveKlineLoading" @click="refreshLiveKline()">
-              {{ liveKlineRefreshLabel }}
-            </button>
+            <div class="lab-live-actions">
+              <span
+                v-if="liveKlineErrorCount > 0"
+                class="lab-live-error-count"
+                :title="liveKlineError || '获取K线数据发生错误'"
+              >
+                错误 {{ liveKlineErrorCount }} 次
+              </span>
+              <button type="button" class="lab-live-refresh" :disabled="liveKlineLoading" @click="refreshLiveKline()">
+                {{ liveKlineRefreshLabel }}
+              </button>
+            </div>
           </div>
           <p v-if="liveKlineError" class="lab-error">{{ liveKlineError }}</p>
           <p v-if="liveKlineLoading && !liveLatestBar" class="lab-empty">正在读取当前证券、当前周期的最新K线…</p>
@@ -3294,6 +3374,7 @@ const stepChart = computed(() => {
               <thead>
                 <tr>
                   <th>#</th><th>类型</th><th>开仓数量</th><th>开仓时间</th><th>开仓价</th>
+                  <th v-if="mode === 'backtest'">确认周期</th>
                   <th>平仓时间</th><th>平仓价</th><th>价差收益</th><th>费用</th><th>净收益</th><th>开仓原因</th><th>平仓原因</th>
                 </tr>
               </thead>
@@ -3304,6 +3385,7 @@ const stepChart = computed(() => {
                   <td class="mono">{{ fmt(c.quantity, 0) }}</td>
                   <td>{{ tradeTimeText(c.openTime) }}</td>
                   <td class="mono">{{ c.openPrice }}</td>
+                  <td v-if="mode === 'backtest'">{{ cycleConfirmPeriodText(c) }}</td>
                   <td>{{ tradeTimeText(c.closeTime) }}</td>
                   <td class="mono">{{ c.closePrice }}</td>
                   <td class="mono">{{ fmt(c.gross) }}</td>

@@ -545,10 +545,70 @@ describe("盘中最高/最低价触发平仓", () => {
     ];
     const r = runAutoT({ ...forward(), pathSeries }, bars);
     expect(r.cycles).toHaveLength(1);
-    expect(r.cycles[0].openTime).toBe("12/01 09:45");
-    expect(r.cycles[0].closeTime).toBe("12/01 09:45");
+    expect(r.cycles[0].openTime).toBe("12/01 09:35");
+    expect(r.cycles[0].closeTime).toBe("12/01 09:40");
     expect(r.cycles[0].closeReason).toBe("达到涨跌幅度（盘中触价）");
     expect(r.diagnostics[1].closed).toBe("达到涨跌幅度（盘中触价）");
+  });
+
+  it("多档小周期按1分钟优先、缺数据时回退5分钟，并记录确认开仓的周期与具体时间", () => {
+    const bars: PricePoint[] = [
+      { time: "2026/11/17 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "2026/11/17 09:45", price: "9.80", high: "10.20", low: "9.70", open: "9.90" },
+      { time: "2026/11/17 15:00", price: "9.85", high: "9.90", low: "9.82", open: "9.85" },
+      { time: "2026/11/18 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },
+      { time: "2026/11/18 09:45", price: "9.80", high: "10.20", low: "9.70", open: "9.90" },
+      { time: "2026/11/18 15:00", price: "9.85", high: "9.90", low: "9.82", open: "9.85" },
+    ];
+    // 1分钟只覆盖 11/18，11/17 需要回退到 5分钟
+    const oneMin: PricePoint[] = [
+      { time: "2026/11/18 09:31", price: "9.90", high: "9.95", low: "9.88", open: "9.90" },
+      { time: "2026/11/18 09:33", price: "9.75", high: "9.85", low: "9.70", open: "9.88" },
+      { time: "2026/11/18 09:38", price: "10.12", high: "10.20", low: "9.90", open: "9.90" },
+      { time: "2026/11/18 09:45", price: "9.80", high: "9.90", low: "9.78", open: "10.12" },
+    ];
+    const fiveMin: PricePoint[] = [
+      { time: "2026/11/17 09:35", price: "9.78", high: "9.86", low: "9.70", open: "9.90" },
+      { time: "2026/11/17 09:40", price: "10.15", high: "10.20", low: "9.90", open: "9.90" },
+      { time: "2026/11/17 09:45", price: "9.80", high: "9.90", low: "9.78", open: "10.15" },
+    ];
+    const r = runAutoT(
+      {
+        ...forward(),
+        sessionEnds: [2],
+        pathSeriesList: [
+          { period: "1", points: oneMin },
+          { period: "5", points: fiveMin },
+        ],
+      },
+      bars,
+    );
+    expect(r.cycles).toHaveLength(2);
+    expect(r.cycles[0]).toMatchObject({
+      openTime: "2026/11/17 09:35",
+      closeTime: "2026/11/17 09:40",
+      openPathPeriod: "5",
+    });
+    expect(r.cycles[1]).toMatchObject({
+      openTime: "2026/11/18 09:33",
+      closeTime: "2026/11/18 09:38",
+      openPathPeriod: "1",
+    });
+  });
+
+  it("实盘模式使用当前成交时间作为开仓和平仓时间，不记录小周期确认周期", () => {
+    const bars: PricePoint[] = [
+      { time: "2026/12/18 09:30", price: "10.00" },
+      { time: "2026/12/18 09:45", price: "9.80", high: "10.50", low: "9.70" },
+    ];
+    const r = runAutoT(
+      { ...forward(), forceCloseAtEnd: false, liveExecutionTime: "2026/12/18 09:37" },
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].openTime).toBe("2026/12/18 09:37");
+    expect(r.cycles[0].closeTime).toBe("2026/12/18 09:37");
+    expect(r.cycles[0].openPathPeriod).toBeUndefined();
   });
 
   it("止盈只出现在开仓那根更小周期时，开仓当根不平仓", () => {
@@ -1247,7 +1307,7 @@ describe("平仓规则组（独立规则参数）", () => {
       ],
     );
     expect(r.cycles).toHaveLength(1);
-    expect(r.cycles[0].openTime).toBe("09/15 09:45");
+    expect(r.cycles[0].openTime).toBe("09/15 09:40");
     expect(r.cycles[0].closeTime).toBe("09/15 09:45");
     expect(r.cycles[0].closeReason).toContain("达到涨跌幅度");
     expect(r.cycles[0].closeReason).not.toContain("止损");

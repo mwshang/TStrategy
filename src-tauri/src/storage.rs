@@ -174,6 +174,28 @@ pub async fn export_account(store: tauri::State<'_, Store>) -> Result<Option<Str
     }
 }
 #[tauri::command]
+pub async fn save_strategy_params(
+    filename: String,
+    payload: String,
+) -> Result<Option<String>, String> {
+    let safe_name = if filename.trim().is_empty() {
+        "T刻-策略参数.json".to_string()
+    } else {
+        filename
+    };
+    let file = rfd::AsyncFileDialog::new()
+        .set_file_name(&safe_name)
+        .add_filter("策略参数", &["json"])
+        .save_file()
+        .await;
+    if let Some(file) = file {
+        fs::write(file.path(), payload.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(Some(file.path().display().to_string()))
+    } else {
+        Ok(None)
+    }
+}
+#[tauri::command]
 pub async fn read_backup() -> Result<Option<String>, String> {
     let Some(file) = rfd::AsyncFileDialog::new()
         .add_filter("账户备份", &["json"])
