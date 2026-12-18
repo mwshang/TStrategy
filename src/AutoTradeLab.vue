@@ -15,6 +15,7 @@ import {
   buildStrategyParamBackup,
   parseStrategyParamBackup,
   mergeStrategyParamBackup,
+  resolveImportedScopeParams,
   applyPeriodParams,
   periodParamsFrom,
   normalizeKlineLength,
@@ -772,15 +773,27 @@ async function importStrategyParams(event: Event) {
     persistCurrentParams();
     const backup = parseStrategyParamBackup(await readStrategyFile(file));
     const counts = mergeStrategyParamBackup(backup);
+    const resolved = resolveImportedScopeParams(backup, settings.securityId, period.value, paramMode);
     applyingScope = true;
-    const saved = loadScopeParams(settings.securityId, period.value, paramMode);
-    if (saved) applyPeriodParams(settings, saved);
+    if (resolved) {
+      applyPeriodParams(settings, resolved.params);
+      saveScopeParams(settings.securityId, period.value, resolved.params, paramMode);
+    }
     syncWindowRows();
     syncRuleGroups();
     applyingScope = false;
     saveAutoTradeSettings(settings);
     error.value = "";
-    status.value = `已导入策略参数：回测 ${counts.backtest} 组，实时 ${counts.live} 组`;
+    const base = `已导入策略参数：回测 ${counts.backtest} 组，实时 ${counts.live} 组`;
+    if (!resolved) {
+      status.value = `${base}（文件中不含当前证券当前周期的参数）`;
+    } else if (resolved.fromMode !== paramMode) {
+      const fromText = resolved.fromMode === "backtest" ? "回测" : "实时";
+      const toText = paramMode === "live" ? "实时" : "回测";
+      status.value = `${base}，已将同周期${fromText}参数应用到当前${toText}模式`;
+    } else {
+      status.value = base;
+    }
   } catch (e) {
     applyingScope = false;
     error.value = e instanceof Error ? e.message : "策略参数导入失败";

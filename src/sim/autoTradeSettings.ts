@@ -790,6 +790,28 @@ export function mergeStrategyParamBackup(backup: StrategyParamBackup): {
   return { backtest: backtestCount, live: liveCount };
 }
 
+/**
+ * 仅在「同一证券 + 同一K线周期」内解析导入后应应用到当前模式的参数；
+ * 不跨证券、不跨周期混用。
+ */
+export function resolveImportedScopeParams(
+  backup: StrategyParamBackup,
+  securityId: string,
+  period: string,
+  targetMode: ParamMode,
+): { params: PeriodParams; fromMode: ParamMode } | null {
+  const key = scopeKey(securityId, period);
+  const otherMode: ParamMode = targetMode === "live" ? "backtest" : "live";
+  const sameBucket = backup[targetMode][key];
+  const otherBucket = backup[otherMode][key];
+  if (backup.active?.mode === otherMode && otherBucket) {
+    return { params: otherBucket, fromMode: otherMode };
+  }
+  if (sameBucket) return { params: sameBucket, fromMode: targetMode };
+  if (otherBucket) return { params: otherBucket, fromMode: otherMode };
+  return null;
+}
+
 export function saveActivePeriod(period: string): void {
   try {
     if (PERIODS.test(period)) localStorage.setItem(ACTIVE_PERIOD_KEY, period);

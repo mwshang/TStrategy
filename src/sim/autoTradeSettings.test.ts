@@ -13,6 +13,7 @@ import {
   buildStrategyParamBackup,
   parseStrategyParamBackup,
   mergeStrategyParamBackup,
+  resolveImportedScopeParams,
   encodeRuleGroups,
   parseRuleGroups,
   encodeExitGroups,
@@ -605,5 +606,27 @@ describe("跨面板组合类型与旧存档兼容", () => {
     expect(loadScopeParams("sh600519", "15", "live")?.quantity).toBe("800");
     expect(loadScopeParams("sh600975", "5")?.quantity).toBe("100");
     expect(() => parseStrategyParamBackup("{}")).toThrow("不是策略参数文件");
+  });
+
+  it("同一证券同一周期可从回测导出文件导入到实时模式，不同周期不混用", () => {
+    const base = periodParamsFrom(autoTradeDefaults());
+    const backup = parseStrategyParamBackup(
+      JSON.stringify({
+        format: "t-calculator-strategy-params",
+        version: 1,
+        exportedAt: "2026-12-18T00:00:00.000Z",
+        active: { securityId: "sh600519", period: "15", mode: "backtest" },
+        backtest: { "sh600519|15": { ...base, quantity: "900" } },
+        live: { "sh600519|15": { ...base, quantity: "200" } },
+      }),
+    );
+    // 回测导出的文件在实时模式导入时，同证券同周期优先采用该份回测参数
+    const liveMatch = resolveImportedScopeParams(backup, "sh600519", "15", "live");
+    expect(liveMatch?.fromMode).toBe("backtest");
+    expect(liveMatch?.params.quantity).toBe("900");
+    // 不同周期绝不混用
+    expect(resolveImportedScopeParams(backup, "sh600519", "5", "live")).toBeNull();
+    // 不同证券绝不混用
+    expect(resolveImportedScopeParams(backup, "sh600975", "15", "live")).toBeNull();
   });
 });

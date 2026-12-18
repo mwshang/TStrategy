@@ -280,6 +280,51 @@ describe("T策略参数面板折叠", () => {
       click.mockRestore();
     }
   });
+
+  it("实时模式导入回测导出的同证券同周期参数时直接生效并保存到实时存档", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const liveTab = wrapper.findAll("button").find((btn) => btn.text().includes("实时模式"))!;
+    await liveTab.trigger("click");
+    await flushPromises();
+    const basics = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((btn) => btn.text().includes("交易基础设置"))!;
+    await basics.trigger("click");
+    const quantity = wrapper
+      .findAll(".lab-basics .lab-field")
+      .find((field) => field.text().includes("每次T数量"))!
+      .get("input");
+    await quantity.setValue("200");
+
+    const backup = {
+      format: "t-calculator-strategy-params",
+      version: 1,
+      exportedAt: "2026-12-18T00:00:00.000Z",
+      active: { securityId: "sh600519", period: "5", mode: "backtest" },
+      backtest: {
+        "sh600519|5": { ...periodParamsFrom(autoTradeDefaults()), quantity: "800" },
+      },
+      live: {
+        "sh600519|5": { ...periodParamsFrom(autoTradeDefaults()), quantity: "200" },
+      },
+    };
+    const input = wrapper.get("input.lab-file");
+    const file = new File([JSON.stringify(backup)], "strategy.json", { type: "application/json" });
+    if (typeof file.text !== "function") {
+      Object.defineProperty(file, "text", {
+        value: async () => JSON.stringify(backup),
+      });
+    }
+    Object.defineProperty(input.element, "files", { configurable: true, value: [file] });
+    await input.trigger("change");
+    await flushPromises();
+    expect(wrapper.find(".lab-error").exists()).toBe(false);
+    expect(wrapper.get(".lab-status").text()).toContain("已将同周期回测参数应用到当前实时模式");
+    expect((quantity.element as HTMLInputElement).value).toBe("800");
+    expect(loadScopeParams("sh600519", "5", "live")?.quantity).toBe("800");
+  });
 });
 
 describe("左右区域宽度调整", () => {
