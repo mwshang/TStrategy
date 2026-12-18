@@ -628,5 +628,17 @@ describe("跨面板组合类型与旧存档兼容", () => {
     expect(resolveImportedScopeParams(backup, "sh600519", "5", "live")).toBeNull();
     // 不同证券绝不混用
     expect(resolveImportedScopeParams(backup, "sh600975", "15", "live")).toBeNull();
+    // 显式指定用实时参数覆盖当前页（即使文件是从回测导出的）
+    const explicitLive = resolveImportedScopeParams(backup, "sh600519", "15", "backtest", "live");
+    expect(explicitLive?.fromMode).toBe("live");
+    expect(explicitLive?.params.quantity).toBe("200");
+  });
+
+  it("历史回测与实时模式各自独立记忆 K 线周期", () => {
+    localStorage.clear();
+    saveActivePeriod("15", "backtest");
+    saveActivePeriod("5", "live");
+    expect(loadActivePeriod("backtest")).toBe("15");
+    expect(loadActivePeriod("live")).toBe("5");
   });
 });

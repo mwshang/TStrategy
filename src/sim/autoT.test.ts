@@ -912,6 +912,54 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.trades).toHaveLength(0);
   });
 
+  it("开仓时间窗口过滤更小周期：09:38后才能开仓时，跳过09:35并优先用窗口内小周期确认", () => {
+    const bars: PricePoint[] = [
+      { time: "2026/12/11 15:00", open: "4.70", high: "4.72", low: "4.68", price: "4.70" },
+      { time: "2026/12/14 09:45", open: "4.75", high: "4.82", low: "4.74", price: "4.80" },
+      { time: "2026/12/14 15:00", open: "4.80", high: "4.82", low: "4.78", price: "4.79" },
+    ];
+    // 5分钟回退：09:35 在 09:38 之前触及 4.78，09:40 在窗口内再次触及 4.78
+    const fiveMin: PricePoint[] = [
+      { time: "2026/12/14 09:35", open: "4.75", high: "4.82", low: "4.74", price: "4.76" },
+      { time: "2026/12/14 09:40", open: "4.76", high: "4.81", low: "4.76", price: "4.80" },
+      { time: "2026/12/14 09:45", open: "4.80", high: "4.80", low: "4.78", price: "4.79" },
+    ];
+    const base = cfg({
+      direction: "reverse",
+      movePercent: "50",
+      rules: {
+        change: false,
+        changeThreshold: "0",
+        volume: false,
+        volumeMultiple: "0",
+        deviation: false,
+        groups: [
+          {
+            logic: "and",
+            rules: [
+              { kind: "change", threshold: "1.5" },
+              { kind: "time", windows: "09:38~09:55" },
+            ],
+          },
+        ],
+      },
+      pathSeriesList: [{ period: "5", points: fiveMin }],
+    });
+    const r = runAutoT(base, bars);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].openTime).toBe("2026/12/14 09:40");
+    expect(r.cycles[0].openPathPeriod).toBe("5");
+
+    // 若只有 09:35（窗口外）触及，09:40/09:45 未触及，则不成交
+    const onlyBeforeWindow: PricePoint[] = [
+      { time: "2026/12/14 09:35", open: "4.75", high: "4.82", low: "4.74", price: "4.74" },
+      { time: "2026/12/14 09:40", open: "4.74", high: "4.76", low: "4.73", price: "4.75" },
+      { time: "2026/12/14 09:45", open: "4.75", high: "4.76", low: "4.74", price: "4.75" },
+    ];
+    const skipped = runAutoT({ ...base, pathSeriesList: [{ period: "5", points: onlyBeforeWindow }] }, bars);
+    expect(skipped.cycles).toHaveLength(0);
+  });
+
   it("收盘价已达标时仍按盘中触发价平仓，不用收盘价", () => {
     const bars: PricePoint[] = [
       { time: "T0", price: "10" },

@@ -1402,6 +1402,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     triggers: Decimal[];
     logic: "and" | "or";
     pathLocated?: LocatedPathEntry | null;
+    timeRanges?: WindowRange[][];
   };
   const entryFillFromTriggers = (
     type: "forward" | "reverse",
@@ -1634,12 +1635,16 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     i: number,
     hit: EntryHit,
   ): LocatedPathEntry | null => {
+    const allowedTime = (time: string) =>
+      !hit.timeRanges?.length || hit.timeRanges.every((ranges) => inWindows(time, ranges, true));
     for (const src of pathSources) {
       const ids = src.slice(i);
       if (!ids) continue;
       // 量比、时间这类信号在主周期走完才成立，开仓价仍用主周期成交价，当根没有后续更小周期可确认平仓。
       if (!hit.triggers.length) {
-        const last = ids[ids.length - 1];
+        const eligible = ids.filter((id) => allowedTime(src.points[id].time));
+        if (!eligible.length) return null;
+        const last = eligible[eligible.length - 1];
         return {
           source: src,
           fill: hit.fill,
@@ -1649,6 +1654,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         };
       }
       for (const id of ids) {
+        if (!allowedTime(src.points[id].time)) continue;
         const fill = fillOnPathBar(src, type, id, hit.triggers, hit.logic);
         if (fill) {
           return {
@@ -1660,6 +1666,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           };
         }
       }
+      // 当档更小周期已完整覆盖该主K线但在开仓时间窗内未触及，不再回退到更粗周期或窗口外K线。
+      if (hit.timeRanges?.length) return null;
     }
     return null;
   };
@@ -1874,15 +1882,23 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       view: PathDevView,
       triggers: Decimal[],
       logic: "and" | "or",
+      timeRangeGroups?: WindowRange[][],
     ): LocatedPathEntry | null => {
       if (!triggers.length) return null;
       for (const j of view.ids) {
+        const barTime = view.source.points[j].time;
+        if (
+          timeRangeGroups?.length &&
+          !timeRangeGroups.every((ranges) => inWindows(barTime, ranges, true))
+        ) {
+          continue;
+        }
         const fill = fillOnPathBar(view.source, type, j, triggers, logic);
         if (fill) {
           return {
             source: view.source,
             fill,
-            time: view.source.points[j].time,
+            time: barTime,
             entryPath: j,
             period: view.source.period || undefined,
           };
@@ -2079,11 +2095,24 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           }
         }
       }
+      if (devView && legacyWindowRanges.length && triggers.length) {
+        const located = locateStaticOnView(devView, triggers, logic, legacyWindowRanges);
+        if (!located) return null;
+        return {
+          reasons: used.map((c) => c.reason),
+          fill: located.fill,
+          triggers,
+          logic,
+          pathLocated: located,
+          timeRanges: legacyWindowRanges,
+        };
+      }
       return {
         reasons: used.map((c) => c.reason),
         fill: entryFillFromTriggers(type, i, triggers, logic),
         triggers,
         logic,
+        ...(legacyWindowRanges.length ? { timeRanges: legacyWindowRanges } : {}),
       };
     };
 
@@ -2252,11 +2281,24 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             }
           }
         }
+        if (devView && groupWindowRanges.length && triggers.length) {
+          const located = locateStaticOnView(devView, triggers, group.logic, groupWindowRanges);
+          if (!located) continue;
+          return {
+            reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+            fill: located.fill,
+            triggers,
+            logic: group.logic,
+            pathLocated: located,
+            timeRanges: groupWindowRanges,
+          };
+        }
         return {
           reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
           fill: entryFillFromTriggers(type, i, triggers, group.logic),
           triggers,
           logic: group.logic,
+          ...(groupWindowRanges.length ? { timeRanges: groupWindowRanges } : {}),
         };
       }
       return null;

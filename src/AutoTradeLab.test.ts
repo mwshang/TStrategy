@@ -321,9 +321,52 @@ describe("T策略参数面板折叠", () => {
     await input.trigger("change");
     await flushPromises();
     expect(wrapper.find(".lab-error").exists()).toBe(false);
-    expect(wrapper.get(".lab-status").text()).toContain("已将同周期回测参数应用到当前实时模式");
+    expect(wrapper.get(".lab-status").text()).toContain("已用同周期回测参数覆盖当前实时模式");
     expect((quantity.element as HTMLInputElement).value).toBe("800");
     expect(loadScopeParams("sh600519", "5", "live")?.quantity).toBe("800");
+  });
+
+  it("导入文件的周期与当前周期不一致时弹窗提示确认，确认后切换周期并覆盖当前参数", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      wrapper = mount(AutoTradeLab, {
+        props: { account: makeAccount(), symbol: "", quotes: {} },
+      });
+      const basics = wrapper
+        .findAll(".lab-collapse-toggle")
+        .find((btn) => btn.text().includes("交易基础设置"))!;
+      await basics.trigger("click");
+      const quantity = wrapper
+        .findAll(".lab-basics .lab-field")
+        .find((field) => field.text().includes("每次T数量"))!
+        .get("input");
+      const backup = {
+        format: "t-calculator-strategy-params",
+        version: 1,
+        exportedAt: "2026-12-18T00:00:00.000Z",
+        active: { securityId: "sh600519", period: "15", mode: "backtest" },
+        periods: { backtest: "15", live: "5" },
+        backtest: {
+          "sh600519|15": { ...periodParamsFrom(autoTradeDefaults()), quantity: "900" },
+        },
+        live: {},
+      };
+      const input = wrapper.get("input.lab-file");
+      const file = new File([JSON.stringify(backup)], "strategy.json", { type: "application/json" });
+      if (typeof file.text !== "function") {
+        Object.defineProperty(file, "text", { value: async () => JSON.stringify(backup) });
+      }
+      Object.defineProperty(input.element, "files", { configurable: true, value: [file] });
+      await input.trigger("change");
+      await flushPromises();
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(confirmSpy.mock.calls[0][0]).toContain("15分钟");
+      expect(confirmSpy.mock.calls[0][0]).toContain("5分钟");
+      expect(wrapper.get(".lab-status").text()).toContain("已切换为「15分钟」并覆盖当前参数");
+      expect((quantity.element as HTMLInputElement).value).toBe("900");
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 });
 

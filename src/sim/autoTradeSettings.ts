@@ -689,8 +689,14 @@ export function saveScopeParams(
   }
 }
 
-export function loadActivePeriod(): string {
+const LIVE_ACTIVE_PERIOD_KEY = "t-calculator.autotrade.period.live.v1";
+
+export function loadActivePeriod(mode: ParamMode = "backtest"): string {
   try {
+    if (mode === "live") {
+      const liveValue = localStorage.getItem(LIVE_ACTIVE_PERIOD_KEY);
+      if (liveValue && PERIODS.test(liveValue)) return liveValue;
+    }
     const value = localStorage.getItem(ACTIVE_PERIOD_KEY);
     return value && PERIODS.test(value) ? value : DEFAULT_PERIOD;
   } catch {
@@ -706,6 +712,7 @@ export interface StrategyParamBackup {
   version: 1;
   exportedAt: string;
   active?: { securityId: string; period: string; mode: ParamMode };
+  periods?: { backtest?: string; live?: string };
   backtest: Record<string, PeriodParams>;
   live: Record<string, PeriodParams>;
 }
@@ -718,13 +725,17 @@ function scopedParams(map: Record<string, PeriodParams>): Record<string, PeriodP
   return result;
 }
 
-/** 导出全部已保存的回测/实时策略参数。调用前应先把当前表单写回存档。 */
+/** 导出全部已保存的回测/实时策略参数及各自周期。调用前应先把当前表单写回存档。 */
 export function buildStrategyParamBackup(active?: StrategyParamBackup["active"]): StrategyParamBackup {
   return {
     format: STRATEGY_BACKUP_FORMAT,
     version: 1,
     exportedAt: new Date().toISOString(),
     ...(active ? { active } : {}),
+    periods: {
+      backtest: loadActivePeriod("backtest"),
+      live: loadActivePeriod("live"),
+    },
     backtest: scopedParams(readScopeMap()),
     live: scopedParams(readStoredLiveScopeMap()),
   };
@@ -747,6 +758,17 @@ export function parseStrategyParamBackup(raw: string): StrategyParamBackup {
   const active = body.active;
   const activeRecord =
     active && typeof active === "object" ? (active as Record<string, unknown>) : null;
+  const rawPeriods =
+    body.periods && typeof body.periods === "object"
+      ? (body.periods as Record<string, unknown>)
+      : null;
+  const periods: { backtest?: string; live?: string } = {};
+  if (rawPeriods && typeof rawPeriods.backtest === "string" && PERIODS.test(rawPeriods.backtest)) {
+    periods.backtest = rawPeriods.backtest;
+  }
+  if (rawPeriods && typeof rawPeriods.live === "string" && PERIODS.test(rawPeriods.live)) {
+    periods.live = rawPeriods.live;
+  }
   return {
     format: STRATEGY_BACKUP_FORMAT,
     version: 1,
@@ -754,6 +776,7 @@ export function parseStrategyParamBackup(raw: string): StrategyParamBackup {
     ...(activeRecord &&
     typeof activeRecord.securityId === "string" &&
     typeof activeRecord.period === "string" &&
+    PERIODS.test(activeRecord.period) &&
     (activeRecord.mode === "backtest" || activeRecord.mode === "live")
       ? {
           active: {
@@ -763,9 +786,27 @@ export function parseStrategyParamBackup(raw: string): StrategyParamBackup {
           },
         }
       : {}),
+    ...(periods.backtest || periods.live ? { periods } : {}),
     backtest,
     live,
   };
+}
+
+/** 解析导入文件针对当前模式/来源选项所对应的 K 线周期。 */
+export function resolveImportedPeriod(
+  backup: StrategyParamBackup,
+  targetMode: ParamMode,
+  sourceMode: "auto" | ParamMode = "auto",
+): string | null {
+  if (sourceMode === "backtest" || sourceMode === "live") {
+    return (
+      backup.periods?.[sourceMode] ??
+      (backup.active?.mode === sourceMode ? backup.active.period : undefined) ??
+      backup.active?.period ??
+      null
+    );
+  }
+  return backup.active?.period ?? backup.periods?.[targetMode] ?? null;
 }
 
 /** 导入时覆盖文件里出现的证券+周期，其余本机参数保留。 */
@@ -793,14 +834,23 @@ export function mergeStrategyParamBackup(backup: StrategyParamBackup): {
 /**
  * 仅在「同一证券 + 同一K线周期」内解析导入后应应用到当前模式的参数；
  * 不跨证券、不跨周期混用。
+ * sourceMode:
+ * - "backtest": 强制使用文件中的回测参数覆盖当前模式
+ * - "live": 强制使用文件中的实时参数覆盖当前模式
+ * - "auto": 优先按文件导出模式或当前模式匹配，缺失时回退另一模式
  */
 export function resolveImportedScopeParams(
   backup: StrategyParamBackup,
   securityId: string,
   period: string,
   targetMode: ParamMode,
+  sourceMode: "auto" | ParamMode = "auto",
 ): { params: PeriodParams; fromMode: ParamMode } | null {
   const key = scopeKey(securityId, period);
+  if (sourceMode === "backtest" || sourceMode === "live") {
+    const picked = backup[sourceMode][key];
+    return picked ? { params: picked, fromMode: sourceMode } : null;
+  }
   const otherMode: ParamMode = targetMode === "live" ? "backtest" : "live";
   const sameBucket = backup[targetMode][key];
   const otherBucket = backup[otherMode][key];
@@ -812,9 +862,10 @@ export function resolveImportedScopeParams(
   return null;
 }
 
-export function saveActivePeriod(period: string): void {
+export function saveActivePeriod(period: string, mode: ParamMode = "backtest"): void {
   try {
-    if (PERIODS.test(period)) localStorage.setItem(ACTIVE_PERIOD_KEY, period);
+    if (!PERIODS.test(period)) return;
+    localStorage.setItem(mode === "live" ? LIVE_ACTIVE_PERIOD_KEY : ACTIVE_PERIOD_KEY, period);
   } catch {
     /* 本机存储不可用时静默跳过。 */
   }

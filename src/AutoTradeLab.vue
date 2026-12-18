@@ -15,6 +15,7 @@ import {
   buildStrategyParamBackup,
   parseStrategyParamBackup,
   mergeStrategyParamBackup,
+  resolveImportedPeriod,
   resolveImportedScopeParams,
   applyPeriodParams,
   periodParamsFrom,
@@ -125,6 +126,7 @@ const showRules = ref(false);
 const showExitRules = ref(false);
 const showDemoParams = ref(false);
 const strategyFileInput = ref<HTMLInputElement | null>(null);
+const importSourceMode = ref<"auto" | "backtest" | "live">("auto");
 const showTradeManager = ref(false);
 /** Key of the sub-rule whose ? explanation is open; only one at a time. */
 const explainedRuleKey = ref<string | null>(null);
@@ -693,6 +695,7 @@ function persistCurrentParams() {
 
 async function exportStrategyParams() {
   persistCurrentParams();
+  saveActivePeriod(period.value, paramMode);
   const backup = buildStrategyParamBackup({
     securityId: settings.securityId,
     period: period.value,
@@ -772,12 +775,36 @@ async function importStrategyParams(event: Event) {
   try {
     persistCurrentParams();
     const backup = parseStrategyParamBackup(await readStrategyFile(file));
+    const importedPeriod = resolveImportedPeriod(backup, paramMode, importSourceMode.value) as
+      | KlinePeriod
+      | null;
+    let targetPeriod: KlinePeriod = period.value;
+    let switchedPeriod = false;
+    if (importedPeriod && importedPeriod !== period.value) {
+      const ok = window.confirm(
+        `导入文件的K线周期为「${klinePeriodLabel(importedPeriod)}」，与当前周期「${klinePeriodLabel(period.value)}」不一致。\n是否切换为「${klinePeriodLabel(importedPeriod)}」并覆盖当前参数？`,
+      );
+      if (ok) {
+        targetPeriod = importedPeriod;
+        switchedPeriod = true;
+      }
+    }
     const counts = mergeStrategyParamBackup(backup);
-    const resolved = resolveImportedScopeParams(backup, settings.securityId, period.value, paramMode);
+    const resolved = resolveImportedScopeParams(
+      backup,
+      settings.securityId,
+      targetPeriod,
+      paramMode,
+      importSourceMode.value,
+    );
     applyingScope = true;
+    if (switchedPeriod) {
+      period.value = targetPeriod;
+      saveActivePeriod(targetPeriod, paramMode);
+    }
     if (resolved) {
       applyPeriodParams(settings, resolved.params);
-      saveScopeParams(settings.securityId, period.value, resolved.params, paramMode);
+      saveScopeParams(settings.securityId, targetPeriod, resolved.params, paramMode);
     }
     syncWindowRows();
     syncRuleGroups();
@@ -786,11 +813,19 @@ async function importStrategyParams(event: Event) {
     error.value = "";
     const base = `已导入策略参数：回测 ${counts.backtest} 组，实时 ${counts.live} 组`;
     if (!resolved) {
-      status.value = `${base}（文件中不含当前证券当前周期的参数）`;
-    } else if (resolved.fromMode !== paramMode) {
+      const want =
+        importSourceMode.value === "backtest"
+          ? "回测"
+          : importSourceMode.value === "live"
+            ? "实时"
+            : "";
+      status.value = `${base}（文件中不含当前证券「${klinePeriodLabel(targetPeriod)}」的${want}参数）`;
+    } else if (switchedPeriod) {
+      status.value = `${base}，已切换为「${klinePeriodLabel(targetPeriod)}」并覆盖当前参数`;
+    } else if (resolved.fromMode !== paramMode || importSourceMode.value !== "auto") {
       const fromText = resolved.fromMode === "backtest" ? "回测" : "实时";
       const toText = paramMode === "live" ? "实时" : "回测";
-      status.value = `${base}，已将同周期${fromText}参数应用到当前${toText}模式`;
+      status.value = `${base}，已用同周期${fromText}参数覆盖当前${toText}模式`;
     } else {
       status.value = base;
     }
@@ -817,7 +852,7 @@ function onPeriodChange(next: KlinePeriod) {
   saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
   applyingScope = true;
   period.value = next;
-  saveActivePeriod(next);
+  saveActivePeriod(next, paramMode);
   const saved = loadScopeParams(settings.securityId, next, paramMode);
   if (saved) applyPeriodParams(settings, saved);
   else if (paramMode === "live") {
@@ -1604,20 +1639,24 @@ onBeforeUnmount(() => {
 function switchParamMode(next: "backtest" | "live") {
   if (paramMode === next) return;
   saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
+  saveActivePeriod(period.value, paramMode);
   applyingScope = true;
   paramMode = next;
-  const saved = loadScopeParams(settings.securityId, period.value, next);
+  const nextPeriod = loadActivePeriod(next) as KlinePeriod;
+  period.value = nextPeriod;
+  saveActivePeriod(nextPeriod, next);
+  const saved = loadScopeParams(settings.securityId, nextPeriod, next);
   if (saved) applyPeriodParams(settings, saved);
   else if (next === "live") {
-    const seed = loadScopeParams(settings.securityId, period.value, "backtest") ?? defaultParams();
+    const seed = loadScopeParams(settings.securityId, nextPeriod, "backtest") ?? defaultParams();
     applyPeriodParams(settings, seed);
-    saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), "live");
+    saveScopeParams(settings.securityId, nextPeriod, periodParamsFrom(settings), "live");
   } else applyPeriodParams(settings, defaultParams());
   syncWindowRows();
   syncRuleGroups();
   applyingScope = false;
   saveAutoTradeSettings(settings);
-  saveScopeParams(settings.securityId, period.value, periodParamsFrom(settings), paramMode);
+  saveScopeParams(settings.securityId, nextPeriod, periodParamsFrom(settings), paramMode);
 }
 
 watch(mode, () => {
@@ -2473,6 +2512,16 @@ const stepChart = computed(() => {
           <h3>策略参数</h3>
           <div class="lab-quick">
             <button type="button" @click="exportStrategyParams">导出策略参数</button>
+            <select
+              v-model="importSourceMode"
+              class="lab-import-source"
+              aria-label="导入参数覆盖来源"
+              title="选择用文件中的哪类参数覆盖当前页（历史回测 / 实时模式）同证券同周期的参数"
+            >
+              <option value="auto">导入：自动匹配</option>
+              <option value="backtest">导入：用回测参数覆盖当前页</option>
+              <option value="live">导入：用实时参数覆盖当前页</option>
+            </select>
             <button type="button" @click="strategyFileInput?.click()">导入策略参数</button>
             <input
               ref="strategyFileInput"
