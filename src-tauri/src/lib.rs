@@ -7,6 +7,7 @@ mod charts;
 mod fund_flows;
 mod kline;
 mod history_store;
+mod mail;
 mod search;
 mod status_bar;
 mod storage;
@@ -314,6 +315,7 @@ pub fn run() {
             storage::save_account,
             storage::export_account,
             storage::save_strategy_params,
+            mail::send_trade_email,
             storage::read_backup,
             storage::list_recovery,
             storage::read_recovery,

@@ -1,3 +1,4 @@
+import tls from "node:tls";
 import { defineConfig, type Plugin } from "vitest/config";
 import vue from "@vitejs/plugin-vue";
 import {
@@ -41,6 +42,102 @@ async function fetchUpstream(url: string, referer: string): Promise<string> {
   throw new Error(last);
 }
 
+async function sendSmtpTls(opts: {
+  smtpHost: string;
+  smtpPort: number;
+  from: string;
+  to: string;
+  authCode: string;
+  subject: string;
+  body: string;
+}): Promise<void> {
+  const socket = tls.connect({
+    host: opts.smtpHost,
+    port: opts.smtpPort,
+    servername: opts.smtpHost,
+  });
+  socket.setTimeout(10000);
+  let buffer = "";
+  const readResp = (): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const cleanup = () => {
+        socket.off("data", onData);
+        socket.off("error", onErr);
+        socket.off("timeout", onTimeout);
+        socket.off("close", onClose);
+      };
+      const onData = (chunk: Buffer) => {
+        buffer += chunk.toString("utf8");
+        const lines = buffer.split(/\r?\n/);
+        for (let i = 0; i < lines.length - 1; i++) {
+          if (/^\d{3} /.test(lines[i])) {
+            const out = lines.slice(0, i + 1).join("\n");
+            buffer = lines.slice(i + 1).join("\n");
+            cleanup();
+            resolve(out);
+            return;
+          }
+        }
+      };
+      const onErr = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onTimeout = () => {
+        cleanup();
+        reject(new Error("SMTP 连接超时"));
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error("SMTP 连接意外关闭"));
+      };
+      socket.on("data", onData);
+      socket.on("error", onErr);
+      socket.on("timeout", onTimeout);
+      socket.on("close", onClose);
+    });
+  const cmd = async (line: string, okPrefix: string) => {
+    socket.write(`${line}\r\n`);
+    const resp = await readResp();
+    if (!resp.startsWith(okPrefix)) {
+      throw new Error(`SMTP 响应异常：${resp.trim()}`);
+    }
+    return resp;
+  };
+  try {
+    const greet = await readResp();
+    if (!greet.startsWith("220")) throw new Error(`SMTP 欢迎响应异常：${greet.trim()}`);
+    await cmd("EHLO t-calculator.local", "250");
+    await cmd("AUTH LOGIN", "334");
+    await cmd(Buffer.from(opts.from, "utf8").toString("base64"), "334");
+    await cmd(Buffer.from(opts.authCode, "utf8").toString("base64"), "235");
+    await cmd(`MAIL FROM:<${opts.from}>`, "250");
+    await cmd(`RCPT TO:<${opts.to}>`, "250");
+    await cmd("DATA", "354");
+    const encodedSubject = `=?UTF-8?B?${Buffer.from(opts.subject, "utf8").toString("base64")}?=`;
+    const encodedBody = Buffer.from(opts.body, "utf8").toString("base64");
+    const mime = [
+      `From: <${opts.from}>`,
+      `To: <${opts.to}>`,
+      `Subject: ${encodedSubject}`,
+      "MIME-Version: 1.0",
+      "Content-Type: text/plain; charset=UTF-8",
+      "Content-Transfer-Encoding: base64",
+      "",
+      encodedBody,
+      ".",
+    ].join("\r\n");
+    await cmd(mime, "250");
+    try {
+      await cmd("QUIT", "221");
+    } catch {
+      /* 忽略退出阶段错误 */
+    }
+  } finally {
+    socket.end();
+  }
+}
+
 /**
  * Browser previews may be isolated from external hosts. Route kline requests
  * through the dev server (same origin) so the UI works without CORS/network
@@ -51,6 +148,52 @@ function klineDevProxy(): Plugin {
   return {
     name: "kline-dev-proxy",
     configureServer(server) {
+      server.middlewares.use("/api/send-email", async (req, res) => {
+        if (req.method !== "POST") {
+          res.statusCode = 405;
+          res.end("Method Not Allowed");
+          return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            smtpHost?: string;
+            smtpPort?: number;
+            from?: string;
+            to?: string;
+            authCode?: string;
+            subject?: string;
+            body?: string;
+          };
+          const from = String(body.from ?? "").trim();
+          const to = String(body.to ?? from).trim();
+          const authCode = String(body.authCode ?? "").trim();
+          const smtpHost = String(body.smtpHost ?? "smtp.163.com").trim();
+          const smtpPort = Number(body.smtpPort) || 465;
+          if (!from || !to || !authCode) {
+            res.statusCode = 400;
+            res.end("请填写发件邮箱与授权码");
+            return;
+          }
+          await sendSmtpTls({
+            smtpHost,
+            smtpPort,
+            from,
+            to,
+            authCode,
+            subject: String(body.subject ?? "[T刻] 通知"),
+            body: String(body.body ?? ""),
+          });
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end(JSON.stringify({ ok: true }));
+        } catch (e) {
+          res.statusCode = 502;
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          res.end(e instanceof Error ? e.message : String(e));
+        }
+      });
       server.middlewares.use("/api/kline", async (req, res) => {
         const url = new URL(req.url ?? "", "http://localhost");
         const symbol = url.searchParams.get("symbol") ?? "";

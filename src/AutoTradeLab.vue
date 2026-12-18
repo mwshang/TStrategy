@@ -66,6 +66,14 @@ import {
 } from "./sim/autoT";
 import { tuneAutoStrategy, tuneCurrentParams, type TuneResult } from "./sim/autoTune";
 import {
+  formatOpenTradeEmail,
+  loadTradeEmailConfig,
+  openTradeEmailKey,
+  saveTradeEmailConfig,
+  sendTradeEmail,
+  type TradeEmailConfig,
+} from "./sim/tradeEmail";
+import {
   closeManualTrade,
   loadManualTrades,
   manualDaysHeld,
@@ -125,6 +133,66 @@ const showBasics = ref(false);
 const showRules = ref(false);
 const showExitRules = ref(false);
 const showDemoParams = ref(false);
+const showEmailSettings = ref(false);
+const emailConfig = reactive<TradeEmailConfig>(loadTradeEmailConfig());
+const emailSending = ref(false);
+const emailStatus = ref("");
+const sentOpenEmailKeys = new Set<string>();
+watch(emailConfig, () => saveTradeEmailConfig({ ...emailConfig }), { deep: true });
+
+async function notifyLiveOpenByEmail(pos: NonNullable<AutoTResult["openPosition"]>) {
+  const key = openTradeEmailKey(
+    settings.securityId,
+    period.value,
+    pos.openTime,
+    pos.openPrice,
+    pos.type,
+  );
+  if (restoringLive) {
+    sentOpenEmailKeys.add(key);
+    return;
+  }
+  if (mode.value !== "live" || !running.value || !emailConfig.enabled) return;
+  if (sentOpenEmailKeys.has(key)) return;
+  sentOpenEmailKeys.add(key);
+  const take = nearestExitPrice(pos.openPrice, pos.type, "move");
+  const stop = nearestExitPrice(pos.openPrice, pos.type, "stop");
+  const { subject, body } = formatOpenTradeEmail({
+    securityId: settings.securityId,
+    securityName: selected.value?.name || settings.securityId,
+    periodLabel: klinePeriodLabel(period.value),
+    type: pos.type,
+    quantity: pos.quantity,
+    openTime: pos.openTime,
+    openPrice: pos.openPrice,
+    takeProfitPrice: take === "—" ? null : take,
+    stopLossPrice: stop === "—" ? null : stop,
+    reason: pos.openReason,
+  });
+  try {
+    await sendTradeEmail({ ...emailConfig }, subject, body);
+    emailStatus.value = `已发送开仓邮件（${pos.openTime} · ${pos.openPrice}）`;
+  } catch (e) {
+    emailStatus.value = `开仓邮件发送失败：${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
+async function sendTestTradeEmail() {
+  emailSending.value = true;
+  emailStatus.value = "正在发送测试邮件…";
+  try {
+    await sendTradeEmail(
+      { ...emailConfig },
+      "[T刻] 邮件通知测试",
+      `这是一封来自 T刻 实时开仓通知的测试邮件。\n发送时间：${manualNowText()}\nSMTP：${emailConfig.smtpHost}:${emailConfig.smtpPort}`,
+    );
+    emailStatus.value = "测试邮件已发送，请检查收件箱";
+  } catch (e) {
+    emailStatus.value = e instanceof Error ? e.message : "测试邮件发送失败";
+  } finally {
+    emailSending.value = false;
+  }
+}
 const strategyFileInput = ref<HTMLInputElement | null>(null);
 const importSourceMode = ref<"auto" | "backtest" | "live">("auto");
 const showTradeManager = ref(false);
@@ -1206,6 +1274,12 @@ function applyTuneResult() {
 
 const livePoints = ref<PricePoint[]>([]);
 const liveResult = ref<AutoTResult | null>(null);
+watch(
+  () => liveResult.value?.openPosition,
+  (pos) => {
+    if (pos) void notifyLiveOpenByEmail(pos);
+  },
+);
 let liveTimer: ReturnType<typeof setTimeout> | undefined;
 let liveCursor = 0;
 const liveFeed = ref<"quote" | "replay">("quote");
@@ -3070,6 +3144,53 @@ const stepChart = computed(() => {
           <p class="lab-hint">
             回测和实时模式优先使用当前选中的数据源。该源失败或不支持当前周期时，自动改用其他数据源。自动回退按东方财富、新浪、腾讯依次尝试。15分钟K线三家都支持；1分钟由新浪或腾讯提供，日线由东方财富或腾讯提供。第一次按K线长度取回，之后只更新最新一根。
           </p>
+        </div>
+
+        <button
+          class="lab-collapse-toggle"
+          :aria-expanded="showEmailSettings"
+          @click="showEmailSettings = !showEmailSettings"
+        >
+          <span class="lab-collapse-arrow">{{ showEmailSettings ? "▾" : "▸" }}</span>
+          <span>开仓邮件通知</span>
+          <span class="lab-collapse-tag">{{ emailConfig.enabled ? "已开启" : "未开启" }}</span>
+        </button>
+        <div v-show="showEmailSettings" class="lab-source-params">
+          <label class="lab-check">
+            <input v-model="emailConfig.enabled" type="checkbox" />
+            <span>实时模式开仓时自动发送邮件（含开仓价、止盈价、止损价）</span>
+          </label>
+          <label class="lab-field">
+            <span>发件邮箱</span>
+            <input v-model="emailConfig.from" placeholder="例如 yourname@163.com" />
+          </label>
+          <label class="lab-field">
+            <span>收件邮箱（留空同发件邮箱）</span>
+            <input v-model="emailConfig.to" placeholder="例如 yourname@163.com" />
+          </label>
+          <label class="lab-field">
+            <span>邮箱授权码</span>
+            <input v-model="emailConfig.authCode" type="password" placeholder="粘贴 163 邮箱 SMTP 授权码" />
+          </label>
+          <div class="lab-two">
+            <label class="lab-field">
+              <span>SMTP 服务器</span>
+              <input v-model="emailConfig.smtpHost" placeholder="smtp.163.com" />
+            </label>
+            <label class="lab-field">
+              <span>端口</span>
+              <input v-model.number="emailConfig.smtpPort" inputmode="numeric" />
+            </label>
+          </div>
+          <button
+            type="button"
+            class="wide"
+            :disabled="emailSending"
+            @click="sendTestTradeEmail"
+          >
+            {{ emailSending ? "发送中…" : "发送测试邮件" }}
+          </button>
+          <p v-if="emailStatus" class="lab-hint">{{ emailStatus }}</p>
         </div>
 
         <template v-if="mode === 'backtest'">
