@@ -1286,4 +1286,44 @@ button.lab-tune:disabled {
   font-size: 12px;
   color: #3c4d61;
 }
+.lab-panel-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: #eef3f9;
+}
+.lab-panel-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #4a5b70;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lab-panel-tabs button.active {
+  background: #fff;
+  color: #1f6feb;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+.lab-tab-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e6eef9;
+  color: #355070;
+  font-size: 11px;
+  font-weight: 500;
+}
+.lab-panel-tabs button.active .lab-tab-badge {
+  background: #e8f1ff;
+  color: #1f6feb;
+}
 

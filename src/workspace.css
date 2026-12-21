@@ -773,6 +773,23 @@ body,
   margin-left: auto;
   white-space: nowrap;
 }
+.desk-broker-connected {
+  color: #0d8a55;
+  font-weight: 600;
+}
+.desk-autotrade-badge {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #eef2f7;
+  color: #5c6b7a;
+  font-size: 11px;
+  font-weight: 600;
+}
+.desk-autotrade-badge.on {
+  background: #e6f6ee;
+  color: #0d8a55;
+}
 .desk-summary {
   align-items: flex-start;
   flex-wrap: wrap;

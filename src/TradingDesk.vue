@@ -26,8 +26,20 @@ import LedgerWorkbench from "./LedgerWorkbench.vue";
 import RecoveryCenter from "./components/RecoveryCenter.vue";
 import PnlAnalysis from "./PnlAnalysis.vue";
 import AutoTradeLab from "./AutoTradeLab.vue";
+import CmsTradeTest from "./CmsTradeTest.vue";
 import SettingsHub from "./components/SettingsHub.vue";
 import StockAnalysisDrawer from "./ai/StockAnalysisDrawer.vue";
+import {
+  CMS_STATUS_EVENT,
+  cmsQueryCapitalAndHolding,
+  formatBrokerHeaderBadge,
+  getCmsConnectionStatus,
+  inspectCmsCookie,
+  loadCmsBrokerConfig,
+  publishCmsConnectionStatus,
+  saveCmsBrokerConfig,
+  type CmsConnectionStatus,
+} from "./sim/cmsBroker";
 import type { SecurityRef } from "./ai/types";
 const aiSecurity = ref<SecurityRef | null>(null);
 import { accountContext } from "./ai/accountContext";
@@ -1135,12 +1147,68 @@ function visibility() {
     void refreshCharts();
   }
 }
+const initialCmsCfg = loadCmsBrokerConfig();
+const cmsHeaderState = ref<CmsConnectionStatus>({
+  ...getCmsConnectionStatus(),
+  enabled: initialCmsCfg.enabled,
+  autoTrade: initialCmsCfg.autoTrade,
+  fundAccount: initialCmsCfg.fundAccount,
+});
+const brokerHeaderParts = computed(() => {
+  const full = formatBrokerHeaderBadge(isTauri(), cmsHeaderState.value);
+  const sep = " · ";
+  const idx = full.indexOf(sep);
+  if (idx < 0) return { prefix: "", status: full };
+  return {
+    prefix: full.slice(0, idx + sep.length),
+    status: full.slice(idx + sep.length),
+  };
+});
+function onCmsStatusChanged(event: Event) {
+  const detail = (event as CustomEvent<CmsConnectionStatus>).detail;
+  if (detail) cmsHeaderState.value = { ...detail };
+}
+
 onMounted(async () => {
+  window.addEventListener(CMS_STATUS_EVENT, onCmsStatusChanged);
+  // 若上次已启用招商证券且保存有票据 Cookie，打开首页时即自动验证重连
+  const savedCms = loadCmsBrokerConfig();
+  if (savedCms.enabled) {
+    const snap = inspectCmsCookie(savedCms.cookie);
+    if (snap.hasCms1 || snap.hasSso || snap.hasCmsToken) {
+      void cmsQueryCapitalAndHolding(savedCms)
+        .then((res) => {
+          if (res.updatedCookie && res.updatedCookie !== savedCms.cookie) {
+            savedCms.cookie = res.updatedCookie;
+          }
+          if (res.ok) {
+            if (res.fundAccount && !savedCms.fundAccount.trim()) savedCms.fundAccount = res.fundAccount;
+            if (res.shGdzh && !savedCms.shGdzh.trim()) savedCms.shGdzh = res.shGdzh;
+            if (res.szGdzh && !savedCms.szGdzh.trim()) savedCms.szGdzh = res.szGdzh;
+            saveCmsBrokerConfig(savedCms);
+          }
+          publishCmsConnectionStatus({
+            enabled: savedCms.enabled,
+            connected: res.ok,
+            brokerName: "招商证券",
+            fundAccount: savedCms.fundAccount,
+          });
+        })
+        .catch(() => {
+          publishCmsConnectionStatus({
+            enabled: savedCms.enabled,
+            connected: false,
+            brokerName: "招商证券",
+            fundAccount: savedCms.fundAccount,
+          });
+        });
+    }
+  }
   // Deep-link support: ?page=autotrade opens a specific tab directly (used by
   // previews); ignore unknown ids so the default market page stays intact.
   try {
     const requested = new URLSearchParams(window.location.search).get("page");
-    if (requested && /^(market|trades|analysis|autotrade|cash|settings|backup)$/.test(requested))
+    if (requested && /^(market|trades|analysis|autotrade|broker-test|cash|settings|backup)$/.test(requested))
       page.value = requested;
   } catch {
     /* URL parsing may be unavailable in some hosts; keep the default page. */
@@ -1209,6 +1277,7 @@ onMounted(async () => {
   document.addEventListener("keydown", keys);
 });
 onBeforeUnmount(() => {
+  window.removeEventListener(CMS_STATUS_EVENT, onCmsStatusChanged);
   stopMenuBarTick?.();
   stopMenuAlias?.();
   stopMainActivated?.();
@@ -1243,6 +1312,7 @@ onBeforeUnmount(() => {
             { id: 'trades', name: '历史成交' },
             { id: 'analysis', name: '盈亏分析' },
             { id: 'autotrade', name: 'T策略' },
+            { id: 'broker-test', name: '实盘测试' },
             { id: 'cash', name: '资金流水' },
             { id: 'settings', name: '设置' },
             { id: 'backup', name: '备份恢复' },
@@ -1255,9 +1325,16 @@ onBeforeUnmount(() => {
           {{ p.name }}
         </button>
       </nav>
-      <span class="desk-local"
-        >{{ isTauri() ? "本机账本" : "浏览器预览" }} · 不连接券商账户</span
-      >
+      <span class="desk-local">
+        {{ brokerHeaderParts.prefix }}<span :class="{ 'desk-broker-connected': cmsHeaderState.connected }">{{ brokerHeaderParts.status }}</span>
+        <span
+          v-if="cmsHeaderState.enabled"
+          class="desk-autotrade-badge"
+          :class="{ on: cmsHeaderState.autoTrade }"
+        >
+          {{ cmsHeaderState.autoTrade ? "自动下单：开" : "自动下单：关" }}
+        </span>
+      </span>
     </header>
     <section v-if="page !== 'settings'" class="desk-summary">
       <div>
@@ -1969,6 +2046,9 @@ onBeforeUnmount(() => {
         :symbol="selected"
         :quotes="marketQuotes"
       />
+    </section>
+    <section v-if="page === 'broker-test'" class="desk-page">
+      <CmsTradeTest :account="account" :quotes="marketQuotes" />
     </section>
     <footer class="desk-footer">
       <span>T刻 {{ appVersion }} · 手工证券账本</span

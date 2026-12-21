@@ -1,6 +1,19 @@
+import os from "node:os";
 import tls from "node:tls";
 import { defineConfig, type Plugin } from "vitest/config";
 import vue from "@vitejs/plugin-vue";
+import {
+  captureCmsCaptchaFromCdp,
+  extractSmsCodeFromText,
+  fillCmsCaptchaInCdp,
+  fillCmsLoginFormInCdp,
+  fillCmsSmsCodeInCdp,
+  keepAliveCmsCdpBrowser,
+  openCmsCdpBrowser,
+  readCmsCdpCookies,
+  syncCmsSetCookiesToCdp,
+} from "./scripts/cmsCdpBridge";
+import { recognizeCaptchaLocal } from "./scripts/localCaptchaOcr";
 import {
   isKlinePeriod,
   klineReferer,
@@ -190,6 +203,313 @@ function klineDevProxy(): Plugin {
           res.end(JSON.stringify({ ok: true }));
         } catch (e) {
           res.statusCode = 502;
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          res.end(e instanceof Error ? e.message : String(e));
+        }
+      });
+      server.middlewares.use("/api/broker/cms", async (req, res) => {
+        if (req.method !== "POST") {
+          res.statusCode = 405;
+          res.end("Method Not Allowed");
+          return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            url?: string;
+            method?: string;
+            headers?: Record<string, string>;
+            body?: string;
+          };
+          const parsed = new URL(String(payload.url ?? ""));
+          if (
+            parsed.protocol !== "https:" ||
+            (parsed.hostname !== "xtrade.newone.com.cn" && parsed.hostname !== "t.cmschina.com")
+          ) {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "text/plain; charset=utf-8");
+            res.end(`不允许访问非招商证券域名：${parsed.hostname}`);
+            return;
+          }
+          const upstream = await fetch(parsed.toString(), {
+            method: (payload.method || "POST").toUpperCase(),
+            headers: payload.headers ?? {},
+            body: (payload.method || "POST").toUpperCase() === "GET" ? undefined : (payload.body ?? ""),
+            redirect: "manual",
+            signal: AbortSignal.timeout(12000),
+          });
+          const text = await upstream.text();
+          const getSetCookie = (upstream.headers as unknown as { getSetCookie?: () => string[] })
+            .getSetCookie;
+          const setCookies =
+            typeof getSetCookie === "function"
+              ? getSetCookie.call(upstream.headers)
+              : upstream.headers.get("set-cookie")
+                ? [upstream.headers.get("set-cookie") as string]
+                : [];
+          if (setCookies.length) {
+            void syncCmsSetCookiesToCdp(setCookies).catch(() => {});
+          }
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          res.end(
+            JSON.stringify({
+              status: upstream.status,
+              body: text,
+              setCookies,
+            }),
+          );
+        } catch (e) {
+          res.statusCode = 502;
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          res.end(e instanceof Error ? e.message : String(e));
+        }
+      });
+      server.middlewares.use("/api/broker/cms-browser", async (req, res) => {
+        if (req.method !== "POST") {
+          res.statusCode = 405;
+          res.end("Method Not Allowed");
+          return;
+        }
+        const sendJson = (status: number, data: unknown) => {
+          res.statusCode = status;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store");
+          res.end(JSON.stringify(data));
+        };
+        try {
+          const subpath = (req.url ?? "").split("?")[0];
+          if (subpath === "/open") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const raw = Buffer.concat(chunks).toString("utf8").trim();
+            let autoFill: { account?: string; password?: string; phone?: string } | undefined;
+            if (raw.startsWith("{")) {
+              try {
+                autoFill = JSON.parse(raw) as { account?: string; password?: string; phone?: string };
+              } catch {
+                /* ignore */
+              }
+            }
+            const info = await openCmsCdpBrowser(autoFill);
+            sendJson(200, info);
+            return;
+          }
+          if (subpath === "/cookies") {
+            const info = await readCmsCdpCookies();
+            sendJson(200, info);
+            return;
+          }
+          if (subpath === "/keepalive") {
+            const info = await keepAliveCmsCdpBrowser();
+            sendJson(200, info);
+            return;
+          }
+          if (subpath === "/capture-captcha") {
+            const imageBase64 = await captureCmsCaptchaFromCdp();
+            sendJson(200, { imageBase64 });
+            return;
+          }
+          if (subpath === "/fill-captcha") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { code?: string };
+            const filled = await fillCmsCaptchaInCdp(String(body.code ?? ""));
+            sendJson(200, { filled });
+            return;
+          }
+          if (subpath === "/fill-login") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              account?: string;
+              password?: string;
+              phone?: string;
+              clickGetSms?: boolean;
+            };
+            const result = await fillCmsLoginFormInCdp(body);
+            sendJson(200, result);
+            return;
+          }
+          if (subpath === "/fill-sms") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) chunks.push(Buffer.from(chunk));
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { text?: string };
+            const result = await fillCmsSmsCodeInCdp(String(body.text ?? ""));
+            sendJson(200, result);
+            return;
+          }
+          sendJson(404, { error: `未知路由：${subpath}` });
+        } catch (e) {
+          res.statusCode = 500;
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          res.end(e instanceof Error ? e.message : String(e));
+        }
+      });
+      let latestCmsSms: {
+        code: string;
+        filled: boolean;
+        receivedAt: string;
+        source: string;
+      } | null = null;
+      const getLanWebhookUrl = (): string => {
+        const nets = os.networkInterfaces();
+        for (const list of Object.values(nets)) {
+          for (const item of list ?? []) {
+            if (item.family === "IPv4" && !item.internal) {
+              return `http://${item.address}:1420/api/broker/cms-sms`;
+            }
+          }
+        }
+        return "http://127.0.0.1:1420/api/broker/cms-sms";
+      };
+      server.middlewares.use("/api/broker/cms-sms", async (req, res) => {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        if (req.method === "GET") {
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              webhookUrl: getLanWebhookUrl(),
+              latest: latestCmsSms,
+            }),
+          );
+          return;
+        }
+        if (req.method !== "POST") {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ ok: false, error: "Method Not Allowed" }));
+          return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const rawBody = Buffer.concat(chunks).toString("utf8").trim();
+          let candidate = rawBody;
+          if (rawBody.startsWith("{")) {
+            try {
+              const obj = JSON.parse(rawBody) as Record<string, unknown>;
+              candidate = String(
+                obj.code ?? obj.sms ?? obj.text ?? obj.content ?? obj.msg ?? obj.message ?? rawBody,
+              );
+            } catch {
+              /* 保留原始文本继续提取。 */
+            }
+          }
+          const code = extractSmsCodeFromText(candidate);
+          if (!code) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ ok: false, error: "未从短信内容中识别出 4~6 位数字验证码" }));
+            return;
+          }
+          const fillRes = await fillCmsSmsCodeInCdp(code).catch(() => ({ code, filled: false }));
+          latestCmsSms = {
+            code: fillRes.code,
+            filled: fillRes.filled,
+            receivedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+            source: "webhook",
+          };
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true, ...latestCmsSms }));
+        } catch (e) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+        }
+      });
+      server.middlewares.use("/api/broker/baidu-ocr", async (req, res) => {
+        if (req.method !== "POST") {
+          res.statusCode = 405;
+          res.end("Method Not Allowed");
+          return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            apiKey?: string;
+            secretKey?: string;
+            imageBase64?: string;
+          };
+          const apiKey = String(body.apiKey ?? "").trim();
+          const secretKey = String(body.secretKey ?? "").trim();
+          const rawImage = String(body.imageBase64 ?? "").trim();
+          const image = rawImage.includes(",") ? rawImage.slice(rawImage.indexOf(",") + 1) : rawImage;
+          if (!apiKey || !secretKey) {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "text/plain; charset=utf-8");
+            res.end("请先填写百度 OCR API Key 与 Secret Key");
+            return;
+          }
+          if (!image) {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "text/plain; charset=utf-8");
+            res.end("验证码图片内容为空");
+            return;
+          }
+          const tokenUrl = new URL("https://aip.baidubce.com/oauth/2.0/token");
+          tokenUrl.searchParams.set("grant_type", "client_credentials");
+          tokenUrl.searchParams.set("client_id", apiKey);
+          tokenUrl.searchParams.set("client_secret", secretKey);
+          const tokenRes = await fetch(tokenUrl, { method: "POST", signal: AbortSignal.timeout(12000) });
+          const tokenJson = (await tokenRes.json()) as {
+            access_token?: string;
+            error_description?: string;
+          };
+          if (!tokenJson.access_token) {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "text/plain; charset=utf-8");
+            res.end(`百度 OCR 鉴权失败：${tokenJson.error_description || "请检查 API Key / Secret Key"}`);
+            return;
+          }
+          const ocrUrl = new URL("https://aip.baidubce.com/rest/2.0/ocr/v1/accurate_basic");
+          ocrUrl.searchParams.set("access_token", tokenJson.access_token);
+          const form = new URLSearchParams({ image });
+          const ocrRes = await fetch(ocrUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: form.toString(),
+            signal: AbortSignal.timeout(12000),
+          });
+          const ocrJson = (await ocrRes.json()) as {
+            words_result?: Array<{ words?: string }>;
+            error_msg?: string;
+          };
+          if (ocrJson.error_msg) {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "text/plain; charset=utf-8");
+            res.end(`百度 OCR 返回错误：${ocrJson.error_msg}`);
+            return;
+          }
+          const words = (ocrJson.words_result ?? []).map((w) => String(w.words ?? "")).filter(Boolean);
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end(JSON.stringify({ words, rawText: words.join(" ") }));
+        } catch (e) {
+          res.statusCode = 502;
+          res.setHeader("Content-Type", "text/plain; charset=utf-8");
+          res.end(e instanceof Error ? e.message : String(e));
+        }
+      });
+      server.middlewares.use("/api/broker/local-ocr", async (req, res) => {
+        if (req.method !== "POST") {
+          res.statusCode = 405;
+          res.end("Method Not Allowed");
+          return;
+        }
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(Buffer.from(chunk));
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            imageBase64?: string;
+          };
+          const rawText = await recognizeCaptchaLocal(String(body.imageBase64 ?? ""));
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end(JSON.stringify({ rawText }));
+        } catch (e) {
+          res.statusCode = 500;
           res.setHeader("Content-Type", "text/plain; charset=utf-8");
           res.end(e instanceof Error ? e.message : String(e));
         }

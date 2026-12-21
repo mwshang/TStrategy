@@ -74,6 +74,25 @@ import {
   type TradeEmailConfig,
 } from "./sim/tradeEmail";
 import {
+  autoSolveCmsLoginCaptcha,
+  cmsPlaceOrder,
+  cmsQueryCapitalAndHolding,
+  cmsQueryTodayDeals,
+  extractCmsWindowCookie,
+  fetchCmsSmsWebhookStatus,
+  fillCmsLoginCaptcha,
+  fillCmsLoginForm,
+  fillCmsSmsCode,
+  inspectCmsCookie,
+  keepAliveCmsLoginWindow,
+  loadCmsBrokerConfig,
+  openCmsLoginWindow,
+  publishCmsConnectionStatus,
+  recognizeCmsCaptcha,
+  saveCmsBrokerConfig,
+  type CmsBrokerConfig,
+} from "./sim/cmsBroker";
+import {
   closeManualTrade,
   loadManualTrades,
   manualDaysHeld,
@@ -139,6 +158,531 @@ const emailSending = ref(false);
 const emailStatus = ref("");
 const sentOpenEmailKeys = new Set<string>();
 watch(emailConfig, () => saveTradeEmailConfig({ ...emailConfig }), { deep: true });
+
+const leftPanelTab = ref<"strategy" | "broker">("strategy");
+const showCmsBroker = ref(true);
+const cmsConfig = reactive<CmsBrokerConfig>(loadCmsBrokerConfig());
+const cmsBusy = ref(false);
+const cmsConnected = ref(false);
+const cmsStatus = ref("");
+const cmsLogs = ref<string[]>([]);
+const cmsCaptchaAnswer = ref("");
+const cmsLoginPassword = ref("");
+const cmsSmsInput = ref("");
+const cmsSmsWebhookUrl = ref("");
+const cmsLastKeepAliveAt = ref("");
+let cmsKeepAliveTimer: ReturnType<typeof setTimeout> | undefined;
+let cmsSmsPollTimer: ReturnType<typeof setInterval> | undefined;
+let lastSeenSmsStamp = "";
+const sentCmsOrderKeys = new Set<string>();
+const cmsCookieInfo = computed(() => inspectCmsCookie(cmsConfig.cookie));
+const cmsLoggedInReady = computed(
+  () => cmsConfig.enabled && (cmsCookieInfo.value.hasCms1 || cmsCookieInfo.value.hasSso),
+);
+watch(cmsConfig, () => saveCmsBrokerConfig({ ...cmsConfig }), { deep: true });
+watch(
+  [() => cmsConfig.enabled, cmsConnected, () => cmsConfig.fundAccount, () => cmsConfig.autoTrade],
+  () => {
+    publishCmsConnectionStatus({
+      enabled: cmsConfig.enabled,
+      connected: cmsConfig.enabled && cmsConnected.value,
+      autoTrade: cmsConfig.autoTrade,
+      brokerName: "招商证券",
+      fundAccount: cmsConfig.fundAccount,
+    });
+  },
+  { immediate: true },
+);
+
+async function autoConnectCmsWithSavedCookie(triggerLabel: string) {
+  if (!cmsConfig.enabled) {
+    cmsConnected.value = false;
+    return;
+  }
+  const snap = inspectCmsCookie(cmsConfig.cookie);
+  if (!snap.hasCms1 && !snap.hasSso && !snap.hasCmsToken) {
+    cmsConnected.value = false;
+    return;
+  }
+  if (cmsBusy.value) return;
+  cmsBusy.value = true;
+  cmsStatus.value = `${triggerLabel}：正在使用上次保存的 Cookie 自动连接招商证券…`;
+  try {
+    const res = await cmsQueryCapitalAndHolding({ ...cmsConfig });
+    applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+    if (res.ok) {
+      cmsConnected.value = true;
+      if (res.fundAccount && !cmsConfig.fundAccount.trim()) cmsConfig.fundAccount = res.fundAccount;
+      if (res.shGdzh && !cmsConfig.shGdzh.trim()) cmsConfig.shGdzh = res.shGdzh;
+      if (res.szGdzh && !cmsConfig.szGdzh.trim()) cmsConfig.szGdzh = res.szGdzh;
+      saveCmsBrokerConfig({ ...cmsConfig });
+      cmsLastKeepAliveAt.value = manualNowText();
+      cmsStatus.value = `已自动连接招商证券 · ${res.message}`;
+      appendCmsLog(cmsStatus.value);
+    } else {
+      cmsConnected.value = false;
+      cmsStatus.value = `上次 Cookie 已失效（${res.message}），请重新打开招商登录页登录`;
+      appendCmsLog(cmsStatus.value);
+    }
+  } catch (e) {
+    cmsConnected.value = false;
+    cmsStatus.value = `自动连接失败：${e instanceof Error ? e.message : String(e)}`;
+    appendCmsLog(cmsStatus.value);
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+watch(
+  () => cmsConfig.enabled,
+  (enabled) => {
+    if (enabled) {
+      void autoConnectCmsWithSavedCookie("勾选启用");
+    } else {
+      cmsConnected.value = false;
+    }
+  },
+);
+
+function appendCmsLog(line: string) {
+  cmsLogs.value = [`[${manualNowText()}] ${line}`, ...cmsLogs.value].slice(0, 20);
+}
+
+function applyCmsUpdatedCookie(updated?: string, refreshedKeys?: string[]) {
+  let changed = false;
+  if (updated && updated !== cmsConfig.cookie) {
+    cmsConfig.cookie = updated;
+    changed = true;
+  }
+  if (changed || (refreshedKeys && refreshedKeys.length > 0)) {
+    saveCmsBrokerConfig({ ...cmsConfig });
+    if (refreshedKeys && refreshedKeys.length > 0) {
+      appendCmsLog(`响应返回新 Cookie 并已落盘：${refreshedKeys.join(", ")}`);
+    }
+  }
+}
+
+function stopCmsKeepAliveTimer() {
+  if (cmsKeepAliveTimer) {
+    clearTimeout(cmsKeepAliveTimer);
+    cmsKeepAliveTimer = undefined;
+  }
+}
+
+function stopCmsSmsPollTimer() {
+  if (cmsSmsPollTimer) {
+    clearInterval(cmsSmsPollTimer);
+    cmsSmsPollTimer = undefined;
+  }
+}
+
+async function runCmsAutoKeepAliveTick() {
+  if (!cmsLoggedInReady.value || !cmsConfig.autoKeepAlive || cmsBusy.value) return;
+  try {
+    const snap = await keepAliveCmsLoginWindow();
+    cmsConfig.cookie = snap.cookie;
+    if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
+    saveCmsBrokerConfig({ ...cmsConfig });
+    cmsLastKeepAliveAt.value = manualNowText();
+    appendCmsLog(`自动保活刷新成功（浏览器全量 Cookie ${snap.cookieNames.length}项）`);
+  } catch {
+    try {
+      const res = await cmsQueryCapitalAndHolding({ ...cmsConfig });
+      applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+      if (res.ok) {
+        cmsLastKeepAliveAt.value = manualNowText();
+        appendCmsLog("自动保活心跳成功（接口会话已刷新）");
+      } else {
+        appendCmsLog(`自动保活警告：${res.message}`);
+      }
+    } catch (e) {
+      appendCmsLog(`自动保活失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+}
+
+/** 计算下一次保活刷新的随机等待毫秒数（基准分钟数的 70% ~ 130%，防固定频率被风控）。 */
+function nextRandomKeepAliveDelayMs(): number {
+  const mins = Math.max(1, Math.min(30, Math.round(Number(cmsConfig.keepAliveMinutes) || 5)));
+  const factor = 0.7 + Math.random() * 0.6;
+  return Math.max(45_000, Math.round(mins * 60 * 1000 * factor));
+}
+
+function scheduleNextCmsKeepAlive() {
+  stopCmsKeepAliveTimer();
+  if (!cmsLoggedInReady.value || !cmsConfig.autoKeepAlive) return;
+  cmsKeepAliveTimer = setTimeout(async () => {
+    await runCmsAutoKeepAliveTick();
+    scheduleNextCmsKeepAlive();
+  }, nextRandomKeepAliveDelayMs());
+}
+
+function restartCmsKeepAliveTimer() {
+  scheduleNextCmsKeepAlive();
+}
+
+watch(
+  [cmsLoggedInReady, () => cmsConfig.autoKeepAlive, () => cmsConfig.keepAliveMinutes],
+  () => restartCmsKeepAliveTimer(),
+  { immediate: true },
+);
+
+async function refreshCmsSmsWebhookInfo() {
+  const info = await fetchCmsSmsWebhookStatus();
+  if (!info) return;
+  cmsSmsWebhookUrl.value = info.webhookUrl;
+  if (info.latest) {
+    const stamp = `${info.latest.receivedAt}|${info.latest.code}`;
+    if (stamp !== lastSeenSmsStamp) {
+      lastSeenSmsStamp = stamp;
+      cmsSmsInput.value = info.latest.code;
+      const tip = `收到手机转发短信验证码 ${info.latest.code}（${info.latest.filled ? "已自动填入登录页" : "未检测到登录页输入框"}）`;
+      cmsStatus.value = tip;
+      appendCmsLog(tip);
+    }
+  }
+}
+
+watch([showCmsBroker, leftPanelTab], ([open, tab]) => {
+  if (open && tab === "broker") {
+    void refreshCmsSmsWebhookInfo();
+    stopCmsSmsPollTimer();
+    cmsSmsPollTimer = setInterval(() => void refreshCmsSmsWebhookInfo(), 2500);
+  } else {
+    stopCmsSmsPollTimer();
+  }
+});
+
+async function handleFillCmsLoginForm(clickGetSms: boolean) {
+  cmsBusy.value = true;
+  try {
+    const res = await fillCmsLoginForm({
+      account: cmsConfig.fundAccount,
+      password: cmsLoginPassword.value,
+      phone: cmsConfig.loginPhone,
+      clickGetSms,
+    });
+    const parts: string[] = [];
+    if (res.filled.length) parts.push(`已自动填充：${res.filled.join(" / ")}`);
+    if (clickGetSms) parts.push(res.clickedSms ? "已点击“获取验证码”" : "未点击获取验证码（请确认按钮可用）");
+    cmsStatus.value = parts.length ? parts.join("；") : "未匹配到可见登录输入框，请先打开招商登录页";
+    appendCmsLog(cmsStatus.value);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "自动填充登录表单失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+async function handleFillCmsSmsCode() {
+  cmsBusy.value = true;
+  try {
+    const res = await fillCmsSmsCode(cmsSmsInput.value);
+    cmsSmsInput.value = res.code;
+    cmsStatus.value = res.filled
+      ? `已提取并自动填入短信验证码：${res.code}`
+      : `已提取短信验证码 ${res.code}，但未找到可见短信输入框`;
+    appendCmsLog(cmsStatus.value);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "填入短信验证码失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+let cmsLoginPollTimer: ReturnType<typeof setInterval> | null = null;
+let cmsLoginPollInFlight = false;
+
+function stopCmsLoginPollTimer() {
+  if (cmsLoginPollTimer) {
+    clearInterval(cmsLoginPollTimer);
+    cmsLoginPollTimer = null;
+  }
+}
+
+/** 打开招商登录页后，后台每 3 秒静默检测浏览器是否已写入 cms1 票据；一旦登录成功即自动读取 Cookie 并连接，无需再手动点击测试连接。 */
+function startCmsLoginPollTimer() {
+  stopCmsLoginPollTimer();
+  const startedAt = Date.now();
+  cmsLoginPollTimer = setInterval(async () => {
+    if (cmsConnected.value || Date.now() - startedAt > 3 * 60 * 1000) {
+      stopCmsLoginPollTimer();
+      return;
+    }
+    if (cmsLoginPollInFlight || cmsBusy.value) return;
+    cmsLoginPollInFlight = true;
+    try {
+      const snap = await extractCmsWindowCookie();
+      if (snap.hasCms1 && snap.cookie) {
+        cmsConfig.cookie = snap.cookie;
+        if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
+        if (!cmsConfig.enabled) cmsConfig.enabled = true;
+        stopCmsLoginPollTimer();
+        await autoConnectCmsWithSavedCookie("检测到浏览器已登录");
+      }
+    } catch {
+      /* 浏览器尚未登录完成或暂未就绪，继续轮询。 */
+    } finally {
+      cmsLoginPollInFlight = false;
+    }
+  }, 3000);
+}
+
+async function handleOpenCmsLogin() {
+  cmsBusy.value = true;
+  cmsStatus.value = "正在打开招商登录页并自动填充账号与手机号…";
+  try {
+    const res = await openCmsLoginWindow({
+      account: cmsConfig.fundAccount,
+      password: cmsLoginPassword.value,
+      phone: cmsConfig.loginPhone,
+    });
+    let captchaNote = "";
+    try {
+      const cap = await autoSolveCmsLoginCaptcha(cmsConfig);
+      cmsCaptchaAnswer.value = cap.answer;
+      captchaNote = cap.filled
+        ? `；已自动识别并填入图形验证码：${cap.answer}`
+        : `；图形验证码识别结果：${cap.answer}`;
+    } catch {
+      /* 若当前已在交易页或验证码未加载完，跳过自动识别。 */
+    }
+    cmsStatus.value = `${res.message}${captchaNote}（登录成功后将自动检测并连接）`;
+    appendCmsLog(cmsStatus.value);
+    startCmsLoginPollTimer();
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "打开登录页失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+async function handleReadCmsCookie() {
+  cmsBusy.value = true;
+  try {
+    const snap = await extractCmsWindowCookie();
+    cmsConfig.cookie = snap.cookie;
+    if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
+    if (snap.hasCms1) {
+      if (!cmsConfig.enabled) cmsConfig.enabled = true;
+      stopCmsLoginPollTimer();
+      cmsBusy.value = false;
+      await autoConnectCmsWithSavedCookie("读取登录 Cookie");
+      return;
+    }
+    cmsStatus.value = `已读取 Cookie（${snap.cookieNames.length}项），未检测到完整 cms1/sso 票据，请先在独立浏览器登录提交后再读取`;
+    appendCmsLog(cmsStatus.value);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "读取 Cookie 失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+async function handleKeepAliveCmsCookie() {
+  cmsBusy.value = true;
+  cmsStatus.value = "正在刷新登录窗口并保活 Cookie…";
+  try {
+    const snap = await keepAliveCmsLoginWindow();
+    cmsConfig.cookie = snap.cookie;
+    if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
+    cmsStatus.value = `已模拟切换交易页标签并刷新全量 Cookie（${snap.cookieNames.length}项）`;
+    appendCmsLog(cmsStatus.value);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "刷新保活失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+async function handleAutoSolveCmsCaptcha() {
+  cmsBusy.value = true;
+  cmsStatus.value = "正在自动截取登录页图形验证码并 OCR 识别…";
+  try {
+    const res = await autoSolveCmsLoginCaptcha(cmsConfig);
+    cmsCaptchaAnswer.value = res.answer;
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(res.answer).catch(() => {});
+    }
+    cmsStatus.value = `验证码识别结果：${res.answer}（原始：${res.rawText}，${res.filled ? "已自动填入登录页" : "已复制到剪贴板"}）`;
+    appendCmsLog(cmsStatus.value);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "自动识别验证码失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+async function runCmsCaptchaOcrFromBase64(imageBase64: string) {
+  cmsBusy.value = true;
+  cmsStatus.value = "正在通过百度 OCR 识别图形验证码…";
+  try {
+    const res = await recognizeCmsCaptcha(cmsConfig, imageBase64);
+    cmsCaptchaAnswer.value = res.answer;
+    await fillCmsLoginCaptcha(res.answer).catch(() => {});
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(res.answer).catch(() => {});
+    }
+    cmsStatus.value = `验证码识别结果：${res.answer}（原始：${res.rawText}，已复制并尝试填入登录窗口）`;
+    appendCmsLog(cmsStatus.value);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "图形验证码识别失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+function handlePasteCmsCaptcha(event: ClipboardEvent) {
+  const items = event.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (!file) continue;
+      event.preventDefault();
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          void runCmsCaptchaOcrFromBase64(reader.result);
+        }
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+  }
+}
+
+async function handleTestCmsConnection() {
+  cmsBusy.value = true;
+  cmsStatus.value = "正在查询招商证券资金与持仓…";
+  try {
+    const res = await cmsQueryCapitalAndHolding({ ...cmsConfig });
+    applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+    if (res.ok) {
+      cmsConnected.value = true;
+      if (res.fundAccount && !cmsConfig.fundAccount.trim()) cmsConfig.fundAccount = res.fundAccount;
+      if (res.shGdzh && !cmsConfig.shGdzh.trim()) cmsConfig.shGdzh = res.shGdzh;
+      if (res.szGdzh && !cmsConfig.szGdzh.trim()) cmsConfig.szGdzh = res.szGdzh;
+      saveCmsBrokerConfig({ ...cmsConfig });
+      cmsLastKeepAliveAt.value = manualNowText();
+    } else {
+      cmsConnected.value = false;
+    }
+    cmsStatus.value = res.message;
+    appendCmsLog(res.message);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "查询资金与持仓失败";
+    appendCmsLog(cmsStatus.value);
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+async function handleQueryCmsDeals() {
+  cmsBusy.value = true;
+  cmsStatus.value = "正在查询今日成交…";
+  try {
+    const res = await cmsQueryTodayDeals({ ...cmsConfig });
+    applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+    cmsStatus.value = res.message;
+    appendCmsLog(res.message);
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "查询今日成交失败";
+    appendCmsLog(cmsStatus.value);
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+function toggleCmsAutoTrade(event: Event) {
+  const checked = (event.target as HTMLInputElement).checked;
+  if (checked) {
+    const ok = window.confirm(
+      "开启“自动实盘下单”后，实时模式触发新开仓/平仓信号时将直接向招商证券提交真实委托！\n请确认已测试连接、核对股东账号及交易股数，是否开启？",
+    );
+    if (!ok) {
+      (event.target as HTMLInputElement).checked = false;
+      cmsConfig.autoTrade = false;
+      return;
+    }
+  }
+  cmsConfig.autoTrade = checked;
+}
+
+async function executeCmsOrder(
+  side: "buy" | "sell",
+  price: string,
+  quantity: string,
+  sourceLabel: string,
+  dedupKey?: string,
+) {
+  if (dedupKey) {
+    if (sentCmsOrderKeys.has(dedupKey)) return;
+    sentCmsOrderKeys.add(dedupKey);
+  }
+  cmsBusy.value = true;
+  try {
+    const res = await cmsPlaceOrder(
+      { ...cmsConfig },
+      { side, securityId: settings.securityId, price, quantity },
+    );
+    applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+    cmsStatus.value = `${sourceLabel}：${res.message}`;
+    appendCmsLog(cmsStatus.value);
+    if (!res.ok && cmsConfig.autoTrade && dedupKey) {
+      cmsConfig.autoTrade = false;
+      appendCmsLog("实盘自动下单异常，已自动关闭“自动实盘下单”开关（安全熔断）");
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    cmsStatus.value = `${sourceLabel}失败：${msg}`;
+    appendCmsLog(cmsStatus.value);
+    if (cmsConfig.autoTrade && dedupKey) {
+      cmsConfig.autoTrade = false;
+      appendCmsLog("实盘自动下单异常，已自动关闭“自动实盘下单”开关（安全熔断）");
+    }
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+async function handleManualCmsOrder(side: "buy" | "sell") {
+  const quote = props.quotes[settings.securityId];
+  const price = quote?.latest || liveLatestBar.value?.close || "";
+  const qty = settings.quantity;
+  if (!price) {
+    cmsStatus.value = "当前暂无最新行情价，无法发起手动实盘委托";
+    return;
+  }
+  const sideText = side === "buy" ? "买入" : "卖出";
+  const ok = window.confirm(
+    `确认向招商证券提交【真实${sideText}委托】？\n标的：${selected.value?.name || settings.securityId}（${settings.securityId}）\n价格：${price}\n数量：${qty} 股`,
+  );
+  if (!ok) return;
+  await executeCmsOrder(side, price, qty, `手动${sideText}`);
+}
+
+async function triggerCmsAutoOpen(pos: NonNullable<AutoTResult["openPosition"]>) {
+  const key = `cms-open|${settings.securityId}|${period.value}|${pos.openTime}|${pos.openPrice}|${pos.type}`;
+  if (restoringLive) {
+    sentCmsOrderKeys.add(key);
+    return;
+  }
+  if (mode.value !== "live" || !running.value || !cmsConfig.enabled || !cmsConfig.autoTrade) return;
+  const side: "buy" | "sell" = pos.type === "forward" ? "buy" : "sell";
+  await executeCmsOrder(side, pos.openPrice, pos.quantity, "自动开仓", key);
+}
+
+async function triggerCmsAutoClose(cycle: AutoTResult["cycles"][number]) {
+  const key = `cms-close|${settings.securityId}|${period.value}|${cycle.closeTime}|${cycle.closePrice}|${cycle.type}`;
+  if (restoringLive) {
+    sentCmsOrderKeys.add(key);
+    return;
+  }
+  if (mode.value !== "live" || !running.value || !cmsConfig.enabled || !cmsConfig.autoTrade) return;
+  const side: "buy" | "sell" = cycle.type === "forward" ? "sell" : "buy";
+  await executeCmsOrder(side, cycle.closePrice, cycle.quantity, "自动平仓", key);
+}
 
 async function notifyLiveOpenByEmail(pos: NonNullable<AutoTResult["openPosition"]>) {
   const key = openTradeEmailKey(
@@ -1277,7 +1821,19 @@ const liveResult = ref<AutoTResult | null>(null);
 watch(
   () => liveResult.value?.openPosition,
   (pos) => {
-    if (pos) void notifyLiveOpenByEmail(pos);
+    if (pos) {
+      void notifyLiveOpenByEmail(pos);
+      void triggerCmsAutoOpen(pos);
+    }
+  },
+);
+watch(
+  () => liveResult.value?.cycles.length ?? 0,
+  (len, prevLen) => {
+    if (len > (prevLen ?? 0)) {
+      const latest = liveResult.value?.cycles[len - 1];
+      if (latest) void triggerCmsAutoClose(latest);
+    }
   },
 );
 let liveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1694,6 +2250,7 @@ function resetLive() {
 }
 
 onMounted(() => {
+  if (cmsConfig.enabled) void autoConnectCmsWithSavedCookie("启动自动连接");
   if (
     securities.value.length &&
     !securities.value.some((s) => s.id === settings.securityId)
@@ -1707,6 +2264,8 @@ onBeforeUnmount(() => {
   stopLiveTimer();
   stopLiveKlineTimer();
   stopLiveKlineTick();
+  stopCmsKeepAliveTimer();
+  stopCmsSmsPollTimer();
   liveKlineSeq += 1;
 });
 
@@ -2582,6 +3141,28 @@ const stepChart = computed(() => {
 
     <div ref="gridEl" class="lab-grid" :style="{ '--lab-left-width': leftWidth + 'px' }">
       <aside class="lab-panel lab-config">
+        <div class="lab-panel-tabs" role="tablist" aria-label="左侧配置分区">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="leftPanelTab === 'strategy'"
+            :class="{ active: leftPanelTab === 'strategy' }"
+            @click="leftPanelTab = 'strategy'"
+          >
+            策略参数
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="leftPanelTab === 'broker'"
+            :class="{ active: leftPanelTab === 'broker' }"
+            @click="leftPanelTab = 'broker'"
+          >
+            券商账户
+          </button>
+        </div>
+
+        <template v-if="leftPanelTab === 'strategy'">
         <div class="section-heading">
           <h3>策略参数</h3>
           <div class="lab-quick">
@@ -3146,53 +3727,6 @@ const stepChart = computed(() => {
           </p>
         </div>
 
-        <button
-          class="lab-collapse-toggle"
-          :aria-expanded="showEmailSettings"
-          @click="showEmailSettings = !showEmailSettings"
-        >
-          <span class="lab-collapse-arrow">{{ showEmailSettings ? "▾" : "▸" }}</span>
-          <span>开仓邮件通知</span>
-          <span class="lab-collapse-tag">{{ emailConfig.enabled ? "已开启" : "未开启" }}</span>
-        </button>
-        <div v-show="showEmailSettings" class="lab-source-params">
-          <label class="lab-check">
-            <input v-model="emailConfig.enabled" type="checkbox" />
-            <span>实时模式开仓时自动发送邮件（含开仓价、止盈价、止损价）</span>
-          </label>
-          <label class="lab-field">
-            <span>发件邮箱</span>
-            <input v-model="emailConfig.from" placeholder="例如 yourname@163.com" />
-          </label>
-          <label class="lab-field">
-            <span>收件邮箱（留空同发件邮箱）</span>
-            <input v-model="emailConfig.to" placeholder="例如 yourname@163.com" />
-          </label>
-          <label class="lab-field">
-            <span>邮箱授权码</span>
-            <input v-model="emailConfig.authCode" type="password" placeholder="粘贴 163 邮箱 SMTP 授权码" />
-          </label>
-          <div class="lab-two">
-            <label class="lab-field">
-              <span>SMTP 服务器</span>
-              <input v-model="emailConfig.smtpHost" placeholder="smtp.163.com" />
-            </label>
-            <label class="lab-field">
-              <span>端口</span>
-              <input v-model.number="emailConfig.smtpPort" inputmode="numeric" />
-            </label>
-          </div>
-          <button
-            type="button"
-            class="wide"
-            :disabled="emailSending"
-            @click="sendTestTradeEmail"
-          >
-            {{ emailSending ? "发送中…" : "发送测试邮件" }}
-          </button>
-          <p v-if="emailStatus" class="lab-hint">{{ emailStatus }}</p>
-        </div>
-
         <template v-if="mode === 'backtest'">
           <button class="primary wide" :disabled="backtesting" @click="runBacktest">
             {{ backtesting && !tuning ? "回测中…" : "运行回测" }}
@@ -3239,6 +3773,267 @@ const stepChart = computed(() => {
         <p class="lab-hint">
           底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。下方仓位、方向、触发规则、时间段、平仓规则、阈值、次数等策略参数按「证券代码 + K线周期」分别保存并自动载入，切换证券或周期不会互相覆盖；新证券无存档时载入默认参数。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
         </p>
+        </template>
+
+        <template v-else>
+          <button
+            class="lab-collapse-toggle"
+            :aria-expanded="showCmsBroker"
+            @click="showCmsBroker = !showCmsBroker"
+          >
+            <span class="lab-collapse-arrow">{{ showCmsBroker ? "▾" : "▸" }}</span>
+            <span>招商证券实盘连接</span>
+            <span class="lab-collapse-tag">
+              {{
+                !cmsConfig.enabled
+                  ? "未启用"
+                  : cmsConfig.autoTrade
+                    ? "自动实盘"
+                    : cmsConnected
+                      ? "已连接"
+                      : "待连接"
+              }}
+            </span>
+          </button>
+          <div v-show="showCmsBroker" class="lab-source-params">
+            <label class="lab-check">
+              <input v-model="cmsConfig.enabled" type="checkbox" />
+              <span>
+                启用招商证券网页 Cookie 实盘接口
+                <span
+                  :style="{
+                    marginLeft: '6px',
+                    padding: '1px 6px',
+                    borderRadius: '999px',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    background: cmsConfig.autoTrade ? '#e6f6ee' : '#eef2f7',
+                    color: cmsConfig.autoTrade ? '#0d8a55' : '#5c6b7a',
+                  }"
+                >
+                  {{ cmsConfig.autoTrade ? "自动下单：开" : "自动下单：关" }}
+                </span>
+              </span>
+            </label>
+            <div class="lab-two">
+              <button type="button" :disabled="cmsBusy" @click="handleOpenCmsLogin">
+                打开招商登录页
+              </button>
+              <button type="button" :disabled="cmsBusy" @click="handleReadCmsCookie">
+                读取登录 Cookie
+              </button>
+            </div>
+            <div class="lab-two">
+              <button type="button" :disabled="cmsBusy" @click="handleKeepAliveCmsCookie">
+                保活刷新 Cookie
+              </button>
+              <button type="button" :disabled="cmsBusy" @click="handleTestCmsConnection">
+                {{ cmsBusy ? "请求中…" : "测试连接/查持仓" }}
+              </button>
+            </div>
+            <label class="lab-field">
+              <span>
+                招商 Cookie（{{
+                  cmsCookieInfo.hasCms1 && cmsCookieInfo.hasSso
+                    ? `票据齐全：${cmsCookieInfo.cookieNames.length}项`
+                    : cmsCookieInfo.hasCms1 || cmsCookieInfo.hasSso
+                      ? `部分票据：${cmsCookieInfo.cookieNames.length}项`
+                      : "未检测到 cms1/sso 票据"
+                }}）
+              </span>
+              <input
+                v-model="cmsConfig.cookie"
+                type="password"
+                placeholder="点击上方“打开招商登录页”登录后点“读取登录 Cookie”自动获取"
+              />
+            </label>
+            <label class="lab-field">
+              <span>资金账号 / 牛卡号（登录自动填 &amp; 查成交用）</span>
+              <input v-model="cmsConfig.fundAccount" placeholder="例如 00xxxxxxxx" />
+            </label>
+            <div class="lab-two">
+              <label class="lab-field">
+                <span>登录手机号（打开登录页自动填）</span>
+                <input v-model="cmsConfig.loginPhone" placeholder="11位手机号" maxlength="11" />
+              </label>
+              <label class="lab-field">
+                <span>交易密码（仅内存不落盘）</span>
+                <input v-model="cmsLoginPassword" type="password" placeholder="选填，打开登录页自动填" />
+              </label>
+            </div>
+            <div class="lab-two">
+              <button type="button" :disabled="cmsBusy" @click="handleFillCmsLoginForm(true)">
+                触发获取短信验证码
+              </button>
+              <button type="button" :disabled="cmsBusy" @click="handleAutoSolveCmsCaptcha">
+                免Key自动识别图形验证码
+              </button>
+            </div>
+            <div class="lab-two">
+              <label class="lab-field">
+                <span>短信验证码 / 整条短信</span>
+                <input v-model="cmsSmsInput" placeholder="粘贴招商短信或6位码" />
+              </label>
+              <label class="lab-field">
+                <span>自动回填到登录页</span>
+                <button type="button" :disabled="cmsBusy" @click="handleFillCmsSmsCode">
+                  填入短信验证码
+                </button>
+              </label>
+            </div>
+            <p v-if="cmsSmsWebhookUrl" class="lab-hint">
+              手机短信自动推送 Webhook：<code>{{ cmsSmsWebhookUrl }}</code>（手机端用 SmsForwarder / iOS 快捷指令 POST 招商短信到此地址，收到后将自动提取并填入登录页短信框）
+            </p>
+            <div class="lab-two">
+              <label class="lab-check">
+                <input v-model="cmsConfig.autoKeepAlive" type="checkbox" />
+                <span>登录后自动保活刷新 Cookie</span>
+              </label>
+              <label class="lab-field">
+                <span>基准间隔（分钟，±30%随机）</span>
+                <input v-model.number="cmsConfig.keepAliveMinutes" type="number" min="1" max="30" />
+              </label>
+            </div>
+            <p v-if="cmsLastKeepAliveAt" class="lab-hint">
+              上次自动刷新/保活时间：{{ cmsLastKeepAliveAt }}（交易/查询返回包中的 Set-Cookie 会自动合并并立即落盘）
+            </p>
+            <div class="lab-two">
+              <label class="lab-field">
+                <span>上海股东账号</span>
+                <input v-model="cmsConfig.shGdzh" placeholder="A 开头股东号" />
+              </label>
+              <label class="lab-field">
+                <span>深圳股东账号</span>
+                <input v-model="cmsConfig.szGdzh" placeholder="0 开头股东号" />
+              </label>
+            </div>
+            <label class="lab-field">
+              <span>自定义 User-Agent（留空自动使用当前浏览器 UA）</span>
+              <input
+                v-model="cmsConfig.userAgent"
+                placeholder="若从其他浏览器复制 Cookie，请填同一浏览器 UA"
+              />
+            </label>
+            <label class="lab-check">
+              <input v-model="cmsConfig.simulateBeforeOrder" type="checkbox" />
+              <span>下单前拟人前置校验（防反爬，依次请求 getuserinfo/输入代码/查最大可买）</span>
+            </label>
+            <details class="lab-hint" style="margin: 4px 0;">
+              <summary style="cursor: pointer;">百度 OCR 备选配置（留空默认使用免费免 Key 本地离线 OCR）</summary>
+              <div class="lab-two" style="margin-top: 6px;">
+                <label class="lab-field">
+                  <span>百度 OCR API Key</span>
+                  <input v-model="cmsConfig.baiduOcrApiKey" placeholder="可留空" />
+                </label>
+                <label class="lab-field">
+                  <span>百度 OCR Secret Key</span>
+                  <input v-model="cmsConfig.baiduOcrSecretKey" type="password" placeholder="可留空" />
+                </label>
+              </div>
+            </details>
+            <label class="lab-field">
+              <span>图形验证码识别结果（也可在此框 Ctrl+V 粘贴截图免 Key 识别）</span>
+              <input
+                :value="cmsCaptchaAnswer"
+                readonly
+                placeholder="打开登录页自动识别，或截图后在此 Ctrl+V"
+                @paste="handlePasteCmsCaptcha"
+              />
+            </label>
+            <button type="button" class="wide" :disabled="cmsBusy" @click="handleQueryCmsDeals">
+              查今日成交
+            </button>
+            <p class="lab-hint">
+              已升级至招商 2026 新版接口（t.cmschina.com）：若登录完后浏览器页仍提示“票据获取异常”，无须反复重登——此时票据实际已写入浏览器，直接回到本工具点击“读取登录 Cookie”再点“测试连接/查持仓”即可自动镜像票据并拉回资金、持仓及沪深股东账号！
+            </p>
+            <label class="lab-check">
+              <input
+                :checked="cmsConfig.autoTrade"
+                type="checkbox"
+                :disabled="!cmsConfig.enabled"
+                @change="toggleCmsAutoTrade"
+              />
+              <span>实时信号自动实盘下单（慎用，异常自动熔断）</span>
+            </label>
+            <div class="lab-two">
+              <label class="lab-check">
+                <input v-model="cmsConfig.buyEnabled" type="checkbox" />
+                <span>允许实盘买入</span>
+              </label>
+              <label class="lab-check">
+                <input v-model="cmsConfig.sellEnabled" type="checkbox" />
+                <span>允许实盘卖出</span>
+              </label>
+            </div>
+            <div class="lab-two">
+              <button
+                type="button"
+                :disabled="cmsBusy || !cmsConfig.enabled || !cmsConfig.buyEnabled"
+                @click="handleManualCmsOrder('buy')"
+              >
+                现价实盘买入
+              </button>
+              <button
+                type="button"
+                :disabled="cmsBusy || !cmsConfig.enabled || !cmsConfig.sellEnabled"
+                @click="handleManualCmsOrder('sell')"
+              >
+                现价实盘卖出
+              </button>
+            </div>
+            <p v-if="cmsStatus" class="lab-hint">{{ cmsStatus }}</p>
+            <ul v-if="cmsLogs.length" class="lab-hint" style="margin: 4px 0 0; padding-left: 16px;">
+              <li v-for="(log, idx) in cmsLogs.slice(0, 5)" :key="idx">{{ log }}</li>
+            </ul>
+          </div>
+
+          <button
+            class="lab-collapse-toggle"
+            :aria-expanded="showEmailSettings"
+            @click="showEmailSettings = !showEmailSettings"
+          >
+            <span class="lab-collapse-arrow">{{ showEmailSettings ? "▾" : "▸" }}</span>
+            <span>开仓邮件通知</span>
+            <span class="lab-collapse-tag">{{ emailConfig.enabled ? "已开启" : "未开启" }}</span>
+          </button>
+          <div v-show="showEmailSettings" class="lab-source-params">
+            <label class="lab-check">
+              <input v-model="emailConfig.enabled" type="checkbox" />
+              <span>实时模式开仓时自动发送邮件（含开仓价、止盈价、止损价）</span>
+            </label>
+            <label class="lab-field">
+              <span>发件邮箱</span>
+              <input v-model="emailConfig.from" placeholder="例如 yourname@163.com" />
+            </label>
+            <label class="lab-field">
+              <span>收件邮箱（留空同发件邮箱）</span>
+              <input v-model="emailConfig.to" placeholder="例如 yourname@163.com" />
+            </label>
+            <label class="lab-field">
+              <span>邮箱授权码</span>
+              <input v-model="emailConfig.authCode" type="password" placeholder="粘贴 163 邮箱 SMTP 授权码" />
+            </label>
+            <div class="lab-two">
+              <label class="lab-field">
+                <span>SMTP 服务器</span>
+                <input v-model="emailConfig.smtpHost" placeholder="smtp.163.com" />
+              </label>
+              <label class="lab-field">
+                <span>端口</span>
+                <input v-model.number="emailConfig.smtpPort" inputmode="numeric" />
+              </label>
+            </div>
+            <button
+              type="button"
+              class="wide"
+              :disabled="emailSending"
+              @click="sendTestTradeEmail"
+            >
+              {{ emailSending ? "发送中…" : "发送测试邮件" }}
+            </button>
+            <p v-if="emailStatus" class="lab-hint">{{ emailStatus }}</p>
+          </div>
+        </template>
       </aside>
 
       <div

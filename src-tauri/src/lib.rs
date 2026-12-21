@@ -1,4 +1,5 @@
 mod ai;
+mod broker_cms;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 #[cfg(target_os = "macos")]
@@ -316,6 +317,13 @@ pub fn run() {
             storage::export_account,
             storage::save_strategy_params,
             mail::send_trade_email,
+            broker_cms::cms_open_login_window,
+            broker_cms::cms_extract_window_cookies,
+            broker_cms::cms_keepalive_login_window,
+            broker_cms::cms_sync_window_cookies,
+            broker_cms::cms_fill_login_captcha,
+            broker_cms::cms_ocr_baidu,
+            broker_cms::cms_request,
             storage::read_backup,
             storage::list_recovery,
             storage::read_recovery,
