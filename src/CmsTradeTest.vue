@@ -329,6 +329,11 @@ function inferScdmFromRow(row: Record<string, unknown>): string {
   return /^(0|2|3|15|16|18)/.test(code) ? "2" : "1";
 }
 
+function isUnreportedEntrust(row: Record<string, unknown>): boolean {
+  const status = String(row.entrustStatusName ?? row.wtzt ?? "").trim();
+  return status.includes("未报");
+}
+
 function selectTab(tab: "holdings" | "cancelable" | "entrusts" | "deals" | "logs") {
   activeTab.value = tab;
   if (busy.value) return;
@@ -449,10 +454,10 @@ onBeforeUnmount(() => {
       :active="Boolean(active && pageTab === 'login')"
     />
 
-    <div v-show="pageTab === 'trade'">
+    <div v-show="pageTab === 'trade'" class="cms-trade-wrap">
     <p class="cms-test-status">{{ statusText }}</p>
 
-    <div class="cms-card">
+    <div class="cms-card cms-order-card">
       <h3>买入 / 卖出委托测试</h3>
       <div class="cms-form-row">
         <label>
@@ -647,6 +652,7 @@ onBeforeUnmount(() => {
               <td>{{ row.entrustStatusName ?? row.wtzt ?? "—" }}</td>
               <td>
                 <button
+                  v-if="isUnreportedEntrust(row)"
                   type="button"
                   class="btn-cancel-sm"
                   :disabled="busy || !(row.entrustNo ?? row.hth)"
@@ -659,6 +665,7 @@ onBeforeUnmount(() => {
                 >
                   撤单
                 </button>
+                <span v-else>—</span>
               </td>
             </tr>
           </tbody>
@@ -712,7 +719,26 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 12px 0 24px;
+  width: 100%;
+  max-width: 1080px;
+  padding: 12px 0 28px;
+}
+.cms-trade-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: flex-start;
+}
+.cms-order-card {
+  width: 100%;
+  max-width: 700px;
+  box-sizing: border-box;
+}
+.cms-tabs-card {
+  width: fit-content;
+  min-width: min(100%, 700px);
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .cms-test-head {
   display: flex;
@@ -765,9 +791,14 @@ onBeforeUnmount(() => {
 }
 .cms-form-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 320px));
+  gap: 10px 16px;
   margin-bottom: 10px;
+}
+@media (max-width: 720px) {
+  .cms-form-row {
+    grid-template-columns: 1fr;
+  }
 }
 .cms-form-row label {
   display: flex;
@@ -797,8 +828,9 @@ onBeforeUnmount(() => {
   margin-top: 10px;
 }
 .btn-buy {
-  flex: 1;
-  padding: 8px 12px;
+  flex: 0 1 160px;
+  min-width: 130px;
+  padding: 8px 16px;
   border: none;
   border-radius: 6px;
   background: #d9383a;
@@ -807,8 +839,9 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .btn-sell {
-  flex: 1;
-  padding: 8px 12px;
+  flex: 0 1 160px;
+  min-width: 130px;
+  padding: 8px 16px;
   border: none;
   border-radius: 6px;
   background: #1f6feb;

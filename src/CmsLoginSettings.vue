@@ -821,16 +821,24 @@ onBeforeUnmount(() => {
 <style scoped>
 .cms-login-grid {
   display: grid;
-  gap: 14px;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 920px) {
+  .cms-login-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .cms-card {
-  padding: 14px 16px;
+  padding: 16px 18px;
   border: 1px solid var(--line, #e2e6ef);
   border-radius: 10px;
   background: var(--surface, #fff);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+  min-width: 0;
 }
 .cms-card h3 {
   margin: 0;
@@ -893,8 +901,13 @@ onBeforeUnmount(() => {
 }
 .cms-form-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+@media (max-width: 640px) {
+  .cms-form-row {
+    grid-template-columns: 1fr;
+  }
 }
 .cms-form-row label,
 .cms-field {
@@ -903,13 +916,17 @@ onBeforeUnmount(() => {
   gap: 4px;
   font-size: 12px;
   color: var(--muted, #5c6574);
+  min-width: 0;
 }
 .cms-form-row input,
 .cms-field input {
-  padding: 6px 8px;
+  width: 100%;
+  height: 32px;
+  padding: 5px 8px;
   border: 1px solid var(--line, #d5dbe5);
   border-radius: 6px;
   font-size: 13px;
+  box-sizing: border-box;
 }
 .cms-inline {
   display: flex;
@@ -918,6 +935,12 @@ onBeforeUnmount(() => {
 .cms-inline input {
   flex: 1;
   min-width: 0;
+}
+.cms-inline button {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 10px;
+  white-space: nowrap;
 }
 .cms-details {
   font-size: 12px;
