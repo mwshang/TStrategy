@@ -76,14 +76,18 @@ fn validate_cms_url(raw: &str) -> Result<Url, String> {
 }
 
 /// 登录页内截取验证码：结果经 location.href 跳转到虚拟域名回传（见 handle_captcha_bridge）。
+/// 严禁在页面尚未加载到招商域名或验证码图未就绪时改写 location.href，
+/// 否则在 WebView2 初始导航阶段会直接中止 t.cmschina.com 的加载导致窗口一片空白。
 const CAPTCHA_CAPTURE_SCRIPT: &str = r#"
 (() => {
+  if (document.readyState !== 'complete') return;
+  if (!/(?:^|\.)(cmschina\.com|newone\.com\.cn)$/i.test(location.hostname || '')) return;
+  const img = document.querySelector('img.vcode-img')
+    || document.querySelector('img[src*="vcode"], img[src*="captcha"], img[alt*="验证码"]');
+  if (!img || !img.complete || !img.naturalWidth) return;
   const send = (status, data) => {
     location.href = 'https://cms-bridge.invalid/?status=' + status + '&d=' + encodeURIComponent(data || '');
   };
-  const img = document.querySelector('img.vcode-img')
-    || document.querySelector('img[src*="vcode"], img[src*="captcha"], img[alt*="验证码"]');
-  if (!img || !img.complete || !img.naturalWidth) { send('notready', ''); return; }
   try {
     const canvas = document.createElement('canvas');
     canvas.width = img.naturalWidth;

@@ -469,14 +469,18 @@ export async function fillCmsLoginCaptcha(code: string): Promise<boolean> {
 
 /**
  * 桌面版：让登录窗口截取验证码图片（经导航拦截回传 data URL）。
- * 页面未渲染完成时（status=notready）自动重试；超时或跨域无法读取则抛出错误。
+ * 页面或验证码图片未就绪时脚本会静默返回（避免改写 location.href 中止页面加载），此处按间隔重试。
  */
 export async function captureCmsLoginCaptchaDesktop(
-  opts: { attempts?: number; timeoutMs?: number } = {},
+  opts: { attempts?: number; timeoutMs?: number; initialDelayMs?: number } = {},
 ): Promise<string> {
   const { listen } = await import("@tauri-apps/api/event");
-  const attempts = opts.attempts ?? 6;
-  const timeoutMs = opts.timeoutMs ?? 4000;
+  const attempts = opts.attempts ?? 8;
+  const timeoutMs = opts.timeoutMs ?? 1500;
+  const initialDelayMs = opts.initialDelayMs ?? 1500;
+  if (initialDelayMs > 0) {
+    await sleep(initialDelayMs);
+  }
   type CaptchaEvent = { status: string; dataUrl: string };
   for (let i = 0; i < attempts; i++) {
     const result = await new Promise<CaptchaEvent | null>((resolve) => {
@@ -500,7 +504,6 @@ export async function captureCmsLoginCaptchaDesktop(
     });
     if (result?.status === "ok" && result.dataUrl) return result.dataUrl;
     if (result?.status === "tainted") throw new Error("登录页验证码图片受跨域限制，无法读取，请手动粘贴验证码截图");
-    await sleep(1200);
   }
   throw new Error("未能读取登录页验证码图片，请确认登录页已显示验证码后重试");
 }
