@@ -10,6 +10,7 @@ import {
   detectOpGeometry,
   recognizeCaptchaRgba,
   resizeGrayLanczos,
+  resizeRgbaBilinear,
 } from "./captchaOnnxOcr";
 import { solveCaptchaMath } from "./cmsBroker";
 
@@ -86,5 +87,17 @@ describe("captchaOnnxOcr 与 Python 版结果一致", () => {
       expect(raw).toBe(sample.raw);
       expect(solveCaptchaMath(raw)).toBe(sample.answer);
     });
+
+    it(`${sample.file} 缩小到 100×40（桌面原生 1x）仍识别为 ${sample.raw}`, async () => {
+      const small = resizeRgbaBilinear(loadPng(sample.file), 100, 40);
+      const raw = await recognizeCaptchaRgba(model, small);
+      expect(raw).toBe(sample.raw);
+      expect(solveCaptchaMath(raw)).toBe(sample.answer);
+    });
   }
+
+  it("桌面小尺寸截图 cms_captcha_3plus9_small.png (80×21) 识别为 3 + 9，计算结果 12", async () => {
+    const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_3plus9_small.png"));
+    expect(solveCaptchaMath(raw)).toBe("12");
+  });
 });

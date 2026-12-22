@@ -39,6 +39,35 @@ const SLOT_PAD = 14;
 const TARGET_HEIGHT = 64;
 const DIGIT_CHARS = "0123456789";
 const OP_CHARS = "+-*/xX";
+const FULL_CHARS = "0123456789+-*/=?xX";
+
+/** 双线性 RGBA 缩放：桌面端原生验证码（如 100×40）放大到与 CDP 2x 截图（200×80）一致的尺度 */
+export function resizeRgbaBilinear(img: RgbaImage, dw: number, dh: number): RgbaImage {
+  const sw = img.width;
+  const sh = img.height;
+  const out = new Uint8ClampedArray(dw * dh * 4);
+  for (let y = 0; y < dh; y++) {
+    const sy = ((y + 0.5) * sh) / dh - 0.5;
+    const y0 = Math.max(0, Math.min(sh - 1, Math.floor(sy)));
+    const y1 = Math.max(0, Math.min(sh - 1, y0 + 1));
+    const fy = Math.max(0, Math.min(1, sy - y0));
+    for (let x = 0; x < dw; x++) {
+      const sx = ((x + 0.5) * sw) / dw - 0.5;
+      const x0 = Math.max(0, Math.min(sw - 1, Math.floor(sx)));
+      const x1 = Math.max(0, Math.min(sw - 1, x0 + 1));
+      const fx = Math.max(0, Math.min(1, sx - x0));
+      const dst = (y * dw + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        const v00 = img.data[(y0 * sw + x0) * 4 + c];
+        const v10 = img.data[(y0 * sw + x1) * 4 + c];
+        const v01 = img.data[(y1 * sw + x0) * 4 + c];
+        const v11 = img.data[(y1 * sw + x1) * 4 + c];
+        out[dst + c] = Math.round((v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy);
+      }
+    }
+  }
+  return { width: dw, height: dh, data: out };
+}
 
 /** 与 Python clean_neutral_slot 一致：截取 [x0,x1) × [0,y1) 区域并清洗 */
 export function cleanNeutralSlot(img: RgbaImage, x0: number, x1: number, y1: number): CleanedSlot {
@@ -217,12 +246,18 @@ export function ctcDecode(indices: number[], charset: string[], allowed: string)
   return out;
 }
 
-/** 对清洗后的单个字符槽做模型推理，返回受字符集限制的文本 */
-export async function classifySlot(model: CaptchaOcrModel, slot: CleanedSlot, allowed: string): Promise<string> {
-  if (slot.grayWidth <= 0 || slot.grayHeight <= 0) return "";
-  const targetWidth = Math.trunc(slot.grayWidth * (TARGET_HEIGHT / slot.grayHeight));
+/** 对任意灰度图做模型推理并按字符集限制进行 CTC 解码 */
+async function classifyGrayImage(
+  model: CaptchaOcrModel,
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  allowed: string,
+): Promise<string> {
+  if (width <= 0 || height <= 0) return "";
+  const targetWidth = Math.trunc(width * (TARGET_HEIGHT / height));
   if (targetWidth <= 0) return "";
-  const resized = resizeGrayLanczos(slot.gray, slot.grayWidth, slot.grayHeight, targetWidth, TARGET_HEIGHT);
+  const resized = resizeGrayLanczos(gray, width, height, targetWidth, TARGET_HEIGHT);
   const input = new Float32Array(resized.length);
   for (let i = 0; i < resized.length; i++) input[i] = resized[i] / 255;
   const inputName = model.session.inputNames[0];
@@ -252,30 +287,50 @@ export async function classifySlot(model: CaptchaOcrModel, slot: CleanedSlot, al
   return ctcDecode(indices, model.charset, allowed);
 }
 
+/** 对清洗后的单个字符槽做模型推理，返回受字符集限制的文本 */
+export async function classifySlot(model: CaptchaOcrModel, slot: CleanedSlot, allowed: string): Promise<string> {
+  return classifyGrayImage(model, slot.gray, slot.grayWidth, slot.grayHeight, allowed);
+}
+
 /**
  * 识别“数字 运算符 数字”形式的验证码，返回如 `2 + 2` 的原始文本（交给 solveCaptchaMath 计算）。
- * 与 Python recognize_image_base64 的切槽逻辑一致；非典型图片返回空字符串。
+ * - 桌面端原生图片往往只有 1x 尺寸（如 100×40），先等比放大到 >=200×48 再走三槽清洗切分；
+ * - 若切槽未命中，则回退整图识别（与 Python ddddocr_worker.py 的 ocr_full 一致）。
  */
 export async function recognizeCaptchaRgba(model: CaptchaOcrModel, img: RgbaImage): Promise<string> {
-  const W = img.width;
-  const H = img.height;
-  if (!(W >= 140 && H >= 45)) return "";
-  const y1 = Math.trunc(H * 0.68);
-  const left = cleanNeutralSlot(img, 0, Math.trunc(W * 0.21), y1);
-  const op = cleanNeutralSlot(img, Math.trunc(W * 0.22), Math.trunc(W * 0.41), y1);
-  const right = cleanNeutralSlot(img, Math.trunc(W * 0.42), Math.trunc(W * 0.61), y1);
-  if (left.ink < 25 || right.ink < 25) return "";
-
-  const leftNum = await classifySlot(model, left, DIGIT_CHARS);
-  const rightNum = await classifySlot(model, right, DIGIT_CHARS);
-  if (!leftNum || !rightNum) return "";
-
-  let operator: string | null = detectOpGeometry(op.grid, op.width, op.height);
-  if (!operator) {
-    const rawOp = (await classifySlot(model, op, OP_CHARS)).trim();
-    operator = rawOp ? rawOp.charAt(0) : "+";
+  if (img.width <= 0 || img.height <= 0) return "";
+  let work = img;
+  if (work.width < 140 || work.height < 45) {
+    const scale = Math.max(200 / work.width, 48 / work.height);
+    work = resizeRgbaBilinear(work, Math.round(work.width * scale), Math.round(work.height * scale));
   }
-  return `${leftNum} ${operator} ${rightNum}`;
+  const W = work.width;
+  const H = work.height;
+  // 标准招商验证码宽高比约 2.5，底部 32% 是留白/噪点；手工紧裁截图（宽高比 >3）则保留全高
+  const y1 = W / H > 3.0 ? H : Math.trunc(H * 0.68);
+  const left = cleanNeutralSlot(work, 0, Math.trunc(W * 0.21), y1);
+  const op = cleanNeutralSlot(work, Math.trunc(W * 0.22), Math.trunc(W * 0.41), y1);
+  const right = cleanNeutralSlot(work, Math.trunc(W * 0.42), Math.trunc(W * 0.61), y1);
+  if (left.ink >= 25 && right.ink >= 25) {
+    const leftNum = await classifySlot(model, left, DIGIT_CHARS);
+    const rightNum = await classifySlot(model, right, DIGIT_CHARS);
+    if (leftNum && rightNum) {
+      let operator: string | null = detectOpGeometry(op.grid, op.width, op.height);
+      if (!operator) {
+        const rawOp = (await classifySlot(model, op, OP_CHARS)).trim();
+        operator = rawOp ? rawOp.charAt(0) : "+";
+      }
+      return `${leftNum} ${operator} ${rightNum}`;
+    }
+  }
+
+  // 回退：整图灰度识别（对齐 Python ocr_full.classification）
+  const fullGray = new Uint8Array(img.width * img.height);
+  for (let i = 0; i < fullGray.length; i++) {
+    const p = i * 4;
+    fullGray[i] = Math.round(0.299 * img.data[p] + 0.587 * img.data[p + 1] + 0.114 * img.data[p + 2]);
+  }
+  return (await classifyGrayImage(model, fullGray, img.width, img.height, FULL_CHARS)).trim();
 }
 
 let modelPromise: Promise<CaptchaOcrModel> | null = null;
