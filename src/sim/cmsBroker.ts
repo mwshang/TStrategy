@@ -8,6 +8,7 @@ export interface CmsBrokerConfig {
   simulateBeforeOrder: boolean;
   autoKeepAlive: boolean;
   keepAliveMinutes: number;
+  autoDailyLogin: boolean;
   fundAccount: string;
   loginPhone: string;
   shGdzh: string;
@@ -163,6 +164,7 @@ export function defaultCmsBrokerConfig(): CmsBrokerConfig {
     simulateBeforeOrder: true,
     autoKeepAlive: true,
     keepAliveMinutes: 5,
+    autoDailyLogin: false,
     fundAccount: "",
     loginPhone: "",
     shGdzh: "",
@@ -190,6 +192,7 @@ export function loadCmsBrokerConfig(): CmsBrokerConfig {
       autoKeepAlive: parsed.autoKeepAlive !== false,
       keepAliveMinutes:
         Number.isFinite(minutes) && minutes >= 1 && minutes <= 30 ? Math.round(minutes) : 5,
+      autoDailyLogin: Boolean(parsed.autoDailyLogin),
       fundAccount: typeof parsed.fundAccount === "string" ? parsed.fundAccount.trim() : "",
       loginPhone: typeof parsed.loginPhone === "string" ? parsed.loginPhone.trim() : "",
       shGdzh: typeof parsed.shGdzh === "string" ? parsed.shGdzh.trim() : "",

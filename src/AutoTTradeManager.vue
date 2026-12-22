@@ -23,16 +23,39 @@ const props = defineProps<{
   defaultQuantity: string;
   /** 与 T策略页「历史回测 / 实时模式」一致，用于区分手动单归属。 */
   originMode: ManualTradeOrigin;
+  /** 面板是否展开：每次点开展开时自动将开仓价填入当前最新价。 */
+  visible?: boolean;
 }>();
 
 const holdDays = ref(loadManualHoldDays());
 const status = ref("");
 const form = reactive({ direction: "forward" as ManualDirection, price: "", quantity: "", note: "" });
+const priceEditedManually = ref(false);
+
+watch(
+  () => props.visible,
+  (open) => {
+    if (open) {
+      priceEditedManually.value = false;
+      if (props.price) form.price = props.price;
+    }
+  },
+);
+
+watch(
+  () => props.securityId,
+  () => {
+    priceEditedManually.value = false;
+    form.price = props.price || "";
+  },
+);
 
 watch(
   () => props.price,
   (price) => {
-    if (price && !form.price) form.price = price;
+    if (price && !priceEditedManually.value) {
+      form.price = price;
+    }
   },
   { immediate: true },
 );
@@ -105,7 +128,12 @@ const isDue = (trade: ManualTrade) => manualDaysHeld(trade) >= holdDays.value;
         </label>
         <label class="lab-field lab-field-inline">
           <span>开仓价</span>
-          <input v-model="form.price" inputmode="decimal" placeholder="现价" />
+          <input
+            v-model="form.price"
+            inputmode="decimal"
+            placeholder="现价"
+            @input="priceEditedManually = Boolean(form.price.trim())"
+          />
         </label>
       </div>
       <div class="tm-form-row">

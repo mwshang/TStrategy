@@ -75,9 +75,11 @@ import {
 } from "./sim/tradeEmail";
 import {
   autoSolveCmsLoginCaptcha,
+  cmsCancelOrder,
   cmsPlaceOrder,
   cmsQueryCapitalAndHolding,
   cmsQueryTodayDeals,
+  cmsQueryTodayEntrusts,
   extractCmsWindowCookie,
   fetchCmsSmsWebhookStatus,
   fillCmsLoginCaptcha,
@@ -164,6 +166,10 @@ const showCmsBroker = ref(true);
 const cmsConfig = reactive<CmsBrokerConfig>(loadCmsBrokerConfig());
 const cmsBusy = ref(false);
 const cmsConnected = ref(false);
+const manualTradeUseBroker = ref(false);
+watch(cmsConnected, (connected) => {
+  manualTradeUseBroker.value = connected;
+});
 const cmsStatus = ref("");
 const cmsLogs = ref<string[]>([]);
 const cmsCaptchaAnswer = ref("");
@@ -316,6 +322,91 @@ function scheduleNextCmsKeepAlive() {
     scheduleNextCmsKeepAlive();
   }, nextRandomKeepAliveDelayMs());
 }
+
+const CMS_DAILY_LOGIN_DATE_KEY = "t-calculator:cms-daily-login-date";
+let cmsDailyLoginTimer: ReturnType<typeof setInterval> | null = null;
+let cmsDailyLoginInFlight = false;
+
+function stopCmsDailyLoginTimer() {
+  if (cmsDailyLoginTimer) {
+    clearInterval(cmsDailyLoginTimer);
+    cmsDailyLoginTimer = null;
+  }
+}
+
+function beijingDateParts(now = new Date()) {
+  const bj = new Date(now.getTime() + (now.getTimezoneOffset() + 480) * 60_000);
+  const y = bj.getFullYear();
+  const m = String(bj.getMonth() + 1).padStart(2, "0");
+  const d = String(bj.getDate()).padStart(2, "0");
+  return {
+    dateKey: `${y}-${m}-${d}`,
+    weekday: bj.getDay(), // 1..5 为周一至周五
+    hour: bj.getHours(),
+    minute: bj.getMinutes(),
+  };
+}
+
+/** 交易日 09:00 自动执行：打开登录页自动填账号/手机号 -> 免Key识别图形验证码 -> 点击发送手机短信验证码 -> 轮询自动连接。 */
+async function runCmsDailyAutoLoginIfDue() {
+  if (!cmsConfig.autoDailyLogin || cmsDailyLoginInFlight || cmsConnected.value || cmsBusy.value) {
+    return;
+  }
+  const { dateKey, weekday, hour, minute } = beijingDateParts();
+  if (weekday < 1 || weekday > 5) return;
+  if (hour !== 9 || minute > 5) return;
+  try {
+    if (localStorage.getItem(CMS_DAILY_LOGIN_DATE_KEY) === dateKey) return;
+    localStorage.setItem(CMS_DAILY_LOGIN_DATE_KEY, dateKey);
+  } catch {
+    /* ignore */
+  }
+  cmsDailyLoginInFlight = true;
+  cmsBusy.value = true;
+  cmsStatus.value = "已到交易日 09:00，正在自动打开招商登录页并发送手机验证码…";
+  appendCmsLog(cmsStatus.value);
+  try {
+    const res = await openCmsLoginWindow({
+      account: cmsConfig.fundAccount,
+      password: cmsLoginPassword.value,
+      phone: cmsConfig.loginPhone,
+    });
+    let captchaNote = "";
+    try {
+      const cap = await autoSolveCmsLoginCaptcha(cmsConfig);
+      cmsCaptchaAnswer.value = cap.answer;
+      captchaNote = cap.filled ? `，图形验证码已填(${cap.answer})` : "";
+    } catch {
+      /* 忽略图形验证码未出现时的异常 */
+    }
+    const smsRes = await fillCmsLoginForm({
+      account: cmsConfig.fundAccount,
+      password: cmsLoginPassword.value,
+      phone: cmsConfig.loginPhone,
+      clickGetSms: true,
+    });
+    cmsStatus.value = `09:00 自动登录：${res.message}${captchaNote}${smsRes.clickedSms ? "，已触发发送手机短信验证码" : "，请检查登录页获取短信按钮"}`;
+    appendCmsLog(cmsStatus.value);
+    startCmsLoginPollTimer();
+  } catch (e) {
+    cmsStatus.value = `09:00 自动登录失败：${e instanceof Error ? e.message : String(e)}`;
+    appendCmsLog(cmsStatus.value);
+  } finally {
+    cmsBusy.value = false;
+    cmsDailyLoginInFlight = false;
+  }
+}
+
+watch(
+  () => cmsConfig.autoDailyLogin,
+  (on) => {
+    stopCmsDailyLoginTimer();
+    if (!on) return;
+    void runCmsDailyAutoLoginIfDue();
+    cmsDailyLoginTimer = setInterval(() => void runCmsDailyAutoLoginIfDue(), 20_000);
+  },
+  { immediate: true },
+);
 
 function restartCmsKeepAliveTimer() {
   scheduleNextCmsKeepAlive();
@@ -609,15 +700,339 @@ function toggleCmsAutoTrade(event: Event) {
   cmsConfig.autoTrade = checked;
 }
 
+const CMS_LIVE_OPENED_POSITIONS_KEY = "t-calculator:cms-live-opened-positions";
+const CMS_LIVE_ORDER_TRACKS_KEY = "t-calculator:cms-live-order-tracks";
+
+type BrokerOrderStage = "pending" | "filled" | "cancelled";
+interface BrokerOrderTrack {
+  openKey: string;
+  entrustNo: string;
+  stage: BrokerOrderStage;
+  filledPrice?: string;
+  statusText?: string;
+}
+
+function loadCmsLiveOpenedPositions(): Set<string> {
+  try {
+    const raw = localStorage.getItem(CMS_LIVE_OPENED_POSITIONS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is string => typeof v === "string"));
+    }
+  } catch {
+    /* ignore */
+  }
+  return new Set();
+}
+
+function loadCmsLiveOrderTracks(): Record<string, BrokerOrderTrack> {
+  try {
+    const raw = localStorage.getItem(CMS_LIVE_ORDER_TRACKS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return parsed as Record<string, BrokerOrderTrack>;
+    }
+  } catch {
+    /* ignore */
+  }
+  return {};
+}
+
+const cmsLiveOpenedPositionKeys = ref<Set<string>>(loadCmsLiveOpenedPositions());
+const cmsLiveOrderTracks = ref<Record<string, BrokerOrderTrack>>(loadCmsLiveOrderTracks());
+let cmsEntrustPollTimer: ReturnType<typeof setInterval> | null = null;
+let cmsEntrustPollInFlight = false;
+
+function saveCmsLiveOpenedPositions() {
+  try {
+    localStorage.setItem(
+      CMS_LIVE_OPENED_POSITIONS_KEY,
+      JSON.stringify(Array.from(cmsLiveOpenedPositionKeys.value).slice(-200)),
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function saveCmsLiveOrderTracks() {
+  try {
+    const entries = Object.entries(cmsLiveOrderTracks.value).slice(-200);
+    localStorage.setItem(CMS_LIVE_ORDER_TRACKS_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    /* ignore */
+  }
+}
+
+function cmsPositionOpenKey(
+  securityId: string,
+  klinePeriod: string,
+  openTime: string,
+  openPrice: string,
+  type: "forward" | "reverse",
+): string {
+  return `${securityId}|${klinePeriod}|${openTime}|${openPrice}|${type}`;
+}
+
+function markPositionOpenedByBroker(openKey: string, entrustNo = "") {
+  const next = new Set(cmsLiveOpenedPositionKeys.value);
+  next.add(openKey);
+  cmsLiveOpenedPositionKeys.value = next;
+  saveCmsLiveOpenedPositions();
+
+  // 有合同号时先进入「委托中(pending)」，等券商今日委托/今日成交确认后再转为「已成交(filled)」
+  const nextTracks = { ...cmsLiveOrderTracks.value };
+  nextTracks[openKey] = {
+    openKey,
+    entrustNo,
+    stage: entrustNo ? "pending" : "filled",
+    statusText: entrustNo ? "委托已报，待成交" : "已提交",
+  };
+  cmsLiveOrderTracks.value = nextTracks;
+  saveCmsLiveOrderTracks();
+  if (entrustNo) startCmsEntrustPollTimer();
+}
+
+function unmarkPositionOpenedByBroker(openKey: string) {
+  if (cmsLiveOpenedPositionKeys.value.has(openKey)) {
+    const next = new Set(cmsLiveOpenedPositionKeys.value);
+    next.delete(openKey);
+    cmsLiveOpenedPositionKeys.value = next;
+    saveCmsLiveOpenedPositions();
+  }
+}
+
+function getBrokerOrderTrack(row: {
+  openTime: string;
+  openPrice: string;
+  type: "forward" | "reverse";
+}): BrokerOrderTrack | null {
+  const openKey = cmsPositionOpenKey(
+    settings.securityId,
+    period.value,
+    row.openTime,
+    row.openPrice,
+    row.type,
+  );
+  return cmsLiveOrderTracks.value[openKey] ?? null;
+}
+
+function isBrokerOpenedRow(row: {
+  openTime: string;
+  openPrice: string;
+  type: "forward" | "reverse";
+}): boolean {
+  return cmsLiveOpenedPositionKeys.value.has(
+    cmsPositionOpenKey(settings.securityId, period.value, row.openTime, row.openPrice, row.type),
+  );
+}
+
+function isBrokerPendingRow(row: {
+  openTime: string;
+  openPrice: string;
+  type: "forward" | "reverse";
+}): boolean {
+  return getBrokerOrderTrack(row)?.stage === "pending";
+}
+
+async function cancelPendingBrokerRow(row: OpenPositionRow) {
+  const track = getBrokerOrderTrack(row);
+  if (!track || track.stage !== "pending" || !track.entrustNo) return;
+  const scdm: "1" | "2" = settings.securityId.toLowerCase().startsWith("sz") ? "2" : "1";
+  cmsBusy.value = true;
+  try {
+    const res = await cmsCancelOrder(
+      { ...cmsConfig },
+      { scdm, hth: track.entrustNo },
+    );
+    applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+    cmsStatus.value = `撤单（合同号 ${track.entrustNo}）：${res.message}`;
+    appendCmsLog(cmsStatus.value);
+    if (res.ok) {
+      const nextTracks = { ...cmsLiveOrderTracks.value };
+      nextTracks[track.openKey] = {
+        ...track,
+        stage: "cancelled",
+        statusText: "已撤单",
+      };
+      cmsLiveOrderTracks.value = nextTracks;
+      saveCmsLiveOrderTracks();
+      unmarkPositionOpenedByBroker(track.openKey);
+      if (row.manual && row.manualId) {
+        manualTrades.value = manualTrades.value.filter((item) => item.id !== row.manualId);
+      }
+      status.value = `已撤单（合同号 ${track.entrustNo}）`;
+    } else {
+      error.value = res.message || "撤单失败";
+    }
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : "撤单请求失败";
+  } finally {
+    cmsBusy.value = false;
+  }
+}
+
+/** 仅当该仓位由券商实盘开仓且已确认成交（非委托中/已撤单）时，才允许提交券商实盘平仓。 */
+function isBrokerFilledRow(row: {
+  openTime: string;
+  openPrice: string;
+  type: "forward" | "reverse";
+}): boolean {
+  if (!isBrokerOpenedRow(row)) return false;
+  const track = getBrokerOrderTrack(row);
+  return !track || track.stage === "filled";
+}
+
+function brokerChannelBadge(row: {
+  openTime: string;
+  openPrice: string;
+  type: "forward" | "reverse";
+}): { text: string; bg: string; color: string; title: string } {
+  const track = getBrokerOrderTrack(row);
+  if (track?.stage === "pending") {
+    return {
+      text: "委托中",
+      bg: "#fff3e0",
+      color: "#c25e00",
+      title: `券商委托合同号 ${track.entrustNo || "—"}（${track.statusText || "等待成交"}），成交后自动转为持仓`,
+    };
+  }
+  if (track?.stage === "cancelled") {
+    return {
+      text: "已撤单",
+      bg: "#f1f5f9",
+      color: "#64748b",
+      title: `券商委托合同号 ${track.entrustNo || "—"} 已撤单/废单，不参与实盘平仓`,
+    };
+  }
+  if (isBrokerOpenedRow(row)) {
+    return {
+      text: "券商已成",
+      bg: "#e6f6ee",
+      color: "#0d8a55",
+      title: track?.entrustNo
+        ? `券商已成交（合同号 ${track.entrustNo}${track.filledPrice ? `，成交价 ${track.filledPrice}` : ""}）`
+        : "券商实盘开仓",
+    };
+  }
+  return {
+    text: "模拟实盘",
+    bg: "#eef2f7",
+    color: "#5c6b7a",
+    title: "模拟盘开仓，仅在模拟盘平仓，不向券商发单",
+  };
+}
+
+function stopCmsEntrustPollTimer() {
+  if (cmsEntrustPollTimer) {
+    clearInterval(cmsEntrustPollTimer);
+    cmsEntrustPollTimer = null;
+  }
+}
+
+/** 轮询券商今日委托与今日成交，将「委托中(pending)」的实盘单同步更新为「券商已成(filled)」或「已撤单(cancelled)」。 */
+async function syncPendingCmsEntrusts() {
+  if (!cmsConfig.enabled || !cmsConnected.value || cmsEntrustPollInFlight) return;
+  const pending = Object.values(cmsLiveOrderTracks.value).filter(
+    (t) => t.stage === "pending" && t.entrustNo,
+  );
+  if (!pending.length) {
+    stopCmsEntrustPollTimer();
+    return;
+  }
+  cmsEntrustPollInFlight = true;
+  try {
+    const [entrustRes, dealRes] = await Promise.all([
+      cmsQueryTodayEntrusts({ ...cmsConfig }).catch(() => null),
+      cmsQueryTodayDeals({ ...cmsConfig }).catch(() => null),
+    ]);
+    if (entrustRes?.updatedCookie) {
+      applyCmsUpdatedCookie(entrustRes.updatedCookie, entrustRes.refreshedCookieKeys);
+    }
+    const dealByHth = new Map<string, Record<string, unknown>>();
+    for (const row of dealRes?.rows ?? []) {
+      const hth = String(row.entrustNo ?? row.hth ?? "").trim();
+      if (hth) dealByHth.set(hth, row);
+    }
+    const entrustByHth = new Map<string, Record<string, unknown>>();
+    for (const row of entrustRes?.rows ?? []) {
+      const hth = String(row.entrustNo ?? row.hth ?? "").trim();
+      if (hth) entrustByHth.set(hth, row);
+    }
+
+    let changed = false;
+    const nextTracks = { ...cmsLiveOrderTracks.value };
+    for (const track of pending) {
+      const dealRow = dealByHth.get(track.entrustNo);
+      const entrustRow = entrustByHth.get(track.entrustNo);
+      const stText = String(
+        entrustRow?.entrustStatusName ?? entrustRow?.wtzt ?? entrustRow?.statusName ?? "",
+      );
+      if (dealRow || /已成|全部成交/.test(stText)) {
+        const filledPrice = String(dealRow?.dealPrice ?? dealRow?.cjjg ?? "").trim() || undefined;
+        nextTracks[track.openKey] = {
+          ...track,
+          stage: "filled",
+          filledPrice,
+          statusText: stText || "已成交",
+        };
+        changed = true;
+        appendCmsLog(
+          `券商委托已成交（合同号 ${track.entrustNo}${filledPrice ? ` @ ${filledPrice}` : ""}），已正式进入实盘持仓`,
+        );
+      } else if (/已撤|撤单|废单|无效/.test(stText)) {
+        nextTracks[track.openKey] = {
+          ...track,
+          stage: "cancelled",
+          statusText: stText,
+        };
+        unmarkPositionOpenedByBroker(track.openKey);
+        changed = true;
+        appendCmsLog(`券商委托已撤单/未成（合同号 ${track.entrustNo}，状态：${stText}），已取消实盘持仓标记`);
+      } else if (stText && stText !== track.statusText) {
+        nextTracks[track.openKey] = { ...track, statusText: stText };
+        changed = true;
+      }
+    }
+    if (changed) {
+      cmsLiveOrderTracks.value = nextTracks;
+      saveCmsLiveOrderTracks();
+    }
+    const stillPending = Object.values(cmsLiveOrderTracks.value).some(
+      (t) => t.stage === "pending" && t.entrustNo,
+    );
+    if (!stillPending) stopCmsEntrustPollTimer();
+  } finally {
+    cmsEntrustPollInFlight = false;
+  }
+}
+
+function startCmsEntrustPollTimer() {
+  if (cmsEntrustPollTimer) return;
+  cmsEntrustPollTimer = setInterval(() => void syncPendingCmsEntrusts(), 5000);
+}
+
+watch(
+  cmsConnected,
+  (ok) => {
+    if (ok && Object.values(cmsLiveOrderTracks.value).some((t) => t.stage === "pending")) {
+      void syncPendingCmsEntrusts();
+      startCmsEntrustPollTimer();
+    }
+  },
+  { immediate: true },
+);
+
 async function executeCmsOrder(
   side: "buy" | "sell",
   price: string,
   quantity: string,
   sourceLabel: string,
   dedupKey?: string,
-) {
+): Promise<{ ok: boolean; entrustNo?: string }> {
   if (dedupKey) {
-    if (sentCmsOrderKeys.has(dedupKey)) return;
+    if (sentCmsOrderKeys.has(dedupKey)) return { ok: false };
     sentCmsOrderKeys.add(dedupKey);
   }
   cmsBusy.value = true;
@@ -633,6 +1048,7 @@ async function executeCmsOrder(
       cmsConfig.autoTrade = false;
       appendCmsLog("实盘自动下单异常，已自动关闭“自动实盘下单”开关（安全熔断）");
     }
+    return { ok: res.ok, entrustNo: res.entrustNo };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     cmsStatus.value = `${sourceLabel}失败：${msg}`;
@@ -641,6 +1057,7 @@ async function executeCmsOrder(
       cmsConfig.autoTrade = false;
       appendCmsLog("实盘自动下单异常，已自动关闭“自动实盘下单”开关（安全熔断）");
     }
+    return { ok: false };
   } finally {
     cmsBusy.value = false;
   }
@@ -663,25 +1080,55 @@ async function handleManualCmsOrder(side: "buy" | "sell") {
 }
 
 async function triggerCmsAutoOpen(pos: NonNullable<AutoTResult["openPosition"]>) {
-  const key = `cms-open|${settings.securityId}|${period.value}|${pos.openTime}|${pos.openPrice}|${pos.type}`;
+  const openKey = cmsPositionOpenKey(
+    settings.securityId,
+    period.value,
+    pos.openTime,
+    pos.openPrice,
+    pos.type,
+  );
+  const key = `cms-open|${openKey}`;
   if (restoringLive) {
     sentCmsOrderKeys.add(key);
     return;
   }
   if (mode.value !== "live" || !running.value || !cmsConfig.enabled || !cmsConfig.autoTrade) return;
   const side: "buy" | "sell" = pos.type === "forward" ? "buy" : "sell";
-  await executeCmsOrder(side, pos.openPrice, pos.quantity, "自动开仓", key);
+  const res = await executeCmsOrder(side, pos.openPrice, pos.quantity, "券商实盘自动开仓", key);
+  if (res.ok) {
+    markPositionOpenedByBroker(openKey, res.entrustNo);
+  }
 }
 
 async function triggerCmsAutoClose(cycle: AutoTResult["cycles"][number]) {
+  const openKey = cmsPositionOpenKey(
+    settings.securityId,
+    period.value,
+    cycle.openTime,
+    cycle.openPrice,
+    cycle.type,
+  );
   const key = `cms-close|${settings.securityId}|${period.value}|${cycle.closeTime}|${cycle.closePrice}|${cycle.type}`;
   if (restoringLive) {
     sentCmsOrderKeys.add(key);
     return;
   }
   if (mode.value !== "live" || !running.value || !cmsConfig.enabled || !cmsConfig.autoTrade) return;
+  // 严格执行「谁开仓、谁平仓」：且仅当券商已确认成交（非委托中/已撤单）时才发实盘平仓单
+  if (!isBrokerFilledRow(cycle)) {
+    const track = getBrokerOrderTrack(cycle);
+    appendCmsLog(
+      track?.stage === "pending"
+        ? `跳过券商实盘平仓：开仓委托（合同号 ${track.entrustNo}）尚未成交，禁止反向平仓`
+        : `跳过券商实盘平仓：仓位（${cycle.openTime} @ ${cycle.openPrice}）为模拟实盘开仓，仅执行模拟平仓`,
+    );
+    return;
+  }
   const side: "buy" | "sell" = cycle.type === "forward" ? "sell" : "buy";
-  await executeCmsOrder(side, cycle.closePrice, cycle.quantity, "自动平仓", key);
+  const res = await executeCmsOrder(side, cycle.closePrice, cycle.quantity, "券商实盘自动平仓", key);
+  if (res.ok) {
+    unmarkPositionOpenedByBroker(openKey);
+  }
 }
 
 async function notifyLiveOpenByEmail(pos: NonNullable<AutoTResult["openPosition"]>) {
@@ -2623,6 +3070,27 @@ const shown = computed(() => (mode.value === "backtest" ? result.value : liveRes
 const summary = computed(() => shown.value?.summary ?? null);
 
 const manualTrades = ref<ManualTrade[]>(loadManualTrades());
+watch(manualTrades, (next, prev) => {
+  if (!manualTradeUseBroker.value || !cmsConnected.value || !prev) return;
+  const prevIds = new Set(prev.map((item) => item.id));
+  const added = next.filter((item) => !prevIds.has(item.id) && !item.closeTime);
+  for (const trade of added) {
+    const side: "buy" | "sell" = trade.direction === "forward" ? "buy" : "sell";
+    const openKey = cmsPositionOpenKey(
+      trade.securityId,
+      period.value,
+      trade.openTime,
+      trade.openPrice,
+      trade.direction,
+    );
+    const dedupKey = `cms-manual-open|${trade.id}`;
+    void executeCmsOrder(side, trade.openPrice, trade.quantity, "做T管理实盘开仓", dedupKey).then(
+      (res) => {
+        if (res.ok) markPositionOpenedByBroker(openKey, res.entrustNo);
+      },
+    );
+  }
+});
 watch(manualTrades, () => saveManualTrades(manualTrades.value), { deep: true });
 
 type OpenPositionRow = {
@@ -2822,6 +3290,27 @@ function closeOpenRow(row: OpenPositionRow) {
       return;
     }
     manualTrades.value = manualTrades.value.map((item) => (item.id === row.manualId ? closed : item));
+    const openKey = cmsPositionOpenKey(
+      settings.securityId,
+      period.value,
+      row.openTime,
+      row.openPrice,
+      row.type,
+    );
+    if (isBrokerFilledRow(row) && manualTradeUseBroker.value && cmsConnected.value) {
+      const closeSide: "buy" | "sell" = row.type === "forward" ? "sell" : "buy";
+      const dedupKey = `cms-manual-close|${row.manualId}|${price}`;
+      void executeCmsOrder(closeSide, price, row.quantity, "做T管理实盘平仓", dedupKey).then((res) => {
+        if (res.ok) unmarkPositionOpenedByBroker(openKey);
+      });
+    } else if (manualTradeUseBroker.value && cmsConnected.value) {
+      const track = getBrokerOrderTrack(row);
+      appendCmsLog(
+        track?.stage === "pending"
+          ? `跳过券商实盘平仓：开仓委托（合同号 ${track.entrustNo}）尚未成交，禁止反向平仓`
+          : `跳过券商实盘平仓：手动仓位（${row.openTime} @ ${row.openPrice}）为模拟实盘开仓，仅执行模拟平仓`,
+      );
+    }
     status.value = `平仓 @ ${price}，净利 ${fmt(closed.net)} 元 · 已写入配对明细`;
     return;
   }
@@ -3682,14 +4171,28 @@ const stepChart = computed(() => {
           <span class="lab-collapse-tag">手动开仓 · 右侧持仓平仓</span>
         </button>
         <div v-show="showTradeManager" class="lab-trade-manager">
+          <label class="lab-check" style="margin-bottom: 6px;">
+            <input
+              v-model="manualTradeUseBroker"
+              type="checkbox"
+              :disabled="!cmsConnected"
+            />
+            <span>
+              使用券商实盘成交
+              <small style="color: #5c6b7a;">
+                （{{ cmsConnected ? "券商已连接，勾选后开/平仓将提交真实委托" : "券商未连接，仅模拟成交" }}）
+              </small>
+            </span>
+          </label>
           <AutoTTradeManager
             v-model:trades="manualTrades"
+            :visible="showTradeManager"
             :security-id="selected?.id ?? ''"
             :security-name="selected?.name ?? ''"
             :origin-mode="mode"
             :asset="selected?.asset ?? 'stock'"
             :fees="fees"
-            :price="quote?.latest ?? ''"
+            :price="quote?.latest || markPrice || ''"
             :default-quantity="settings.quantity"
           />
         </div>
@@ -3894,6 +4397,10 @@ const stepChart = computed(() => {
                 <input v-model.number="cmsConfig.keepAliveMinutes" type="number" min="1" max="30" />
               </label>
             </div>
+            <label class="lab-check">
+              <input v-model="cmsConfig.autoDailyLogin" type="checkbox" />
+              <span>交易日每天 09:00 自动登录并发送手机验证码</span>
+            </label>
             <p v-if="cmsLastKeepAliveAt" class="lab-hint">
               上次自动刷新/保活时间：{{ cmsLastKeepAliveAt }}（交易/查询返回包中的 Set-Cookie 会自动合并并立即落盘）
             </p>
@@ -4356,7 +4863,23 @@ const stepChart = computed(() => {
               <tbody>
                 <tr v-for="row in openPositionRows" :key="row.key">
                   <td>{{ row.cycle }}</td>
-                  <td>{{ row.type === "forward" ? "正T" : "反T" }}</td>
+                  <td>
+                    {{ row.type === "forward" ? "正T" : "反T" }}
+                    <span
+                      :title="brokerChannelBadge(row).title"
+                      :style="{
+                        marginLeft: '4px',
+                        padding: '1px 5px',
+                        borderRadius: '999px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        background: brokerChannelBadge(row).bg,
+                        color: brokerChannelBadge(row).color,
+                      }"
+                    >
+                      {{ brokerChannelBadge(row).text }}
+                    </span>
+                  </td>
                   <td class="mono">{{ fmt(row.quantity, 0) }}</td>
                   <td>{{ tradeTimeText(row.openTime) }}</td>
                   <td class="mono">{{ row.openPrice }}</td>
@@ -4369,7 +4892,17 @@ const stepChart = computed(() => {
                   <td>{{ row.openReason }}</td>
                   <td>{{ row.reason }}</td>
                   <td>
-                    <button type="button" class="lab-position-close" @click="closeOpenRow(row)">
+                    <button
+                      v-if="isBrokerPendingRow(row)"
+                      type="button"
+                      class="lab-position-close"
+                      style="border-color: #d97706; color: #b45309; background: #fff7ed;"
+                      :disabled="cmsBusy"
+                      @click="cancelPendingBrokerRow(row)"
+                    >
+                      撤单
+                    </button>
+                    <button v-else type="button" class="lab-position-close" @click="closeOpenRow(row)">
                       平仓
                     </button>
                   </td>

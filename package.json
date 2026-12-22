@@ -1,7 +1,7 @@
 {
   "name": "t-calculator",
   "private": true,
-  "version": "0.9.57",
+  "version": "0.9.58",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
