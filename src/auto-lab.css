@@ -1343,4 +1343,52 @@ button.lab-tune:disabled {
 .lab-cms-logs li + li {
   margin-top: 3px;
 }
+.lab-confirm-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.42);
+}
+.lab-confirm-box {
+  width: min(420px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+}
+.lab-confirm-box h4 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  color: #1e293b;
+}
+.lab-confirm-msg {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #475569;
+  white-space: pre-line;
+}
+.lab-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.lab-confirm-actions button {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: #334155;
+  font-size: 13px;
+  cursor: pointer;
+}
+.lab-confirm-actions button.primary {
+  border-color: #1f6feb;
+  background: #1f6feb;
+  color: #fff;
+}
 

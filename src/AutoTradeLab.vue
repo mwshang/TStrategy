@@ -729,19 +729,47 @@ async function handleQueryCmsDeals() {
   }
 }
 
+const cmsConfirmDialog = ref<{
+  title: string;
+  message: string;
+  confirmText: string;
+  onConfirm: () => void;
+} | null>(null);
+
+function openCmsConfirm(title: string, message: string, confirmText: string, onConfirm: () => void) {
+  cmsConfirmDialog.value = { title, message, confirmText, onConfirm };
+}
+
+function closeCmsConfirm() {
+  cmsConfirmDialog.value = null;
+}
+
+function confirmCmsDialog() {
+  const dlg = cmsConfirmDialog.value;
+  cmsConfirmDialog.value = null;
+  dlg?.onConfirm();
+}
+
 function toggleCmsAutoTrade(event: Event) {
-  const checked = (event.target as HTMLInputElement).checked;
+  const input = event.target as HTMLInputElement;
+  const checked = input.checked;
   if (checked) {
-    const ok = window.confirm(
+    // macOS WKWebView 中 window.confirm() 默认直接返回 false，改用应用内确认弹窗
+    input.checked = false;
+    cmsConfig.autoTrade = false;
+    openCmsConfirm(
+      "开启实时信号自动实盘下单",
       "开启“自动实盘下单”后，实时模式触发新开仓/平仓信号时将直接向招商证券提交真实委托！\n请确认已测试连接、核对股东账号及交易股数，是否开启？",
+      "确认开启",
+      () => {
+        cmsConfig.autoTrade = true;
+        saveCmsBrokerConfig({ ...cmsConfig });
+        appendCmsLog("已开启实时信号自动实盘下单");
+      },
     );
-    if (!ok) {
-      (event.target as HTMLInputElement).checked = false;
-      cmsConfig.autoTrade = false;
-      return;
-    }
+    return;
   }
-  cmsConfig.autoTrade = checked;
+  cmsConfig.autoTrade = false;
 }
 
 const CMS_LIVE_OPENED_POSITIONS_KEY = "t-calculator:cms-live-opened-positions";
@@ -1116,11 +1144,14 @@ async function handleManualCmsOrder(side: "buy" | "sell") {
     return;
   }
   const sideText = side === "buy" ? "买入" : "卖出";
-  const ok = window.confirm(
+  openCmsConfirm(
+    `提交真实${sideText}委托`,
     `确认向招商证券提交【真实${sideText}委托】？\n标的：${selected.value?.name || settings.securityId}（${settings.securityId}）\n价格：${price}\n数量：${qty} 股`,
+    `确认${sideText}`,
+    () => {
+      void executeCmsOrder(side, price, qty, `手动${sideText}`);
+    },
   );
-  if (!ok) return;
-  await executeCmsOrder(side, price, qty, `手动${sideText}`);
 }
 
 async function triggerCmsAutoOpen(pos: NonNullable<AutoTResult["openPosition"]>) {
@@ -5000,6 +5031,19 @@ const stepChart = computed(() => {
               ? "点击「运行回测」查看策略在价格序列上的表现。"
               : "点击「启动」或「手动走一步」开始实时模式。" }}
           </p>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="cmsConfirmDialog" class="lab-confirm-mask" @click.self="closeCmsConfirm">
+      <div class="lab-confirm-box" role="dialog" aria-modal="true">
+        <h4>{{ cmsConfirmDialog.title }}</h4>
+        <p class="lab-confirm-msg">{{ cmsConfirmDialog.message }}</p>
+        <div class="lab-confirm-actions">
+          <button type="button" @click="closeCmsConfirm">取消</button>
+          <button type="button" class="primary" @click="confirmCmsDialog">
+            {{ cmsConfirmDialog.confirmText }}
+          </button>
         </div>
       </div>
     </div>

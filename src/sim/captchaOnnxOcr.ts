@@ -349,7 +349,11 @@ export function loadCaptchaOcrModel(baseUrl = "/captcha-ocr"): Promise<CaptchaOc
       if (!charsetRes.ok) throw new Error(`验证码字符集加载失败（HTTP ${charsetRes.status}）`);
       const modelBytes = new Uint8Array(await modelRes.arrayBuffer());
       const charset = (await charsetRes.json()) as string[];
-      const session = await ort.InferenceSession.create(modelBytes, { executionProviders: ["wasm"] });
+      // 关闭扩展图优化，避免把量化算子融合成 DynamicQuantizeMatMul 导致 macOS WKWebView 下报 T2 kernel 缺失
+      const session = await ort.InferenceSession.create(modelBytes, {
+        executionProviders: ["wasm"],
+        graphOptimizationLevel: "disabled",
+      });
       return { session, charset };
     })().catch((err) => {
       modelPromise = null;

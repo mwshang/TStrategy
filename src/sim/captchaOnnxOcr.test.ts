@@ -75,6 +75,7 @@ describe("captchaOnnxOcr 与 Python 版结果一致", () => {
     const charset = JSON.parse(readFileSync(charsetPath, "utf-8")) as string[];
     const session = await ort.InferenceSession.create(new Uint8Array(readFileSync(modelPath)), {
       executionProviders: ["wasm"],
+      graphOptimizationLevel: "disabled",
     });
     model = { session, charset };
     expect(charset.length).toBe(8210);
