@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import type { Account } from "./sim/model";
 import type { Quote } from "./quotes";
 import { fetchKline } from "./kline";
+import CmsLoginSettings from "./CmsLoginSettings.vue";
 import {
   CMS_STATUS_EVENT,
   cmsCancelOrder,
@@ -11,6 +12,7 @@ import {
   cmsQueryCancelableOrders,
   cmsQueryTodayDeals,
   cmsQueryTodayEntrusts,
+  getCmsConnectionStatus,
   inspectCmsCookie,
   loadCmsBrokerConfig,
   publishCmsConnectionStatus,
@@ -21,7 +23,18 @@ import {
 const props = defineProps<{
   account: Account;
   quotes: Record<string, Quote>;
+  active?: boolean;
+  subTab?: "trade" | "login";
 }>();
+
+const emit = defineEmits<{
+  (e: "update:subTab", value: "trade" | "login"): void;
+}>();
+
+const pageTab = computed<"trade" | "login">({
+  get: () => props.subTab ?? "trade",
+  set: (v) => emit("update:subTab", v),
+});
 
 const config = reactive<CmsBrokerConfig>(loadCmsBrokerConfig());
 const busy = ref(false);
@@ -360,10 +373,23 @@ async function loadInitialCmsTables() {
   }
 }
 
+watch(
+  () => props.active,
+  (isActive) => {
+    if (!isActive) return;
+    Object.assign(config, loadCmsBrokerConfig());
+    connected.value = getCmsConnectionStatus().connected;
+    if (config.enabled && (cookieInfo.value.hasCms1 || cookieInfo.value.hasSso)) {
+      void loadInitialCmsTables();
+    }
+  },
+);
+
 onMounted(() => {
   window.addEventListener(CMS_STATUS_EVENT, onGlobalCmsStatus);
+  connected.value = getCmsConnectionStatus().connected;
   void fillLatestPrice(true);
-  if (config.enabled && (cookieInfo.value.hasCms1 || cookieInfo.value.hasSso)) {
+  if (props.active && config.enabled && (cookieInfo.value.hasCms1 || cookieInfo.value.hasSso)) {
     void loadInitialCmsTables();
   }
 });
@@ -377,7 +403,7 @@ onBeforeUnmount(() => {
   <section class="cms-test-page">
     <div class="cms-test-head">
       <div>
-        <h2>招商证券实盘测试台</h2>
+        <h2>招商证券</h2>
         <p class="cms-test-sub">
           状态：
           <strong :class="connected ? 'ok' : 'warn'">
@@ -391,12 +417,39 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="cms-test-actions">
-        <button type="button" :disabled="busy" @click="queryCapitalAndHoldings">
+        <button v-if="pageTab === 'trade'" type="button" :disabled="busy" @click="queryCapitalAndHoldings">
           刷新资金与持仓
         </button>
       </div>
     </div>
 
+    <div class="cms-tabs" role="tablist" aria-label="招商证券分区">
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="pageTab === 'trade'"
+        :class="{ active: pageTab === 'trade' }"
+        @click="pageTab = 'trade'"
+      >
+        实盘交易
+      </button>
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="pageTab === 'login'"
+        :class="{ active: pageTab === 'login' }"
+        @click="pageTab = 'login'"
+      >
+        登录设置
+      </button>
+    </div>
+
+    <CmsLoginSettings
+      v-show="pageTab === 'login'"
+      :active="Boolean(active && pageTab === 'login')"
+    />
+
+    <div v-show="pageTab === 'trade'">
     <p class="cms-test-status">{{ statusText }}</p>
 
     <div class="cms-card">
@@ -650,6 +703,7 @@ onBeforeUnmount(() => {
         <p v-else class="cms-empty">暂无操作日志</p>
       </div>
     </div>
+    </div>
   </section>
 </template>
 
@@ -658,7 +712,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 12px 0;
+  padding: 12px 0 24px;
 }
 .cms-test-head {
   display: flex;

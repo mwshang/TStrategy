@@ -111,6 +111,7 @@ const account = ref<Account>(upgradeWorkspace(manualAccount())),
   failure = ref(""),
   toast = ref("");
 const page = ref("market"),
+  brokerSubTab = ref<"trade" | "login">("trade"),
   selected = ref(""),
   drawer = ref(false),
   detailTab = ref("chart"),
@@ -1312,7 +1313,7 @@ onBeforeUnmount(() => {
             { id: 'trades', name: '历史成交' },
             { id: 'analysis', name: '盈亏分析' },
             { id: 'autotrade', name: 'T策略' },
-            { id: 'broker-test', name: '实盘测试' },
+            { id: 'broker-test', name: '招商证券' },
             { id: 'cash', name: '资金流水' },
             { id: 'settings', name: '设置' },
             { id: 'backup', name: '备份恢复' },
@@ -2045,10 +2046,16 @@ onBeforeUnmount(() => {
         :account="account"
         :symbol="selected"
         :quotes="marketQuotes"
+        @open-broker-login="brokerSubTab = 'login'; page = 'broker-test'"
       />
     </section>
-    <section v-if="page === 'broker-test'" class="desk-page">
-      <CmsTradeTest :account="account" :quotes="marketQuotes" />
+    <section v-show="page === 'broker-test'" class="desk-page">
+      <CmsTradeTest
+        v-model:sub-tab="brokerSubTab"
+        :account="account"
+        :quotes="marketQuotes"
+        :active="page === 'broker-test'"
+      />
     </section>
     <footer class="desk-footer">
       <span>T刻 {{ appVersion }} · 手工证券账本</span

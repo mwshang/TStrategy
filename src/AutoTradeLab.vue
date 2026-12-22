@@ -74,6 +74,7 @@ import {
   type TradeEmailConfig,
 } from "./sim/tradeEmail";
 import {
+  CMS_STATUS_EVENT,
   autoSolveCmsLoginCaptcha,
   cmsCancelOrder,
   cmsPlaceOrder,
@@ -86,6 +87,7 @@ import {
   fillCmsLoginForm,
   fillCmsLoginFormWhenReady,
   fillCmsSmsCode,
+  getCmsConnectionStatus,
   inspectCmsCookie,
   keepAliveCmsLoginWindow,
   loadCmsBrokerConfig,
@@ -114,6 +116,10 @@ const props = defineProps<{
   account: Account;
   symbol: string;
   quotes: Record<string, Quote>;
+}>();
+
+const emit = defineEmits<{
+  (e: "open-broker-login"): void;
 }>();
 
 const settings = reactive<AutoTradeSettings>(loadAutoTradeSettings());
@@ -187,19 +193,10 @@ const cmsLoggedInReady = computed(
   () => cmsConfig.enabled && (cmsCookieInfo.value.hasCms1 || cmsCookieInfo.value.hasSso),
 );
 watch(cmsConfig, () => saveCmsBrokerConfig({ ...cmsConfig }), { deep: true });
-watch(
-  [() => cmsConfig.enabled, cmsConnected, () => cmsConfig.fundAccount, () => cmsConfig.autoTrade],
-  () => {
-    publishCmsConnectionStatus({
-      enabled: cmsConfig.enabled,
-      connected: cmsConfig.enabled && cmsConnected.value,
-      autoTrade: cmsConfig.autoTrade,
-      brokerName: "招商证券",
-      fundAccount: cmsConfig.fundAccount,
-    });
-  },
-  { immediate: true },
-);
+function syncCmsFromGlobalEvent() {
+  Object.assign(cmsConfig, loadCmsBrokerConfig());
+  cmsConnected.value = getCmsConnectionStatus().connected;
+}
 
 async function autoConnectCmsWithSavedCookie(triggerLabel: string) {
   if (!cmsConfig.enabled) {
@@ -404,34 +401,7 @@ async function runCmsDailyAutoLoginIfDue() {
   }
 }
 
-watch(
-  () => cmsConfig.autoDailyLogin,
-  (on, prev) => {
-    stopCmsDailyLoginTimer();
-    if (!on) return;
-    // 用户手动从关闭切换为开启时清除当日去重标记，便于当天复测或重新触发
-    if (prev === false) {
-      try {
-        localStorage.removeItem(CMS_DAILY_LOGIN_DATE_KEY);
-      } catch {
-        /* ignore */
-      }
-    }
-    void runCmsDailyAutoLoginIfDue();
-    cmsDailyLoginTimer = setInterval(() => void runCmsDailyAutoLoginIfDue(), 10_000);
-  },
-  { immediate: true },
-);
-
-function restartCmsKeepAliveTimer() {
-  scheduleNextCmsKeepAlive();
-}
-
-watch(
-  [cmsLoggedInReady, () => cmsConfig.autoKeepAlive, () => cmsConfig.keepAliveMinutes],
-  () => restartCmsKeepAliveTimer(),
-  { immediate: true },
-);
+// 定时登录与保活已迁至 CmsLoginSettings.vue（招商证券 → 登录设置），此处仅保留实盘下单/撤单/持仓追踪所需的同步状态。
 
 async function refreshCmsSmsWebhookInfo() {
   const info = await fetchCmsSmsWebhookStatus();
@@ -2772,7 +2742,8 @@ function resetLive() {
 }
 
 onMounted(() => {
-  if (cmsConfig.enabled) void autoConnectCmsWithSavedCookie("启动自动连接");
+  window.addEventListener(CMS_STATUS_EVENT, syncCmsFromGlobalEvent);
+  syncCmsFromGlobalEvent();
   if (
     securities.value.length &&
     !securities.value.some((s) => s.id === settings.securityId)
@@ -2782,6 +2753,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener(CMS_STATUS_EVENT, syncCmsFromGlobalEvent);
   persistLiveSession();
   stopLiveTimer();
   stopLiveKlineTimer();
@@ -3705,31 +3677,16 @@ const stepChart = computed(() => {
 
     <div ref="gridEl" class="lab-grid" :style="{ '--lab-left-width': leftWidth + 'px' }">
       <aside class="lab-panel lab-config">
-        <div class="lab-panel-tabs" role="tablist" aria-label="左侧配置分区">
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="leftPanelTab === 'strategy'"
-            :class="{ active: leftPanelTab === 'strategy' }"
-            @click="leftPanelTab = 'strategy'"
-          >
-            策略参数
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="leftPanelTab === 'broker'"
-            :class="{ active: leftPanelTab === 'broker' }"
-            @click="leftPanelTab = 'broker'"
-          >
-            券商账户
-          </button>
-        </div>
-
-        <template v-if="leftPanelTab === 'strategy'">
         <div class="section-heading">
           <h3>策略参数</h3>
           <div class="lab-quick">
+            <button
+              type="button"
+              :class="{ primary: !cmsConnected }"
+              @click="emit('open-broker-login')"
+            >
+              {{ cmsConnected ? "实盘已连接 · 设置" : "连接实盘" }}
+            </button>
             <button type="button" @click="exportStrategyParams">导出策略参数</button>
             <button type="button" @click="strategyFileInput?.click()">导入策略参数</button>
             <select
@@ -4351,229 +4308,12 @@ const stepChart = computed(() => {
         <p class="lab-hint">
           底仓不参与做T、始终保留；只有「可做T数量」会被消耗（T+1）。下方仓位、方向、触发规则、时间段、平仓规则、阈值、次数等策略参数按「证券代码 + K线周期」分别保存并自动载入，切换证券或周期不会互相覆盖；新证券无存档时载入默认参数。勾选多条规则时须在同一根K线上同时满足才开仓；成交量单独使用时按当根涨跌方向决定正T/反T。真实K线回测覆盖数据源返回的全部交易日，各日独立且当日收盘强制平仓。费用沿用「费用设置」中的费率。
         </p>
-        </template>
 
-        <template v-else>
-          <button
-            class="lab-collapse-toggle"
-            :aria-expanded="showCmsBroker"
-            @click="showCmsBroker = !showCmsBroker"
-          >
-            <span class="lab-collapse-arrow">{{ showCmsBroker ? "▾" : "▸" }}</span>
-            <span>招商证券实盘连接</span>
-            <span class="lab-collapse-tag">
-              {{
-                !cmsConfig.enabled
-                  ? "未启用"
-                  : cmsConfig.autoTrade
-                    ? "自动实盘"
-                    : cmsConnected
-                      ? "已连接"
-                      : "待连接"
-              }}
-            </span>
-          </button>
-          <div v-show="showCmsBroker" class="lab-source-params">
-            <label class="lab-check">
-              <input v-model="cmsConfig.enabled" type="checkbox" />
-              <span>
-                启用招商证券网页 Cookie 实盘接口
-                <span
-                  :style="{
-                    marginLeft: '6px',
-                    padding: '1px 6px',
-                    borderRadius: '999px',
-                    fontSize: '11px',
-                    fontWeight: 600,
-                    background: cmsConfig.autoTrade ? '#e6f6ee' : '#eef2f7',
-                    color: cmsConfig.autoTrade ? '#0d8a55' : '#5c6b7a',
-                  }"
-                >
-                  {{ cmsConfig.autoTrade ? "自动下单：开" : "自动下单：关" }}
-                </span>
-              </span>
-            </label>
-            <div class="lab-two">
-              <button type="button" :disabled="cmsBusy" @click="handleOpenCmsLogin">
-                打开招商登录页
-              </button>
-              <button type="button" :disabled="cmsBusy" @click="handleReadCmsCookie">
-                读取登录 Cookie
-              </button>
-            </div>
-            <div class="lab-two">
-              <button type="button" :disabled="cmsBusy" @click="handleKeepAliveCmsCookie">
-                保活刷新 Cookie
-              </button>
-              <button type="button" :disabled="cmsBusy" @click="handleTestCmsConnection">
-                {{ cmsBusy ? "请求中…" : "测试连接/查持仓" }}
-              </button>
-            </div>
-            <label class="lab-field">
-              <span>
-                招商 Cookie（{{
-                  cmsCookieInfo.hasCms1 && cmsCookieInfo.hasSso
-                    ? `票据齐全：${cmsCookieInfo.cookieNames.length}项`
-                    : cmsCookieInfo.hasCms1 || cmsCookieInfo.hasSso
-                      ? `部分票据：${cmsCookieInfo.cookieNames.length}项`
-                      : "未检测到 cms1/sso 票据"
-                }}）
-              </span>
-              <input
-                v-model="cmsConfig.cookie"
-                type="password"
-                placeholder="点击上方“打开招商登录页”登录后点“读取登录 Cookie”自动获取"
-              />
-            </label>
-            <label class="lab-field">
-              <span>资金账号 / 牛卡号（登录自动填 &amp; 查成交用）</span>
-              <input v-model="cmsConfig.fundAccount" placeholder="例如 00xxxxxxxx" />
-            </label>
-            <div class="lab-two">
-              <label class="lab-field">
-                <span>登录手机号（打开登录页自动填）</span>
-                <input v-model="cmsConfig.loginPhone" placeholder="11位手机号" maxlength="11" />
-              </label>
-              <label class="lab-field">
-                <span>交易密码（仅内存不落盘）</span>
-                <input v-model="cmsLoginPassword" type="password" placeholder="选填，打开登录页自动填" />
-              </label>
-            </div>
-            <div class="lab-two">
-              <button type="button" :disabled="cmsBusy" @click="handleFillCmsLoginForm(true)">
-                触发获取短信验证码
-              </button>
-              <button type="button" :disabled="cmsBusy" @click="handleAutoSolveCmsCaptcha">
-                免Key自动识别图形验证码
-              </button>
-            </div>
-            <div class="lab-two">
-              <label class="lab-field">
-                <span>短信验证码 / 整条短信</span>
-                <input v-model="cmsSmsInput" placeholder="粘贴招商短信或6位码" />
-              </label>
-              <label class="lab-field">
-                <span>自动回填到登录页</span>
-                <button type="button" :disabled="cmsBusy" @click="handleFillCmsSmsCode">
-                  填入短信验证码
-                </button>
-              </label>
-            </div>
-            <p v-if="cmsSmsWebhookUrl" class="lab-hint">
-              手机短信自动推送 Webhook：<code>{{ cmsSmsWebhookUrl }}</code>（手机端用 SmsForwarder / iOS 快捷指令 POST 招商短信到此地址，收到后将自动提取并填入登录页短信框）
-            </p>
-            <div class="lab-two">
-              <label class="lab-check">
-                <input v-model="cmsConfig.autoKeepAlive" type="checkbox" />
-                <span>登录后自动保活刷新 Cookie</span>
-              </label>
-              <label class="lab-field">
-                <span>基准间隔（分钟，±30%随机）</span>
-                <input v-model.number="cmsConfig.keepAliveMinutes" type="number" min="1" max="30" />
-              </label>
-            </div>
-            <label class="lab-check">
-              <input v-model="cmsConfig.autoDailyLogin" type="checkbox" />
-              <span>交易日每天 09:00 自动登录并发送手机验证码</span>
-            </label>
-            <p v-if="cmsLastKeepAliveAt" class="lab-hint">
-              上次自动刷新/保活时间：{{ cmsLastKeepAliveAt }}（交易/查询返回包中的 Set-Cookie 会自动合并并立即落盘）
-            </p>
-            <div class="lab-two">
-              <label class="lab-field">
-                <span>上海股东账号</span>
-                <input v-model="cmsConfig.shGdzh" placeholder="A 开头股东号" />
-              </label>
-              <label class="lab-field">
-                <span>深圳股东账号</span>
-                <input v-model="cmsConfig.szGdzh" placeholder="0 开头股东号" />
-              </label>
-            </div>
-            <label class="lab-field">
-              <span>自定义 User-Agent（留空自动使用当前浏览器 UA）</span>
-              <input
-                v-model="cmsConfig.userAgent"
-                placeholder="若从其他浏览器复制 Cookie，请填同一浏览器 UA"
-              />
-            </label>
-            <label class="lab-check">
-              <input v-model="cmsConfig.simulateBeforeOrder" type="checkbox" />
-              <span>下单前拟人前置校验（防反爬，依次请求 getuserinfo/输入代码/查最大可买）</span>
-            </label>
-            <details class="lab-hint" style="margin: 4px 0;">
-              <summary style="cursor: pointer;">百度 OCR 备选配置（留空默认使用免费免 Key 本地离线 OCR）</summary>
-              <div class="lab-two" style="margin-top: 6px;">
-                <label class="lab-field">
-                  <span>百度 OCR API Key</span>
-                  <input v-model="cmsConfig.baiduOcrApiKey" placeholder="可留空" />
-                </label>
-                <label class="lab-field">
-                  <span>百度 OCR Secret Key</span>
-                  <input v-model="cmsConfig.baiduOcrSecretKey" type="password" placeholder="可留空" />
-                </label>
-              </div>
-            </details>
-            <label class="lab-field">
-              <span>图形验证码识别结果（也可在此框 Ctrl+V 粘贴截图免 Key 识别）</span>
-              <input
-                :value="cmsCaptchaAnswer"
-                readonly
-                placeholder="打开登录页自动识别，或截图后在此 Ctrl+V"
-                @paste="handlePasteCmsCaptcha"
-              />
-            </label>
-            <button type="button" class="wide" :disabled="cmsBusy" @click="handleQueryCmsDeals">
-              查今日成交
-            </button>
-            <p class="lab-hint">
-              已升级至招商 2026 新版接口（t.cmschina.com）：若登录完后浏览器页仍提示“票据获取异常”，无须反复重登——此时票据实际已写入浏览器，直接回到本工具点击“读取登录 Cookie”再点“测试连接/查持仓”即可自动镜像票据并拉回资金、持仓及沪深股东账号！
-            </p>
-            <label class="lab-check">
-              <input
-                :checked="cmsConfig.autoTrade"
-                type="checkbox"
-                :disabled="!cmsConfig.enabled"
-                @change="toggleCmsAutoTrade"
-              />
-              <span>实时信号自动实盘下单（慎用，异常自动熔断）</span>
-            </label>
-            <div class="lab-two">
-              <label class="lab-check">
-                <input v-model="cmsConfig.buyEnabled" type="checkbox" />
-                <span>允许实盘买入</span>
-              </label>
-              <label class="lab-check">
-                <input v-model="cmsConfig.sellEnabled" type="checkbox" />
-                <span>允许实盘卖出</span>
-              </label>
-            </div>
-            <div class="lab-two">
-              <button
-                type="button"
-                :disabled="cmsBusy || !cmsConfig.enabled || !cmsConfig.buyEnabled"
-                @click="handleManualCmsOrder('buy')"
-              >
-                现价实盘买入
-              </button>
-              <button
-                type="button"
-                :disabled="cmsBusy || !cmsConfig.enabled || !cmsConfig.sellEnabled"
-                @click="handleManualCmsOrder('sell')"
-              >
-                现价实盘卖出
-              </button>
-            </div>
-            <p v-if="cmsStatus" class="lab-hint">{{ cmsStatus }}</p>
-            <ul v-if="cmsLogs.length" class="lab-cms-logs">
-              <li v-for="(log, idx) in cmsLogs" :key="idx">{{ log }}</li>
-            </ul>
-          </div>
-
-          <button
-            class="lab-collapse-toggle"
-            :aria-expanded="showEmailSettings"
-            @click="showEmailSettings = !showEmailSettings"
-          >
+        <button
+          class="lab-collapse-toggle"
+          :aria-expanded="showEmailSettings"
+          @click="showEmailSettings = !showEmailSettings"
+        >
             <span class="lab-collapse-arrow">{{ showEmailSettings ? "▾" : "▸" }}</span>
             <span>开仓邮件通知</span>
             <span class="lab-collapse-tag">{{ emailConfig.enabled ? "已开启" : "未开启" }}</span>
@@ -4615,7 +4355,6 @@ const stepChart = computed(() => {
             </button>
             <p v-if="emailStatus" class="lab-hint">{{ emailStatus }}</p>
           </div>
-        </template>
       </aside>
 
       <div
