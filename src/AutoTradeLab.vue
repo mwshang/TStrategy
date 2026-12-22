@@ -84,6 +84,7 @@ import {
   fetchCmsSmsWebhookStatus,
   fillCmsLoginCaptcha,
   fillCmsLoginForm,
+  fillCmsLoginFormWhenReady,
   fillCmsSmsCode,
   inspectCmsCookie,
   keepAliveCmsLoginWindow,
@@ -379,7 +380,7 @@ async function runCmsDailyAutoLoginIfDue() {
     } catch {
       /* 忽略图形验证码未出现时的异常 */
     }
-    const smsRes = await fillCmsLoginForm({
+    const smsRes = await fillCmsLoginFormWhenReady({
       account: cmsConfig.fundAccount,
       password: cmsLoginPassword.value,
       phone: cmsConfig.loginPhone,
@@ -528,6 +529,16 @@ async function handleOpenCmsLogin() {
       password: cmsLoginPassword.value,
       phone: cmsConfig.loginPhone,
     });
+    let fillNote = "";
+    if (isTauri()) {
+      // 桌面端登录窗口无法由外部直接读写，改为重试注入脚本，等待页面渲染后自动填入账号/手机号/密码
+      void fillCmsLoginFormWhenReady({
+        account: cmsConfig.fundAccount,
+        password: cmsLoginPassword.value,
+        phone: cmsConfig.loginPhone,
+      }).then(() => appendCmsLog("桌面端登录窗口已尝试自动填充账号/手机号/密码"));
+      fillNote = "；桌面端正在自动填充账号/手机号";
+    }
     let captchaNote = "";
     try {
       const cap = await autoSolveCmsLoginCaptcha(cmsConfig);
@@ -538,7 +549,7 @@ async function handleOpenCmsLogin() {
     } catch {
       /* 若当前已在交易页或验证码未加载完，跳过自动识别。 */
     }
-    cmsStatus.value = `${res.message}${captchaNote}（登录成功后将自动检测并连接）`;
+    cmsStatus.value = `${res.message}${fillNote}${captchaNote}（登录成功后将自动检测并连接）`;
     appendCmsLog(cmsStatus.value);
     startCmsLoginPollTimer();
   } catch (e) {

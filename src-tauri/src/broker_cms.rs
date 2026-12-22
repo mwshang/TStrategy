@@ -2,11 +2,17 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
 const CMS_LOGIN_WINDOW_LABEL: &str = "cms-login";
 const CMS_LOGIN_URL: &str = "https://t.cmschina.com/pch5/trade/ssologin/#/?t=jykstd";
 const CMS_COOKIE_ORIGIN: &str = "https://t.cmschina.com/";
+/// 验证码回传用的虚拟域名：登录页内脚本通过 location.href 跳转到这里，Rust 在导航拦截中读取数据并取消跳转。
+/// 这样不需要向外部登录页开放任何 IPC 命令，外部页面无法主动调用应用能力。
+const CAPTCHA_BRIDGE_HOST: &str = "cms-bridge.invalid";
+const CAPTCHA_EVENT: &str = "cms-login-captcha";
+/// 单张验证码图片的最大 data URL 长度（招商验证码约 20KB，留足余量并防滥用）
+const CAPTCHA_MAX_BYTES: usize = 300 * 1024;
 const CHROME_WIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 // 隐藏 WebView / 自动化特征，参考 stocktrade ui/loginview.py 反爬处理
@@ -69,6 +75,52 @@ fn validate_cms_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+/// 登录页内截取验证码：结果经 location.href 跳转到虚拟域名回传（见 handle_captcha_bridge）。
+const CAPTCHA_CAPTURE_SCRIPT: &str = r#"
+(() => {
+  const send = (status, data) => {
+    location.href = 'https://cms-bridge.invalid/?status=' + status + '&d=' + encodeURIComponent(data || '');
+  };
+  const img = document.querySelector('img.vcode-img')
+    || document.querySelector('img[src*="vcode"], img[src*="captcha"], img[alt*="验证码"]');
+  if (!img || !img.complete || !img.naturalWidth) { send('notready', ''); return; }
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext('2d').drawImage(img, 0, 0);
+    send('ok', canvas.toDataURL('image/png'));
+  } catch (_) {
+    send('tainted', '');
+  }
+})();
+"#;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmsLoginCaptchaPayload {
+    pub status: String,
+    pub data_url: String,
+}
+
+/// 处理登录页发出的验证码回传跳转：读取参数、广播给主窗口，并由调用方取消该导航。
+fn handle_captcha_bridge(app: &AppHandle, url: &Url) {
+    let mut status = String::new();
+    let mut data_url = String::new();
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "status" => status = value.into_owned(),
+            "d" => data_url = value.into_owned(),
+            _ => {}
+        }
+    }
+    if data_url.len() > CAPTCHA_MAX_BYTES || (status == "ok" && !data_url.starts_with("data:image/")) {
+        status = "invalid".into();
+        data_url.clear();
+    }
+    let _ = app.emit(CAPTCHA_EVENT, CmsLoginCaptchaPayload { status, data_url });
+}
+
 #[tauri::command]
 pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(CMS_LOGIN_WINDOW_LABEL) {
@@ -77,15 +129,34 @@ pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let url = Url::parse(CMS_LOGIN_URL).map_err(|e| format!("解析登录地址失败：{e}"))?;
+    let nav_app = app.clone();
     WebviewWindowBuilder::new(&app, CMS_LOGIN_WINDOW_LABEL, WebviewUrl::External(url))
         .title("招商证券网页登录（登录后回主窗口点“读取 Cookie”）")
         .user_agent(CHROME_WIN_UA)
         .initialization_script(ANTI_DETECT_INIT_SCRIPT)
+        .on_navigation(move |target| {
+            if target.host_str() == Some(CAPTCHA_BRIDGE_HOST) {
+                handle_captcha_bridge(&nav_app, target);
+                return false;
+            }
+            true
+        })
         .inner_size(1160.0, 780.0)
         .center()
         .build()
         .map_err(|e| format!("打开招商登录窗口失败：{e}"))?;
     Ok(())
+}
+
+/// 桌面版：让登录窗口截取当前图形验证码，结果以 `cms-login-captcha` 事件回传给主窗口。
+#[tauri::command]
+pub async fn cms_capture_login_captcha(app: AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
+        .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”".to_string())?;
+    window
+        .eval(CAPTCHA_CAPTURE_SCRIPT)
+        .map_err(|e| format!("读取验证码失败：{e}"))
 }
 
 #[tauri::command]
@@ -189,6 +260,99 @@ pub async fn cms_fill_login_captcha(app: AppHandle, code: String) -> Result<(), 
     window
         .eval(&script)
         .map_err(|e| format!("向登录窗口填入验证码失败：{e}"))?;
+    Ok(())
+}
+
+/// 桌面版：向招商登录窗口自动填充牛卡号/资金账号、交易密码、手机号；可选点击“获取验证码”。
+/// 逻辑与浏览器预览模式 scripts/cmsCdpBridge.ts 的 fillCmsLoginFormInCdp 保持一致。
+#[tauri::command]
+pub async fn cms_fill_login_form(
+    app: AppHandle,
+    account: String,
+    password: String,
+    phone: String,
+    click_sms: bool,
+) -> Result<(), String> {
+    let window = app
+        .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
+        .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”".to_string())?;
+    let payload = serde_json::json!({
+        "account": account.trim(),
+        "password": password,
+        "phone": phone.trim(),
+        "clickSms": click_sms,
+    });
+    let cfg = payload.to_string();
+    let script = format!(
+        r#"
+        (() => {{
+          const cfg = {cfg};
+          const isVisible = (el) => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden';
+          const setVal = (el, val) => {{
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            el.focus();
+            if (setter) setter.call(el, val);
+            else el.value = val;
+            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
+          }};
+          const findInput = (pred) => Array.from(document.querySelectorAll('input')).find((el) => isVisible(el) && pred(el));
+          if (cfg.account) {{
+            const el = findInput((i) => /牛卡号|资金账号|账号/.test(i.placeholder || ''));
+            if (el) setVal(el, cfg.account);
+          }}
+          if (cfg.password) {{
+            const el = findInput((i) => i.type === 'password' || /交易密码|密码/.test(i.placeholder || ''));
+            if (el) setVal(el, cfg.password);
+          }}
+          if (cfg.phone) {{
+            const el = findInput((i) => /手机/.test(i.placeholder || '') || i.maxLength === 11);
+            if (el) setVal(el, cfg.phone);
+          }}
+          if (cfg.clickSms) {{
+            const btn = Array.from(document.querySelectorAll('button')).find(
+              (b) => isVisible(b) && (/获取验证码/.test(b.innerText || '') || b.className.includes('vcode-btn'))
+            );
+            if (btn && !btn.disabled) btn.click();
+          }}
+        }})();
+        "#
+    );
+    window
+        .eval(&script)
+        .map_err(|e| format!("向登录窗口自动填充账号/手机号失败：{e}"))?;
+    Ok(())
+}
+
+/// 桌面版：将短信验证码填入登录窗口当前可见的短信输入框（逻辑与 fillCmsSmsCodeInCdp 一致）。
+#[tauri::command]
+pub async fn cms_fill_login_sms(app: AppHandle, code: String) -> Result<(), String> {
+    let window = app
+        .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
+        .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”".to_string())?;
+    let val_json = serde_json::to_string(code.trim()).map_err(|e| e.to_string())?;
+    let script = format!(
+        r#"
+        (() => {{
+          const isVisible = (el) => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden';
+          const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+          const el =
+            inputs.find((i) => (i.placeholder || '').trim() === '请输入验证码') ||
+            inputs.find((i) => /短信|验证码/.test(i.placeholder || '') && !/计算结果/.test(i.placeholder || '') && i.maxLength === 6);
+          if (!el) return;
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+          el.focus();
+          if (setter) setter.call(el, {val_json});
+          else el.value = {val_json};
+          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+          el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        }})();
+        "#
+    );
+    window
+        .eval(&script)
+        .map_err(|e| format!("向登录窗口填入短信验证码失败：{e}"))?;
     Ok(())
 }
 

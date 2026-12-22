@@ -569,7 +569,8 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
-    watch: { ignored: ["**/src-tauri/**"] },
+    // 排除大体积二进制模型目录，避免 Windows 文件锁导致监听器 EBUSY 崩溃
+    watch: { ignored: ["**/src-tauri/**", "**/public/captcha-ocr/**"] },
   },
   clearScreen: false,
   test: { environment: "jsdom", include: ["src/**/*.test.ts"] },

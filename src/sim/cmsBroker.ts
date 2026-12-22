@@ -467,12 +467,53 @@ export async function fillCmsLoginCaptcha(code: string): Promise<boolean> {
   return Boolean(data.filled);
 }
 
-/** 自动从招商登录页截取 img.vcode-img -> 百度高精度 OCR 识别计算 -> 自动填入网页输入框。 */
+/**
+ * 桌面版：让登录窗口截取验证码图片（经导航拦截回传 data URL）。
+ * 页面未渲染完成时（status=notready）自动重试；超时或跨域无法读取则抛出错误。
+ */
+export async function captureCmsLoginCaptchaDesktop(
+  opts: { attempts?: number; timeoutMs?: number } = {},
+): Promise<string> {
+  const { listen } = await import("@tauri-apps/api/event");
+  const attempts = opts.attempts ?? 6;
+  const timeoutMs = opts.timeoutMs ?? 4000;
+  type CaptchaEvent = { status: string; dataUrl: string };
+  for (let i = 0; i < attempts; i++) {
+    const result = await new Promise<CaptchaEvent | null>((resolve) => {
+      let unlisten: (() => void) | undefined;
+      let settled = false;
+      const finish = (value: CaptchaEvent | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unlisten?.();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      void listen<CaptchaEvent>("cms-login-captcha", (event) => finish(event.payload)).then((fn) => {
+        unlisten = fn;
+        if (settled) fn();
+        else {
+          invoke("cms_capture_login_captcha").catch(() => finish(null));
+        }
+      });
+    });
+    if (result?.status === "ok" && result.dataUrl) return result.dataUrl;
+    if (result?.status === "tainted") throw new Error("登录页验证码图片受跨域限制，无法读取，请手动粘贴验证码截图");
+    await sleep(1200);
+  }
+  throw new Error("未能读取登录页验证码图片，请确认登录页已显示验证码后重试");
+}
+
+/** 自动从招商登录页截取验证码 -> 本地/百度 OCR 识别计算 -> 自动填入网页输入框。 */
 export async function autoSolveCmsLoginCaptcha(
   config: Pick<CmsBrokerConfig, "baiduOcrApiKey" | "baiduOcrSecretKey">,
 ): Promise<CmsCaptchaOcrResult & { filled: boolean }> {
   if (isTauri()) {
-    throw new Error("桌面端请截图验证码后在识别框按 Ctrl+V，识别后将自动填入登录窗口");
+    const dataUrl = await captureCmsLoginCaptchaDesktop();
+    const ocr = await recognizeCmsCaptcha(config, dataUrl.replace(/^data:image\/[a-z]+;base64,/i, ""));
+    const filled = await fillCmsLoginCaptcha(ocr.answer).catch(() => false);
+    return { ...ocr, filled };
   }
   const capRes = await fetch("/api/broker/cms-browser/capture-captcha", { method: "POST" });
   const capText = await capRes.text();
@@ -493,7 +534,18 @@ export async function fillCmsLoginForm(opts: {
   clickGetSms?: boolean;
 }): Promise<{ filled: string[]; clickedSms: boolean }> {
   if (isTauri()) {
-    throw new Error("请先在桌面端打开登录页手动填充，或使用独立浏览器模式自动填充");
+    await invoke("cms_fill_login_form", {
+      account: opts.account ?? "",
+      password: opts.password ?? "",
+      phone: opts.phone ?? "",
+      clickSms: Boolean(opts.clickGetSms),
+    });
+    // 桌面端 eval 无返回值，这里按请求的字段推断已填写项（页面未就绪时由调用方重试）
+    const filled: string[] = [];
+    if (opts.account?.trim()) filled.push("账号");
+    if (opts.password) filled.push("密码");
+    if (opts.phone?.trim()) filled.push("手机号");
+    return { filled, clickedSms: Boolean(opts.clickGetSms) };
   }
   const res = await fetch("/api/broker/cms-browser/fill-login", {
     method: "POST",
@@ -505,10 +557,47 @@ export async function fillCmsLoginForm(opts: {
   return JSON.parse(text) as { filled: string[]; clickedSms: boolean };
 }
 
+/**
+ * 登录页刚打开时页面可能还未渲染完成，桌面端按间隔重试填充；
+ * 只在最后一次尝试时才点击“获取验证码”，避免重复触发短信。浏览器预览模式直接调用一次（已由 CDP 轮询填充）。
+ */
+export async function fillCmsLoginFormWhenReady(
+  opts: { account?: string; password?: string; phone?: string; clickGetSms?: boolean },
+  retry: { attempts?: number; intervalMs?: number } = {},
+): Promise<{ filled: string[]; clickedSms: boolean }> {
+  if (!isTauri()) {
+    return fillCmsLoginForm(opts);
+  }
+  const attempts = retry.attempts ?? 8;
+  const intervalMs = retry.intervalMs ?? 1500;
+  let last: { filled: string[]; clickedSms: boolean } = { filled: [], clickedSms: false };
+  for (let i = 0; i < attempts; i++) {
+    try {
+      last = await fillCmsLoginForm({ ...opts, clickGetSms: false });
+    } catch {
+      /* 页面未就绪，继续重试 */
+    }
+    await sleep(intervalMs);
+  }
+  if (opts.clickGetSms) {
+    try {
+      last = await fillCmsLoginForm({ ...opts, clickGetSms: true });
+    } catch {
+      /* 忽略，由调用方提示用户手动点击 */
+    }
+  }
+  return last;
+}
+
 /** 从短信文本或 4~6 位验证码中提取数字并自动填入招商登录页短信验证码输入框。 */
 export async function fillCmsSmsCode(text: string): Promise<{ code: string; filled: boolean }> {
   if (isTauri()) {
-    throw new Error("桌面端请将识别出的短信验证码直接粘贴进登录窗口");
+    const code = extractSmsVerificationCode(text);
+    if (!code) {
+      throw new Error("未能从内容中提取出 4~6 位数字短信验证码");
+    }
+    await invoke("cms_fill_login_sms", { code });
+    return { code, filled: true };
   }
   const res = await fetch("/api/broker/cms-browser/fill-sms", {
     method: "POST",
@@ -1207,9 +1296,15 @@ export async function recognizeCmsCaptcha(
     }
   }
 
+  if (!rawText && isTauri()) {
+    // 桌面端：应用内置 ONNX 模型（public/captcha-ocr），无需 Python，也无需百度 Key
+    const { recognizeCaptchaOnDevice } = await import("./captchaOnnxOcr");
+    rawText = await recognizeCaptchaOnDevice(imageBase64);
+  }
+
   if (!rawText) {
     if (isTauri()) {
-      throw new Error("桌面端请填写百度 OCR Key，或在浏览器预览模式下使用免 Key 离线 OCR");
+      throw new Error("本机离线识别未得到结果，请重试或手动输入验证码");
     }
     const localRes = await fetch("/api/broker/local-ocr", {
       method: "POST",
