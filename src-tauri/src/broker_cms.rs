@@ -175,21 +175,45 @@ pub async fn cms_extract_window_cookies(app: AppHandle) -> Result<String, String
         .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
         .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”并完成登录".to_string())?;
     let mut merged = BTreeMap::<String, String>::new();
-    // 合并 .newone.com.cn 与 t.cmschina.com 全路径票据，后查的 t.cmschina.com 同名字段优先覆盖旧值
-    for origin in [
-        "https://newone.com.cn/",
-        "https://xtrade.newone.com.cn/",
-        "https://xtrade.newone.com.cn/trade/",
-        "https://cmschina.com/",
-        CMS_COOKIE_ORIGIN,
-        "https://t.cmschina.com/pch5/trade/ssologin/",
-        "https://t.cmschina.com/pch5/trade/kstd/",
-        "https://t.cmschina.com/commonstock/",
-    ] {
-        if let Ok(url) = Url::parse(origin) {
-            if let Ok(cookies) = window.cookies_for_url(url) {
-                for c in cookies {
-                    merged.insert(c.name().to_string(), c.value().to_string());
+
+    // 优先使用 window.cookies() 读取 WebView 全量 Cookie（对齐 CDP Network.getAllCookies，避免漏掉子路径票据）
+    if let Ok(all) = window.cookies() {
+        let mut other = Vec::new();
+        let mut t_cms = Vec::new();
+        for c in all {
+            let domain = c.domain().unwrap_or("").to_ascii_lowercase();
+            if !(domain.ends_with("newone.com.cn") || domain.ends_with("cmschina.com")) {
+                continue;
+            }
+            if domain.contains("t.cmschina.com") {
+                t_cms.push(c);
+            } else {
+                other.push(c);
+            }
+        }
+        for c in other.into_iter().chain(t_cms.into_iter()) {
+            merged.insert(c.name().to_string(), c.value().to_string());
+        }
+    }
+
+    // 兜底：若全量读取为空，再按关键域名与接口路径逐一读取
+    if merged.is_empty() {
+        for origin in [
+            "https://newone.com.cn/",
+            "https://xtrade.newone.com.cn/",
+            "https://xtrade.newone.com.cn/trade/",
+            "https://cmschina.com/",
+            CMS_COOKIE_ORIGIN,
+            "https://t.cmschina.com/pch5/trade/ssologin/",
+            "https://t.cmschina.com/pch5/trade/kstd/",
+            "https://t.cmschina.com/int_cmsweb_trd/web_capital_holding/stock/zcyk/cc/gp_querycapitalandholding",
+            "https://t.cmschina.com/int_cmsweb_trd/web_common_trade/app-ba/commonstock",
+        ] {
+            if let Ok(url) = Url::parse(origin) {
+                if let Ok(cookies) = window.cookies_for_url(url) {
+                    for c in cookies {
+                        merged.insert(c.name().to_string(), c.value().to_string());
+                    }
                 }
             }
         }

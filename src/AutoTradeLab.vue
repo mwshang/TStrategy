@@ -406,9 +406,17 @@ async function runCmsDailyAutoLoginIfDue() {
 
 watch(
   () => cmsConfig.autoDailyLogin,
-  (on) => {
+  (on, prev) => {
     stopCmsDailyLoginTimer();
     if (!on) return;
+    // 用户手动从关闭切换为开启时清除当日去重标记，便于当天复测或重新触发
+    if (prev === false) {
+      try {
+        localStorage.removeItem(CMS_DAILY_LOGIN_DATE_KEY);
+      } catch {
+        /* ignore */
+      }
+    }
     void runCmsDailyAutoLoginIfDue();
     cmsDailyLoginTimer = setInterval(() => void runCmsDailyAutoLoginIfDue(), 10_000);
   },
@@ -672,12 +680,15 @@ async function handleTestCmsConnection() {
     // 若登录窗口处于打开状态，测试连接前先自动同步一次最新 Cookie，避免误用旧票据
     try {
       const snap = await extractCmsWindowCookie();
+      appendCmsLog(
+        `同步登录窗口 Cookie：共 ${snap.cookieNames.length} 项（cms1=${snap.hasCms1 ? "有" : "无"}，sso=${snap.hasSso ? "有" : "无"}）`,
+      );
       if ((snap.hasCms1 || snap.hasSso || snap.hasCmsToken) && snap.cookie) {
         cmsConfig.cookie = snap.cookie;
         if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
       }
-    } catch {
-      /* 登录窗口未打开时直接使用已保存的 Cookie */
+    } catch (syncErr) {
+      appendCmsLog(`未同步登录窗口 Cookie：${syncErr instanceof Error ? syncErr.message : String(syncErr)}`);
     }
     const res = await cmsQueryCapitalAndHolding({ ...cmsConfig });
     applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
