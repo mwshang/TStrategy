@@ -481,15 +481,29 @@ pub async fn cms_ocr_baidu(request: BaiduOcrRequest) -> Result<BaiduOcrResponse,
     Ok(BaiduOcrResponse { words, raw_text })
 }
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        out.push_str(" -> ");
+        out.push_str(&src.to_string());
+        cur = src.source();
+    }
+    out
+}
+
 #[tauri::command]
 pub async fn cms_request(request: CmsHttpRequest) -> Result<CmsHttpResponse, String> {
     let parsed_url = validate_cms_url(&request.url)?;
+    // t.cmschina.com 仅支持 TLS 1.2 且对 rustls 握手存在兼容性问题，实盘接口改用系统原生 TLS（Windows Schannel / macOS Security.framework）+ HTTP/1.1
     let client = reqwest::Client::builder()
+        .use_native_tls()
+        .http1_only()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(6))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("初始化实盘 HTTP 客户端失败：{e}"))?;
+        .map_err(|e| format!("初始化实盘 HTTP 客户端失败：{}", format_error_chain(&e)))?;
 
     let mut headers = HeaderMap::new();
     for (k, v) in &request.headers {
@@ -511,7 +525,7 @@ pub async fn cms_request(request: CmsHttpRequest) -> Result<CmsHttpResponse, Str
         .headers(headers)
         .send()
         .await
-        .map_err(|e| format!("招商证券接口请求失败：{e}"))?;
+        .map_err(|e| format!("招商证券接口请求失败：{}", format_error_chain(&e)))?;
 
     let status = response.status().as_u16();
     let set_cookies = response
