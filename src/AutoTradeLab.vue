@@ -355,10 +355,10 @@ async function runCmsDailyAutoLoginIfDue() {
   }
   const { dateKey, weekday, hour, minute } = beijingDateParts();
   if (weekday < 1 || weekday > 5) return;
-  if (hour !== 9 || minute > 5) return;
+  // 09:00 ~ 09:30（开盘前窗口）内未触发过均自动弹出，避免晚几分钟开机/唤醒错过 5 分钟窗口
+  if (hour !== 9 || minute > 30) return;
   try {
     if (localStorage.getItem(CMS_DAILY_LOGIN_DATE_KEY) === dateKey) return;
-    localStorage.setItem(CMS_DAILY_LOGIN_DATE_KEY, dateKey);
   } catch {
     /* ignore */
   }
@@ -372,13 +372,19 @@ async function runCmsDailyAutoLoginIfDue() {
       password: cmsLoginPassword.value,
       phone: cmsConfig.loginPhone,
     });
+    // 窗口成功弹出后再记录当日已触发，避免失败时当天不再重试
+    try {
+      localStorage.setItem(CMS_DAILY_LOGIN_DATE_KEY, dateKey);
+    } catch {
+      /* ignore */
+    }
     let captchaNote = "";
     try {
       const cap = await autoSolveCmsLoginCaptcha(cmsConfig);
       cmsCaptchaAnswer.value = cap.answer;
       captchaNote = cap.filled ? `，图形验证码已填(${cap.answer})` : "";
-    } catch {
-      /* 忽略图形验证码未出现时的异常 */
+    } catch (e) {
+      appendCmsLog(`09:00 图形验证码自动识别跳过：${e instanceof Error ? e.message : String(e)}`);
     }
     const smsRes = await fillCmsLoginFormWhenReady({
       account: cmsConfig.fundAccount,
@@ -404,7 +410,7 @@ watch(
     stopCmsDailyLoginTimer();
     if (!on) return;
     void runCmsDailyAutoLoginIfDue();
-    cmsDailyLoginTimer = setInterval(() => void runCmsDailyAutoLoginIfDue(), 20_000);
+    cmsDailyLoginTimer = setInterval(() => void runCmsDailyAutoLoginIfDue(), 10_000);
   },
   { immediate: true },
 );
@@ -492,12 +498,13 @@ function stopCmsLoginPollTimer() {
   }
 }
 
-/** 打开招商登录页后，后台每 3 秒静默检测浏览器是否已写入 cms1 票据；一旦登录成功即自动读取 Cookie 并连接，无需再手动点击测试连接。 */
+/** 打开招商登录页后，后台每 3 秒静默检测浏览器是否已写入有效票据；直到真正连接成功才停止轮询，避免被 WebView2 残留的旧 Cookie 提前中断。 */
 function startCmsLoginPollTimer() {
   stopCmsLoginPollTimer();
   const startedAt = Date.now();
+  let lastTriedCookie = "";
   cmsLoginPollTimer = setInterval(async () => {
-    if (cmsConnected.value || Date.now() - startedAt > 3 * 60 * 1000) {
+    if (cmsConnected.value || Date.now() - startedAt > 10 * 60 * 1000) {
       stopCmsLoginPollTimer();
       return;
     }
@@ -505,12 +512,15 @@ function startCmsLoginPollTimer() {
     cmsLoginPollInFlight = true;
     try {
       const snap = await extractCmsWindowCookie();
-      if (snap.hasCms1 && snap.cookie) {
+      if ((snap.hasCms1 || snap.hasSso) && snap.cookie && snap.cookie !== lastTriedCookie) {
+        lastTriedCookie = snap.cookie;
         cmsConfig.cookie = snap.cookie;
         if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
         if (!cmsConfig.enabled) cmsConfig.enabled = true;
-        stopCmsLoginPollTimer();
         await autoConnectCmsWithSavedCookie("检测到浏览器已登录");
+        if (cmsConnected.value) {
+          stopCmsLoginPollTimer();
+        }
       }
     } catch {
       /* 浏览器尚未登录完成或暂未就绪，继续轮询。 */
@@ -657,12 +667,23 @@ function handlePasteCmsCaptcha(event: ClipboardEvent) {
 
 async function handleTestCmsConnection() {
   cmsBusy.value = true;
-  cmsStatus.value = "正在查询招商证券资金与持仓…";
+  cmsStatus.value = "正在同步登录 Cookie 并查询招商证券资金与持仓…";
   try {
+    // 若登录窗口处于打开状态，测试连接前先自动同步一次最新 Cookie，避免误用旧票据
+    try {
+      const snap = await extractCmsWindowCookie();
+      if ((snap.hasCms1 || snap.hasSso || snap.hasCmsToken) && snap.cookie) {
+        cmsConfig.cookie = snap.cookie;
+        if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
+      }
+    } catch {
+      /* 登录窗口未打开时直接使用已保存的 Cookie */
+    }
     const res = await cmsQueryCapitalAndHolding({ ...cmsConfig });
     applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
     if (res.ok) {
       cmsConnected.value = true;
+      if (!cmsConfig.enabled) cmsConfig.enabled = true;
       if (res.fundAccount && !cmsConfig.fundAccount.trim()) cmsConfig.fundAccount = res.fundAccount;
       if (res.shGdzh && !cmsConfig.shGdzh.trim()) cmsConfig.shGdzh = res.shGdzh;
       if (res.szGdzh && !cmsConfig.szGdzh.trim()) cmsConfig.szGdzh = res.szGdzh;

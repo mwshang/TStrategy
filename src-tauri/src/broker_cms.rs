@@ -132,6 +132,7 @@ fn handle_captcha_bridge(app: &AppHandle, url: &Url) {
 #[tauri::command]
 pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(CMS_LOGIN_WINDOW_LABEL) {
+        let _ = existing.unminimize();
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
@@ -151,6 +152,7 @@ pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
         })
         .inner_size(1160.0, 780.0)
         .center()
+        .focused(true)
         .build()
         .map_err(|e| format!("打开招商登录窗口失败：{e}"))?;
     Ok(())
@@ -173,10 +175,16 @@ pub async fn cms_extract_window_cookies(app: AppHandle) -> Result<String, String
         .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
         .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”并完成登录".to_string())?;
     let mut merged = BTreeMap::<String, String>::new();
+    // 合并 .newone.com.cn 与 t.cmschina.com 全路径票据，后查的 t.cmschina.com 同名字段优先覆盖旧值
     for origin in [
         "https://newone.com.cn/",
+        "https://xtrade.newone.com.cn/",
+        "https://xtrade.newone.com.cn/trade/",
+        "https://cmschina.com/",
         CMS_COOKIE_ORIGIN,
-        "https://t.cmschina.com/",
+        "https://t.cmschina.com/pch5/trade/ssologin/",
+        "https://t.cmschina.com/pch5/trade/kstd/",
+        "https://t.cmschina.com/commonstock/",
     ] {
         if let Ok(url) = Url::parse(origin) {
             if let Ok(cookies) = window.cookies_for_url(url) {
