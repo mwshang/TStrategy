@@ -546,8 +546,9 @@ async function handleOpenCmsLogin() {
       captchaNote = cap.filled
         ? `；已自动识别并填入图形验证码：${cap.answer}`
         : `；图形验证码识别结果：${cap.answer}`;
-    } catch {
-      /* 若当前已在交易页或验证码未加载完，跳过自动识别。 */
+    } catch (e) {
+      /* 若当前已在交易页或验证码未加载完，跳过自动识别，但记录原因便于桌面端排查。 */
+      appendCmsLog(`图形验证码自动识别跳过：${e instanceof Error ? e.message : String(e)}`);
     }
     cmsStatus.value = `${res.message}${fillNote}${captchaNote}（登录成功后将自动检测并连接）`;
     appendCmsLog(cmsStatus.value);

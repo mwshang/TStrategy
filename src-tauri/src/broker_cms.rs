@@ -89,6 +89,10 @@ const CAPTCHA_CAPTURE_SCRIPT: &str = r#"
     location.href = 'https://cms-bridge.invalid/?status=' + status + '&d=' + encodeURIComponent(data || '');
   };
   try {
+    if (typeof img.src === 'string' && img.src.startsWith('data:image/')) {
+      send('ok', img.src);
+      return;
+    }
     const canvas = document.createElement('canvas');
     canvas.width = img.naturalWidth;
     canvas.height = img.naturalHeight;
@@ -246,13 +250,20 @@ pub async fn cms_fill_login_captcha(app: AppHandle, code: String) -> Result<(), 
     let script = format!(
         r#"
         (() => {{
-          const xpath = '/html/body/div/div[2]/div/div/div[1]/div[2]/div[3]/div/div/div/input';
-          let el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+          const isVisible = (el) => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden';
+          let el = Array.from(document.querySelectorAll('input')).find(
+            (i) => isVisible(i) && /计算结果/.test(i.placeholder || '')
+          );
           if (!el) {{
-            el = document.querySelector('input[placeholder*="验证码"], input[name*="vcode"], input[name*="captcha"]');
+            const xpath = '/html/body/div/div[2]/div/div/div[1]/div[2]/div[3]/div/div/div/input';
+            el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+          }}
+          if (!el) {{
+            el = document.querySelector('input[placeholder*="图形"], input[name*="vcode"], input[name*="captcha"]');
           }}
           if (el) {{
             const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+            el.focus();
             if (setter) setter.call(el, {val_json});
             else el.value = {val_json};
             el.dispatchEvent(new Event('input', {{ bubbles: true }}));
