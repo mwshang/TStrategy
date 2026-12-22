@@ -1326,4 +1326,21 @@ button.lab-tune:disabled {
   background: #e8f1ff;
   color: #1f6feb;
 }
+.lab-cms-logs {
+  margin: 6px 0 0;
+  padding: 6px 8px 6px 20px;
+  max-height: 180px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid #dfe7f2;
+  border-radius: 6px;
+  background: #f8fafd;
+  color: #5b6b7d;
+  font-size: 11px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+.lab-cms-logs li + li {
+  margin-top: 3px;
+}
 

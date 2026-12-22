@@ -514,6 +514,14 @@ pub async fn cms_request(request: CmsHttpRequest) -> Result<CmsHttpResponse, Str
             headers.insert(name, val);
         }
     }
+    // 招商网关遇到缺少 Content-Length 的空体 POST 会直接关闭连接（返回 0 字节），此处显式补齐字节长度
+    if !request.method.eq_ignore_ascii_case("GET") {
+        headers.insert(
+            reqwest::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&request.body.len().to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("0")),
+        );
+    }
 
     let req_builder = if request.method.eq_ignore_ascii_case("GET") {
         client.get(parsed_url)

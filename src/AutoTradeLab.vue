@@ -252,7 +252,7 @@ watch(
 );
 
 function appendCmsLog(line: string) {
-  cmsLogs.value = [`[${manualNowText()}] ${line}`, ...cmsLogs.value].slice(0, 20);
+  cmsLogs.value = [`[${manualNowText()}] ${line}`, ...cmsLogs.value].slice(0, 100);
 }
 
 function applyCmsUpdatedCookie(updated?: string, refreshedKeys?: string[]) {
@@ -4533,8 +4533,8 @@ const stepChart = computed(() => {
               </button>
             </div>
             <p v-if="cmsStatus" class="lab-hint">{{ cmsStatus }}</p>
-            <ul v-if="cmsLogs.length" class="lab-hint" style="margin: 4px 0 0; padding-left: 16px;">
-              <li v-for="(log, idx) in cmsLogs.slice(0, 5)" :key="idx">{{ log }}</li>
+            <ul v-if="cmsLogs.length" class="lab-cms-logs">
+              <li v-for="(log, idx) in cmsLogs" :key="idx">{{ log }}</li>
             </ul>
           </div>
 
