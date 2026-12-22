@@ -329,11 +329,42 @@ function onGlobalCmsStatus() {
   Object.assign(config, loadCmsBrokerConfig());
 }
 
+async function loadInitialCmsTables() {
+  await queryCapitalAndHoldings();
+  try {
+    Object.assign(config, loadCmsBrokerConfig());
+    const cancelRes = await cmsQueryCancelableOrders({ ...config });
+    syncCookie(cancelRes.updatedCookie, cancelRes.refreshedCookieKeys);
+    cancelableOrders.value = cancelRes.rows;
+    appendLog(`可撤委托：${cancelRes.message}`);
+  } catch (e) {
+    appendLog(`可撤委托查询失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+  try {
+    Object.assign(config, loadCmsBrokerConfig());
+    const entrustRes = await cmsQueryTodayEntrusts({ ...config });
+    syncCookie(entrustRes.updatedCookie, entrustRes.refreshedCookieKeys);
+    todayEntrusts.value = entrustRes.rows;
+    appendLog(`今日委托：${entrustRes.message}`);
+  } catch (e) {
+    appendLog(`今日委托查询失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+  try {
+    Object.assign(config, loadCmsBrokerConfig());
+    const dealRes = await cmsQueryTodayDeals({ ...config });
+    syncCookie(dealRes.updatedCookie, dealRes.refreshedCookieKeys);
+    todayDeals.value = dealRes.rows;
+    appendLog(`今日成交：${dealRes.message}`);
+  } catch (e) {
+    appendLog(`今日成交查询失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 onMounted(() => {
   window.addEventListener(CMS_STATUS_EVENT, onGlobalCmsStatus);
   void fillLatestPrice(true);
   if (config.enabled && (cookieInfo.value.hasCms1 || cookieInfo.value.hasSso)) {
-    void queryCapitalAndHoldings();
+    void loadInitialCmsTables();
   }
 });
 
