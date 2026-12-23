@@ -1,14 +1,17 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import * as ort from "onnxruntime-web/wasm";
+import * as ort from "onnxruntime-web";
 import { PNG } from "pngjs";
 import {
   type CaptchaOcrModel,
+  type DigitMlpJson,
   type RgbaImage,
   ctcDecode,
   detectOpGeometry,
+  parseDigitMlpJson,
   recognizeCaptchaRgba,
+  recognizeCaptchaWithMlp,
   resizeGrayLanczos,
   resizeRgbaBilinear,
 } from "./captchaOnnxOcr";
@@ -17,6 +20,7 @@ import { solveCaptchaMath } from "./cmsBroker";
 const fixtureDir = path.join(__dirname, "__fixtures__", "captcha");
 const modelPath = path.join(process.cwd(), "public", "captcha-ocr", "common_old.onnx");
 const charsetPath = path.join(process.cwd(), "public", "captcha-ocr", "charset-old.json");
+const mlpPath = path.join(process.cwd(), "public", "captcha-ocr", "digit-mlp.json");
 
 function loadPng(name: string): RgbaImage {
   const png = PNG.sync.read(readFileSync(path.join(fixtureDir, name)));
@@ -99,6 +103,24 @@ describe("captchaOnnxOcr 与 Python 版结果一致", () => {
 
   it("桌面小尺寸截图 cms_captcha_3plus9_small.png (80×21) 识别为 3 + 9，计算结果 12", async () => {
     const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_3plus9_small.png"));
+    expect(solveCaptchaMath(raw)).toBe("12");
+  });
+});
+
+describe("captchaOnnxOcr 纯 TS MLP 回退（零 WASM，macOS WKWebView 兼容）", () => {
+  const mlp = parseDigitMlpJson(JSON.parse(readFileSync(mlpPath, "utf-8")) as DigitMlpJson);
+
+  for (const sample of SAMPLES) {
+    it(`${sample.file} 纯 TS 识别为 ${sample.raw}，计算结果 ${sample.answer}`, () => {
+      const raw = recognizeCaptchaWithMlp(mlp, loadPng(sample.file));
+      expect(raw).toBe(sample.raw);
+      expect(solveCaptchaMath(raw)).toBe(sample.answer);
+    });
+  }
+
+  it("桌面小尺寸截图 cms_captcha_3plus9_small.png (80×21) 纯 TS 识别为 3 + 9，计算结果 12", () => {
+    const raw = recognizeCaptchaWithMlp(mlp, loadPng("cms_captcha_3plus9_small.png"));
+    expect(raw).toBe("3 + 9");
     expect(solveCaptchaMath(raw)).toBe("12");
   });
 });

@@ -7,8 +7,7 @@
  * 3. resizeGrayLanczos：与 PIL LANCZOS 等价的缩放到高 64；
  * 4. classifyGray：onnxruntime-web 推理 common_old.onnx，CTC 贪心解码 + 字符集过滤。
  */
-// 仅引入 WASM 后端，避免把 WebGPU/JSEP 运行时一并打包（约 30MB）
-import * as ort from "onnxruntime-web/wasm";
+import * as ort from "onnxruntime-web";
 
 export interface RgbaImage {
   width: number;
@@ -21,6 +20,28 @@ export interface CaptchaOcrModel {
   session: ort.InferenceSession;
   /** 字符集（与 ddddocr 的 CharsetManager.charset 顺序一致，索引 0 为 CTC blank） */
   charset: string[];
+}
+
+interface QuantizedMatrixJson {
+  scale: number;
+  shape: [number, number];
+  b64: string;
+}
+
+export interface DigitMlpJson {
+  W1: QuantizedMatrixJson;
+  b1: number[];
+  W2: QuantizedMatrixJson;
+  b2: number[];
+}
+
+export interface DigitMlpModel {
+  W1: Float32Array;
+  b1: Float32Array;
+  W2: Float32Array;
+  b2: Float32Array;
+  hidden: number;
+  classes: number;
 }
 
 interface CleanedSlot {
@@ -334,6 +355,190 @@ export async function recognizeCaptchaRgba(model: CaptchaOcrModel, img: RgbaImag
 }
 
 let modelPromise: Promise<CaptchaOcrModel> | null = null;
+let onnxUnavailable = false;
+let digitMlpPromise: Promise<DigitMlpModel> | null = null;
+
+function decodeQuantizedMatrix(m: QuantizedMatrixJson): Float32Array {
+  const bin = atob(m.b64);
+  const out = new Float32Array(bin.length);
+  const scale = m.scale;
+  for (let i = 0; i < bin.length; i++) {
+    const u = bin.charCodeAt(i);
+    const s = u >= 128 ? u - 256 : u;
+    out[i] = s * scale;
+  }
+  return out;
+}
+
+/** 解析量化后的纯 TS 数字 MLP 权重 JSON（用于 WASM/ONNX 不可用时的零依赖回退） */
+export function parseDigitMlpJson(raw: DigitMlpJson): DigitMlpModel {
+  return {
+    W1: decodeQuantizedMatrix(raw.W1),
+    b1: Float32Array.from(raw.b1),
+    W2: decodeQuantizedMatrix(raw.W2),
+    b2: Float32Array.from(raw.b2),
+    hidden: raw.W1.shape[1],
+    classes: raw.W2.shape[1],
+  };
+}
+
+/** 保留主要连通域，去除独立散点噪点 */
+function filterMainComponents(grid: Uint8Array, w: number, h: number): Uint8Array {
+  const vis = new Uint8Array(w * h);
+  const comps: number[][] = [];
+  const stack: number[] = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (!grid[idx] || vis[idx]) continue;
+      vis[idx] = 1;
+      stack.length = 0;
+      stack.push(idx);
+      const pts: number[] = [];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        pts.push(cur);
+        const cy = Math.trunc(cur / w);
+        const cx = cur - cy * w;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= h) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = cx + dx;
+            if (nx < 0 || nx >= w) continue;
+            const nidx = ny * w + nx;
+            if (grid[nidx] && !vis[nidx]) {
+              vis[nidx] = 1;
+              stack.push(nidx);
+            }
+          }
+        }
+      }
+      comps.push(pts);
+    }
+  }
+  if (comps.length === 0) return grid;
+  let maxSz = 0;
+  for (const c of comps) if (c.length > maxSz) maxSz = c.length;
+  const keepMin = Math.max(12, Math.trunc(maxSz * 0.2));
+  const out = new Uint8Array(w * h);
+  for (const c of comps) {
+    if (c.length >= keepMin) {
+      for (const idx of c) out[idx] = 1;
+    }
+  }
+  return out;
+}
+
+/** 将二值前景网格裁剪并等比居中缩放到 28×28 浮点向量（支持微平移 dx） */
+function normalizeGridTo28x28(grid: Uint8Array, w: number, h: number, dx = 0): Float32Array {
+  const cleaned = filterMainComponents(grid, w, h);
+  let x0 = w;
+  let x1 = -1;
+  let y0 = h;
+  let y1 = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (cleaned[y * w + x]) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  const canvas = new Float32Array(28 * 28);
+  if (x1 < x0 || y1 < y0) return canvas;
+  const cw = x1 - x0 + 1;
+  const ch = y1 - y0 + 1;
+  const scale = 20 / Math.max(ch, cw);
+  const nw = Math.max(1, Math.min(26, Math.round(cw * scale)));
+  const nh = Math.max(1, Math.min(26, Math.round(ch * scale)));
+  const ox = Math.max(0, Math.min(28 - nw, Math.trunc((28 - nw) / 2) + dx));
+  const oy = Math.trunc((28 - nh) / 2);
+  for (let y = 0; y < nh; y++) {
+    const sy = ((y + 0.5) * ch) / nh - 0.5;
+    const sy0 = Math.max(0, Math.min(ch - 1, Math.floor(sy)));
+    const sy1 = Math.max(0, Math.min(ch - 1, sy0 + 1));
+    const fy = Math.max(0, Math.min(1, sy - sy0));
+    for (let x = 0; x < nw; x++) {
+      const sx = ((x + 0.5) * cw) / nw - 0.5;
+      const sx0 = Math.max(0, Math.min(cw - 1, Math.floor(sx)));
+      const sx1 = Math.max(0, Math.min(cw - 1, sx0 + 1));
+      const fx = Math.max(0, Math.min(1, sx - sx0));
+      const v00 = cleaned[(y0 + sy0) * w + (x0 + sx0)];
+      const v10 = cleaned[(y0 + sy0) * w + (x0 + sx1)];
+      const v01 = cleaned[(y0 + sy1) * w + (x0 + sx0)];
+      const v11 = cleaned[(y0 + sy1) * w + (x0 + sx1)];
+      const val = (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+      canvas[(oy + y) * 28 + (ox + x)] = val;
+    }
+  }
+  return canvas;
+}
+
+/** 纯 TypeScript 数字分类（0-9），零 WASM 依赖，兼容 macOS WKWebView */
+export function classifyDigitMlp(mlp: DigitMlpModel, grid: Uint8Array, w: number, h: number): string {
+  const feat = normalizeGridTo28x28(grid, w, h, 0);
+  const hidden = mlp.hidden;
+  const classes = mlp.classes;
+  const a1 = new Float32Array(hidden);
+  for (let j = 0; j < hidden; j++) a1[j] = mlp.b1[j];
+  for (let i = 0; i < feat.length; i++) {
+    const xi = feat[i];
+    if (xi === 0) continue;
+    const row = i * hidden;
+    for (let j = 0; j < hidden; j++) a1[j] += xi * mlp.W1[row + j];
+  }
+  for (let j = 0; j < hidden; j++) if (a1[j] < 0) a1[j] = 0;
+  let best = 0;
+  let bestVal = -Infinity;
+  for (let c = 0; c < classes; c++) {
+    let s = mlp.b2[c];
+    for (let j = 0; j < hidden; j++) s += a1[j] * mlp.W2[j * classes + c];
+    if (s > bestVal) {
+      bestVal = s;
+      best = c;
+    }
+  }
+  return String(best);
+}
+
+/** 使用纯 TS MLP 分类器 + 几何运算符判断识别“数字 运算符 数字”验证码 */
+export function recognizeCaptchaWithMlp(mlp: DigitMlpModel, img: RgbaImage): string {
+  if (img.width <= 0 || img.height <= 0) return "";
+  let work = img;
+  if (work.width < 140 || work.height < 45) {
+    const scale = Math.max(200 / work.width, 48 / work.height);
+    work = resizeRgbaBilinear(work, Math.round(work.width * scale), Math.round(work.height * scale));
+  }
+  const W = work.width;
+  const H = work.height;
+  const y1 = W / H > 3.0 ? H : Math.trunc(H * 0.68);
+  const left = cleanNeutralSlot(work, 0, Math.trunc(W * 0.21), y1);
+  const op = cleanNeutralSlot(work, Math.trunc(W * 0.22), Math.trunc(W * 0.41), y1);
+  const right = cleanNeutralSlot(work, Math.trunc(W * 0.42), Math.trunc(W * 0.61), y1);
+  if (left.ink < 25 || right.ink < 25) return "";
+  const leftNum = classifyDigitMlp(mlp, left.grid, left.width, left.height);
+  const rightNum = classifyDigitMlp(mlp, right.grid, right.width, right.height);
+  const operator = detectOpGeometry(op.grid, op.width, op.height) ?? "+";
+  return `${leftNum} ${operator} ${rightNum}`;
+}
+
+/** 懒加载纯 TS 数字分类器权重（public/captcha-ocr/digit-mlp.json，约 100KB） */
+export function loadDigitMlpModel(baseUrl = "/captcha-ocr"): Promise<DigitMlpModel> {
+  if (!digitMlpPromise) {
+    digitMlpPromise = (async () => {
+      const res = await fetch(`${baseUrl}/digit-mlp.json`);
+      if (!res.ok) throw new Error(`备用验证码模型加载失败（HTTP ${res.status}）`);
+      return parseDigitMlpJson((await res.json()) as DigitMlpJson);
+    })().catch((err) => {
+      digitMlpPromise = null;
+      throw err;
+    });
+  }
+  return digitMlpPromise;
+}
 
 /** 懒加载 common_old.onnx 与字符集（放在 public/captcha-ocr 下随应用打包） */
 export function loadCaptchaOcrModel(baseUrl = "/captcha-ocr"): Promise<CaptchaOcrModel> {
@@ -349,11 +554,21 @@ export function loadCaptchaOcrModel(baseUrl = "/captcha-ocr"): Promise<CaptchaOc
       if (!charsetRes.ok) throw new Error(`验证码字符集加载失败（HTTP ${charsetRes.status}）`);
       const modelBytes = new Uint8Array(await modelRes.arrayBuffer());
       const charset = (await charsetRes.json()) as string[];
-      // 关闭扩展图优化，避免把量化算子融合成 DynamicQuantizeMatMul 导致 macOS WKWebView 下报 T2 kernel 缺失
-      const session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders: ["wasm"],
-        graphOptimizationLevel: "disabled",
-      });
+      // 按 basic -> all -> disabled 顺序尝试创建会话，兼顾 macOS WKWebView 与 Windows WebView2 的 WASM 兼容性
+      let session: ort.InferenceSession | null = null;
+      let lastErr: unknown;
+      for (const level of ["basic", "all", "disabled"] as const) {
+        try {
+          session = await ort.InferenceSession.create(modelBytes, {
+            executionProviders: ["wasm"],
+            graphOptimizationLevel: level,
+          });
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!session) throw lastErr ?? new Error("ONNX 推理会话创建失败");
       return { session, charset };
     })().catch((err) => {
       modelPromise = null;
@@ -381,8 +596,22 @@ export async function decodeCaptchaImageBase64(imageBase64: string): Promise<Rgb
   return { width: pixels.width, height: pixels.height, data: pixels.data };
 }
 
-/** 桌面端入口：base64 图片 → 本地 ONNX 识别 → 原始文本（如 `2 + 2`） */
+/**
+ * 桌面端入口：base64 图片 → 本地识别 → 原始文本（如 `2 + 2`）。
+ * 优先走 ONNX（ddddocr）；若当前 WebView 的 WASM 不支持该 ONNX 会话（如 macOS WKWebView），
+ * 自动无缝回退到纯 TypeScript 轻量数字分类器（零 WASM 依赖）。
+ */
 export async function recognizeCaptchaOnDevice(imageBase64: string): Promise<string> {
-  const [model, image] = await Promise.all([loadCaptchaOcrModel(), decodeCaptchaImageBase64(imageBase64)]);
-  return recognizeCaptchaRgba(model, image);
+  const image = await decodeCaptchaImageBase64(imageBase64);
+  if (!onnxUnavailable) {
+    try {
+      const model = await loadCaptchaOcrModel();
+      const raw = await recognizeCaptchaRgba(model, image);
+      if (raw) return raw;
+    } catch {
+      onnxUnavailable = true;
+    }
+  }
+  const mlp = await loadDigitMlpModel();
+  return recognizeCaptchaWithMlp(mlp, image);
 }

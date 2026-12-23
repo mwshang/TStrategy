@@ -1,7 +1,7 @@
 {
   "name": "t-calculator",
   "private": true,
-  "version": "0.9.71",
+  "version": "0.9.72",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
@@ -23,7 +23,7 @@
     "decimal.js": "^10.6.0",
     "echarts": "^6.1.0",
     "markdown-it": "^15.0.3",
-    "onnxruntime-web": "^1.31.1",
+    "onnxruntime-web": "1.20.1",
     "pinyin-pro": "3.29.3",
     "pngjs": "^7.0.0",
     "tesseract.js": "^7.0.0",
