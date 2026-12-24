@@ -247,24 +247,30 @@ async function refreshActiveTab() {
   else if (activeTab.value === "deals") await queryDeals();
 }
 
-async function submitOrder(side: "buy" | "sell") {
-  Object.assign(config, loadCmsBrokerConfig());
-  const code = normalizeSecurityId(orderSecurityId.value);
-  const price = orderPrice.value.trim();
-  const qty = orderQuantity.value.trim();
+const confirmModal = ref<{
+  title: string;
+  message: string;
+  confirmText: string;
+  onConfirm: () => void | Promise<void>;
+} | null>(null);
+
+function openConfirmModal(
+  title: string,
+  message: string,
+  confirmText: string,
+  onConfirm: () => void | Promise<void>,
+) {
+  confirmModal.value = { title, message, confirmText, onConfirm };
+}
+
+function runConfirmModal() {
+  const modal = confirmModal.value;
+  confirmModal.value = null;
+  if (modal) void modal.onConfirm();
+}
+
+async function executeSubmitOrder(side: "buy" | "sell", code: string, price: string, qty: string) {
   const sideText = side === "buy" ? "买入" : "卖出";
-  if (!code) {
-    statusText.value = "请输入有效的 6 位证券代码（例如 510300、600519、000001）";
-    return;
-  }
-  if (!config.enabled) {
-    statusText.value = "请先在“T策略 → 招商证券实盘连接”中勾选启用招商实盘接口";
-    return;
-  }
-  const ok = window.confirm(
-    `确认向招商证券提交【真实${sideText}委托】？\n证券代码：${code}\n委托价格：${price}\n委托数量：${qty} 股`,
-  );
-  if (!ok) return;
   busy.value = true;
   statusText.value = `正在提交${sideText}委托…`;
   try {
@@ -290,15 +296,29 @@ async function submitOrder(side: "buy" | "sell") {
   }
 }
 
-async function submitCancel(scdm: string | number, hth: string) {
+async function submitOrder(side: "buy" | "sell") {
   Object.assign(config, loadCmsBrokerConfig());
-  const trimmedHth = hth.trim();
-  if (!trimmedHth) {
-    statusText.value = "请先输入合同号（hth）";
+  const code = normalizeSecurityId(orderSecurityId.value);
+  const price = orderPrice.value.trim();
+  const qty = orderQuantity.value.trim();
+  const sideText = side === "buy" ? "买入" : "卖出";
+  if (!code) {
+    statusText.value = "请输入有效的 6 位证券代码（例如 510300、600519、000001）";
     return;
   }
-  const ok = window.confirm(`确认撤销招商证券委托？\n合同号：${trimmedHth}\n市场代码：${scdm}`);
-  if (!ok) return;
+  if (!config.enabled) {
+    statusText.value = "请先在“招商证券 → 登录设置”中勾选启用招商实盘接口";
+    return;
+  }
+  openConfirmModal(
+    `提交真实${sideText}委托`,
+    `确认向招商证券提交【真实${sideText}委托】？\n证券代码：${code}\n委托价格：${price}\n委托数量：${qty} 股`,
+    `确认${sideText}`,
+    () => executeSubmitOrder(side, code, price, qty),
+  );
+}
+
+async function executeSubmitCancel(scdm: string | number, trimmedHth: string) {
   busy.value = true;
   statusText.value = `正在撤单（合同号 ${trimmedHth}）…`;
   try {
@@ -308,6 +328,7 @@ async function submitCancel(scdm: string | number, hth: string) {
     appendLog(`撤单：${res.message}`);
     if (res.ok) {
       await queryCancelable();
+      await queryEntrusts();
     }
   } catch (e) {
     statusText.value = e instanceof Error ? e.message : "撤单失败";
@@ -315,6 +336,21 @@ async function submitCancel(scdm: string | number, hth: string) {
   } finally {
     busy.value = false;
   }
+}
+
+async function submitCancel(scdm: string | number, hth: string) {
+  Object.assign(config, loadCmsBrokerConfig());
+  const trimmedHth = hth.trim();
+  if (!trimmedHth) {
+    statusText.value = "请先输入合同号（hth）";
+    return;
+  }
+  openConfirmModal(
+    "确认撤单",
+    `确认撤销招商证券委托？\n合同号：${trimmedHth}\n市场代码：${scdm}`,
+    "确认撤单",
+    () => executeSubmitCancel(scdm, trimmedHth),
+  );
 }
 
 function pickHoldingForOrder(row: Record<string, unknown>) {
@@ -719,10 +755,58 @@ onBeforeUnmount(() => {
       </div>
     </div>
     </div>
+    <div
+      v-if="confirmModal"
+      class="cms-confirm-mask"
+      @click.self="confirmModal = null"
+    >
+      <div class="cms-confirm-box" role="dialog" aria-modal="true">
+        <h4>{{ confirmModal.title }}</h4>
+        <p class="cms-confirm-msg">{{ confirmModal.message }}</p>
+        <div class="cms-confirm-actions">
+          <button type="button" @click="confirmModal = null">取消</button>
+          <button type="button" class="btn-buy" @click="runConfirmModal">
+            {{ confirmModal.confirmText }}
+          </button>
+        </div>
+      </div>
+    </div>
   </section>
 </template>
 
 <style scoped>
+.cms-confirm-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cms-confirm-box {
+  background: #fff;
+  border-radius: 10px;
+  padding: 18px 20px;
+  width: min(380px, 90vw);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+}
+.cms-confirm-box h4 {
+  margin: 0 0 10px;
+  font-size: 16px;
+}
+.cms-confirm-msg {
+  margin: 0 0 16px;
+  white-space: pre-line;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #334155;
+}
+.cms-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .cms-test-page {
   display: flex;
   flex-direction: column;
