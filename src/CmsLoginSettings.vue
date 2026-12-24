@@ -431,7 +431,7 @@ async function handleOpenCmsLogin() {
       phone: cmsConfig.loginPhone,
     });
     let fillNote = "";
-    if (isTauri()) {
+    if (isTauri() && !cmsConfig.oneClickLogin) {
       void fillCmsLoginFormWhenReady({
         account: cmsConfig.fundAccount,
         password: cmsLoginPassword.value,
@@ -449,7 +449,23 @@ async function handleOpenCmsLogin() {
     } catch (e) {
       appendCmsLog(`图形验证码自动识别跳过：${e instanceof Error ? e.message : String(e)}`);
     }
-    cmsStatus.value = `${res.message}${fillNote}${captchaNote}（登录成功后将自动检测并连接）`;
+    let smsNote = "";
+    if (cmsConfig.oneClickLogin) {
+      try {
+        const smsRes = await fillCmsLoginFormWhenReady({
+          account: cmsConfig.fundAccount,
+          password: cmsLoginPassword.value,
+          phone: cmsConfig.loginPhone,
+          clickGetSms: true,
+        });
+        smsNote = smsRes.clickedSms
+          ? "；一键登录已触发发送手机短信验证码，等待自动登录"
+          : "；一键登录未检测到“获取验证码”按钮，请检查登录页";
+      } catch (e) {
+        appendCmsLog(`一键登录触发发送短信失败：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    cmsStatus.value = `${res.message}${fillNote}${captchaNote}${smsNote}（登录成功后将自动检测并连接）`;
     appendCmsLog(cmsStatus.value);
     startMacSmsAutoLoginPoll(Math.floor(Date.now() / 1000) - 5);
     startCmsLoginPollTimer();
@@ -807,6 +823,11 @@ onBeforeUnmount(() => {
           <input v-model.number="cmsConfig.keepAliveMinutes" type="number" min="1" max="30" />
         </label>
       </div>
+
+      <label class="cms-check">
+        <input v-model="cmsConfig.oneClickLogin" type="checkbox" />
+        <span>一键登录（打开登录页后自动识别图形验证码、发送短信验证码并自动登录）</span>
+      </label>
 
       <label class="cms-check">
         <input v-model="cmsConfig.autoDailyLogin" type="checkbox" />
