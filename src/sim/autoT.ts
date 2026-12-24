@@ -245,6 +245,11 @@ export interface AutoTConfig {
   pathBefore?: string;
   /** 实盘模式下开仓/平仓使用的当前成交时间，替代K线收盘时间。 */
   liveExecutionTime?: string;
+  /**
+   * 实时账本的完整K线根数。逐根回放时 points 只是前缀，
+   * 必须用完整长度判断“真正的最后一根”，避免历史成交被写成当前系统时间。
+   */
+  liveSeriesLength?: number;
   /** Continue from a previous live checkpoint instead of replaying earlier bars. */
   resume?: AutoTResume;
 }
@@ -1207,9 +1212,10 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (!open) return;
     const leg = open;
     const price = exitPrice ?? p.price;
+    const liveLastIndex = (config.liveSeriesLength ?? points.length) - 1;
     const closeTime =
       exitTime ??
-      (config.forceCloseAtEnd === false && config.liveExecutionTime && index === points.length - 1
+      (config.forceCloseAtEnd === false && config.liveExecutionTime && index === liveLastIndex
         ? config.liveExecutionTime
         : p.time);
     let gross: Decimal, fees: Decimal, net: Decimal, buyPrice: string, sellPrice: string;
@@ -2938,8 +2944,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (forwardHit) {
       entryLocated = pathHit("forward", forwardHit);
       const fill: string = entryLocated?.fill ?? forwardHit.fill;
+      const liveLastIndex = (config.liveSeriesLength ?? points.length) - 1;
       const openTime: string =
-        live && config.liveExecutionTime && i === points.length - 1
+        live && config.liveExecutionTime && i === liveLastIndex
           ? config.liveExecutionTime
           : (entryLocated?.time ?? p.time);
       const buy = calculateFee({
@@ -2972,8 +2979,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     } else if (reverseHit) {
       entryLocated = pathHit("reverse", reverseHit);
       const fill: string = entryLocated?.fill ?? reverseHit.fill;
+      const liveLastIndex = (config.liveSeriesLength ?? points.length) - 1;
       const openTime: string =
-        live && config.liveExecutionTime && i === points.length - 1
+        live && config.liveExecutionTime && i === liveLastIndex
           ? config.liveExecutionTime
           : (entryLocated?.time ?? p.time);
       const sell = calculateFee({

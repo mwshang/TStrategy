@@ -626,6 +626,35 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.cycles[0].closeTime).toBe("2026/12/24 09:45");
   });
 
+  it("登录后逐根回放历史K线时，开平仓时间不被当前系统时间覆盖", () => {
+    const bars: PricePoint[] = [
+      { time: "2026/12/24 09:30", price: "10.00" },
+      { time: "2026/12/24 09:45", price: "9.80", high: "10.50", low: "9.70" },
+      { time: "2026/12/24 15:00", price: "10.10", high: "10.15", low: "10.05" },
+    ];
+    let resume: AutoTConfig["resume"];
+    let last = runAutoT(
+      { ...forward(), forceCloseAtEnd: false, liveExecutionTime: "2026/12/24 16:17", liveSeriesLength: bars.length },
+      bars.slice(0, 1),
+    );
+    for (let index = 1; index < bars.length; index++) {
+      resume = { ...last.checkpoint, startIndex: index };
+      last = runAutoT(
+        {
+          ...forward(),
+          forceCloseAtEnd: false,
+          liveExecutionTime: "2026/12/24 16:17",
+          liveSeriesLength: bars.length,
+          resume,
+        },
+        bars.slice(0, index + 1),
+      );
+    }
+    expect(last.cycles).toHaveLength(1);
+    expect(last.cycles[0].openTime).toBe("2026/12/24 09:45");
+    expect(last.cycles[0].closeTime).toBe("2026/12/24 09:45");
+  });
+
   it("止盈只出现在开仓那根更小周期时，开仓当根不平仓", () => {
     const bars: PricePoint[] = [
       { time: "12/01 09:30", price: "10.00", high: "10.00", low: "10.00", open: "10.00" },

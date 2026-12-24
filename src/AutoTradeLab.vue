@@ -2515,6 +2515,7 @@ function liveRunConfig(
     lastSessionOpen: liveKlineWindow.value?.lastSessionComplete === false,
     streakSeries: liveKlineStreak.value,
     liveExecutionTime: manualNowText(),
+    liveSeriesLength: livePoints.value.length,
     resume: resume && startIndex !== undefined ? { ...resume, startIndex } : undefined,
   };
 }
