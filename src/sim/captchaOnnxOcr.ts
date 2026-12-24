@@ -291,12 +291,27 @@ async function classifyGrayImage(
   const classes = dims[dims.length - 1];
   const data = out.data as Float32Array;
   const steps = Math.floor(data.length / classes);
+  // 与 ddddocr.set_ranges 一致：在 blank(0) + allowed 候选索引内取 argmax，避免数字 1 被误判为 i/l 后被过滤成空
+  const candidateIdx: number[] = [0];
+  const seen = new Set<number>([0]);
+  const firstIndex = new Map<string, number>();
+  model.charset.forEach((ch, i) => {
+    if (!firstIndex.has(ch)) firstIndex.set(ch, i);
+  });
+  for (const ch of allowed) {
+    const idx = firstIndex.get(ch);
+    if (idx !== undefined && idx < classes && !seen.has(idx)) {
+      seen.add(idx);
+      candidateIdx.push(idx);
+    }
+  }
   const indices: number[] = [];
   for (let t = 0; t < steps; t++) {
     const base = t * classes;
-    let best = 0;
-    let bestVal = data[base];
-    for (let c = 1; c < classes; c++) {
+    let best = candidateIdx[0];
+    let bestVal = data[base + best];
+    for (let k = 1; k < candidateIdx.length; k++) {
+      const c = candidateIdx[k];
       const v = data[base + c];
       if (v > bestVal) {
         bestVal = v;
@@ -449,6 +464,45 @@ function normalizeGridTo28x28(grid: Uint8Array, w: number, h: number, dx = 0): F
   }
   const canvas = new Float32Array(28 * 28);
   if (x1 < x0 || y1 < y0) return canvas;
+  // 若外接框被横向/斜向细干扰线异常拉宽（宽 > 高 * 0.55），裁掉首尾墨水 < 4px 的稀疏干扰线尾列
+  if (x1 - x0 + 1 > (y1 - y0 + 1) * 0.55) {
+    let tx0 = x0;
+    let tx1 = x1;
+    while (tx0 < tx1) {
+      let s = 0;
+      for (let y = y0; y <= y1; y++) s += cleaned[y * w + tx0];
+      if (s >= 4) break;
+      tx0++;
+    }
+    while (tx1 > tx0) {
+      let s = 0;
+      for (let y = y0; y <= y1; y++) s += cleaned[y * w + tx1];
+      if (s >= 4) break;
+      tx1--;
+    }
+    if (tx1 >= tx0) {
+      x0 = tx0;
+      x1 = tx1;
+    }
+    let ty0 = y0;
+    let ty1 = y1;
+    while (ty0 < ty1) {
+      let s = 0;
+      for (let x = x0; x <= x1; x++) s += cleaned[ty0 * w + x];
+      if (s >= 2) break;
+      ty0++;
+    }
+    while (ty1 > ty0) {
+      let s = 0;
+      for (let x = x0; x <= x1; x++) s += cleaned[ty1 * w + x];
+      if (s >= 2) break;
+      ty1--;
+    }
+    if (ty1 >= ty0) {
+      y0 = ty0;
+      y1 = ty1;
+    }
+  }
   const cw = x1 - x0 + 1;
   const ch = y1 - y0 + 1;
   const scale = 20 / Math.max(ch, cw);

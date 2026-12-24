@@ -129,17 +129,27 @@ fn handle_captcha_bridge(app: &AppHandle, url: &Url) {
     let _ = app.emit(CAPTCHA_EVENT, CmsLoginCaptchaPayload { status, data_url });
 }
 
+/// 将登录窗口可靠唤起到前台（短时置顶再取消，避免 09:00 后台自动登录时被系统防抢焦点拦截）。
+fn bring_login_window_to_front(window: tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_focus();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let _ = window.set_always_on_top(false);
+    });
+}
+
 #[tauri::command]
 pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(CMS_LOGIN_WINDOW_LABEL) {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        bring_login_window_to_front(existing);
         return Ok(());
     }
     let url = Url::parse(CMS_LOGIN_URL).map_err(|e| format!("解析登录地址失败：{e}"))?;
     let nav_app = app.clone();
-    WebviewWindowBuilder::new(&app, CMS_LOGIN_WINDOW_LABEL, WebviewUrl::External(url))
+    let win = WebviewWindowBuilder::new(&app, CMS_LOGIN_WINDOW_LABEL, WebviewUrl::External(url))
         .title("招商证券网页登录（登录后回主窗口点“读取 Cookie”）")
         .user_agent(CHROME_WIN_UA)
         .initialization_script(ANTI_DETECT_INIT_SCRIPT)
@@ -155,6 +165,7 @@ pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
         .focused(true)
         .build()
         .map_err(|e| format!("打开招商登录窗口失败：{e}"))?;
+    bring_login_window_to_front(win);
     Ok(())
 }
 

@@ -344,7 +344,12 @@ function selectTab(tab: "holdings" | "cancelable" | "entrusts" | "deals" | "logs
 }
 
 function onGlobalCmsStatus() {
+  const wasConnected = connected.value;
   Object.assign(config, loadCmsBrokerConfig());
+  connected.value = getCmsConnectionStatus().connected;
+  if (!wasConnected && connected.value && props.active) {
+    void loadInitialCmsTables();
+  }
 }
 
 async function loadInitialCmsTables() {

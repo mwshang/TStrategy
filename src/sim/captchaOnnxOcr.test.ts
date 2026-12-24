@@ -105,6 +105,17 @@ describe("captchaOnnxOcr 与 Python 版结果一致", () => {
     const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_3plus9_small.png"));
     expect(solveCaptchaMath(raw)).toBe("12");
   });
+
+  it("桌面小尺寸截图 cms_captcha_5plus1_small.png (80×21) 识别为 5 + 1，计算结果 6", async () => {
+    const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_5plus1_small.png"));
+    expect(raw).toBe("5 + 1");
+    expect(solveCaptchaMath(raw)).toBe("6");
+  });
+
+  it("桌面小尺寸截图 cms_captcha_3plus3_small.png (80×21) 识别为 3 + 3，计算结果 6", async () => {
+    const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_3plus3_small.png"));
+    expect(solveCaptchaMath(raw)).toBe("6");
+  });
 });
 
 describe("captchaOnnxOcr 纯 TS MLP 回退（零 WASM，macOS WKWebView 兼容）", () => {
@@ -122,5 +133,11 @@ describe("captchaOnnxOcr 纯 TS MLP 回退（零 WASM，macOS WKWebView 兼容�
     const raw = recognizeCaptchaWithMlp(mlp, loadPng("cms_captcha_3plus9_small.png"));
     expect(raw).toBe("3 + 9");
     expect(solveCaptchaMath(raw)).toBe("12");
+  });
+
+  it("桌面小尺寸截图 cms_captcha_3plus3_small.png (80×21) 纯 TS 识别为 3 + 3，计算结果 6", () => {
+    const raw = recognizeCaptchaWithMlp(mlp, loadPng("cms_captcha_3plus3_small.png"));
+    expect(raw).toBe("3 + 3");
+    expect(solveCaptchaMath(raw)).toBe("6");
   });
 });
