@@ -3258,6 +3258,12 @@ const openPositionRows = computed((): OpenPositionRow[] => {
   const rows: OpenPositionRow[] = [];
   const pos = shown.value?.openPosition;
   if (pos) {
+    const posPending =
+      getBrokerOrderTrack({
+        openTime: pos.openTime,
+        openPrice: pos.openPrice,
+        type: pos.type,
+      })?.stage === "pending";
     rows.push({
       key: `strategy-${pos.cycle}`,
       manual: false,
@@ -3269,9 +3275,9 @@ const openPositionRows = computed((): OpenPositionRow[] => {
       lastTime: pos.lastTime,
       lastPrice: pos.lastPrice,
       calendarDays: pos.calendarDays,
-      floating: pos.floating,
+      floating: posPending ? "0.00" : pos.floating,
       openReason: pos.openReason,
-      reason: pos.reason,
+      reason: posPending ? "等待券商成交" : pos.reason,
       stopPrice: nearestExitPrice(pos.openPrice, pos.type, "stop"),
       takeProfitPrice: nearestExitPrice(pos.openPrice, pos.type, "move"),
     });
@@ -3295,6 +3301,7 @@ const openPositionRows = computed((): OpenPositionRow[] => {
       type: trade.direction,
     });
     if (track?.stage === "cancelled") continue;
+    const isPending = track?.stage === "pending";
     manualNo++;
     rows.push({
       key: `manual-${trade.id}`,
@@ -3308,9 +3315,13 @@ const openPositionRows = computed((): OpenPositionRow[] => {
       lastTime: mark ? lastTime : "—",
       lastPrice: mark || "—",
       calendarDays: manualDaysHeld(trade),
-      floating: feeProfile ? manualFloating(trade, mark, asset, feeProfile) : "0.00",
+      floating: isPending
+        ? "0.00"
+        : feeProfile
+          ? manualFloating(trade, mark, asset, feeProfile)
+          : "0.00",
       openReason: "手动开仓",
-      reason: "等待手动平仓",
+      reason: isPending ? "等待券商成交" : "等待手动平仓",
       stopPrice: nearestExitPrice(trade.openPrice, trade.direction, "stop"),
       takeProfitPrice: nearestExitPrice(trade.openPrice, trade.direction, "move"),
     });
