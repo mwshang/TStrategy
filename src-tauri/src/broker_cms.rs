@@ -384,12 +384,18 @@ pub async fn cms_fill_login_form(
 }
 
 /// 桌面版：将短信验证码填入登录窗口当前可见的短信输入框（逻辑与 fillCmsSmsCodeInCdp 一致）。
+/// 当 `auto_submit = Some(true)` 时，填入后延迟 250ms 自动点击“登录”按钮。
 #[tauri::command]
-pub async fn cms_fill_login_sms(app: AppHandle, code: String) -> Result<(), String> {
+pub async fn cms_fill_login_sms(
+    app: AppHandle,
+    code: String,
+    auto_submit: Option<bool>,
+) -> Result<(), String> {
     let window = app
         .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
         .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”".to_string())?;
     let val_json = serde_json::to_string(code.trim()).map_err(|e| e.to_string())?;
+    let submit_flag = if auto_submit.unwrap_or(false) { "true" } else { "false" };
     let script = format!(
         r#"
         (() => {{
@@ -405,6 +411,19 @@ pub async fn cms_fill_login_sms(app: AppHandle, code: String) -> Result<(), Stri
           else el.value = {val_json};
           el.dispatchEvent(new Event('input', {{ bubbles: true }}));
           el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+          el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
+          if ({submit_flag}) {{
+            setTimeout(() => {{
+              const loginBtn = Array.from(document.querySelectorAll('button')).find(
+                (b) =>
+                  isVisible(b) &&
+                  !b.disabled &&
+                  (/^登\s*录$|立即登录|安全登录/.test((b.innerText || '').trim()) ||
+                    /login[-_]?btn/i.test(b.className || ''))
+              );
+              if (loginBtn) loginBtn.click();
+            }}, 250);
+          }}
         }})();
         "#
     );
@@ -412,6 +431,132 @@ pub async fn cms_fill_login_sms(app: AppHandle, code: String) -> Result<(), Stri
         .eval(&script)
         .map_err(|e| format!("向登录窗口填入短信验证码失败：{e}"))?;
     Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmsMacSmsCode {
+    pub rowid: i64,
+    pub code: String,
+    pub received_at: i64,
+    pub text: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_hex_to_lossy_utf8(hex: &str) -> String {
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16);
+        let lo = (bytes[i + 1] as char).to_digit(16);
+        if let (Some(h), Some(l)) = (hi, lo) {
+            out.push(((h << 4) | l) as u8);
+        }
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从招商证券短信中提取 6 位数字验证码（如 `【招商证券】287071（验证码，请勿泄露）...95565`）。
+#[cfg(any(target_os = "macos", test))]
+fn extract_cms_sms_code(text: &str) -> Option<String> {
+    if !(text.contains("招商") || text.contains("95565")) || !text.contains("验证码") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start == 6 {
+                return Some(text[start..i].to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// macOS 专用：只读查询本机 `~/Library/Messages/chat.db` 中 `since_unix_sec` 之后收到的招商证券 6 位短信验证码。
+/// 非 macOS 平台直接返回 `Ok(None)`，不影响 Windows 版本。
+#[tauri::command]
+pub async fn cms_read_macos_sms_code(since_unix_sec: i64) -> Result<Option<CmsMacSmsCode>, String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = since_unix_sec;
+        Ok(None)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "无法获取当前用户主目录".to_string())?;
+        let db_path = format!("{home}/Library/Messages/chat.db");
+        if !std::path::Path::new(&db_path).exists() {
+            return Ok(None);
+        }
+        let sql = "SELECT ROWID, date, COALESCE(replace(replace(text, char(10), ' '), char(9), ' '), ''), COALESCE(hex(attributedBody), '') FROM message WHERE is_from_me = 0 ORDER BY ROWID DESC LIMIT 20;";
+        let output = std::process::Command::new("/usr/bin/sqlite3")
+            .args(["-readonly", "-separator", "\t", &db_path, sql])
+            .output()
+            .map_err(|e| format!("调用 sqlite3 读取 Mac 信息失败：{e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("authorization denied")
+                || stderr.contains("unable to open")
+                || stderr.contains("Operation not permitted")
+                || stderr.contains("not permitted")
+            {
+                return Err(
+                    "无法读取 Mac 信息数据库，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 TStock 后重启应用"
+                        .into(),
+                );
+            }
+            return Err(format!("读取 Mac 信息数据库失败：{}", stderr.trim()));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let Ok(rowid) = parts[0].trim().parse::<i64>() else {
+                continue;
+            };
+            let Ok(raw_date) = parts[1].trim().parse::<i64>() else {
+                continue;
+            };
+            // Apple Core Data 时间戳起点为 2001-01-01 00:00:00 UTC (978307200)，macOS High Sierra+ 为纳秒级
+            let msg_unix = if raw_date > 1_000_000_000_000 {
+                raw_date / 1_000_000_000 + 978_307_200
+            } else {
+                raw_date + 978_307_200
+            };
+            if msg_unix < since_unix_sec {
+                continue;
+            }
+            let raw_text = parts[2].trim();
+            let body = if !raw_text.is_empty() {
+                raw_text.to_string()
+            } else if let Some(hex_body) = parts.get(3) {
+                decode_hex_to_lossy_utf8(hex_body.trim())
+            } else {
+                String::new()
+            };
+            if let Some(code) = extract_cms_sms_code(&body) {
+                return Ok(Some(CmsMacSmsCode {
+                    rowid,
+                    code,
+                    received_at: msg_unix,
+                    text: body,
+                }));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -503,9 +648,89 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
     out
 }
 
+fn resolve_log_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_log_dir()
+        .or_else(|_| app.path().app_data_dir().map(|d| d.join("logs")))
+        .map_err(|e| format!("无法获取日志目录：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建日志目录失败：{e}"))?;
+    Ok(dir)
+}
+
+fn write_cms_log_line(
+    app: &AppHandle,
+    level: &str,
+    category: &str,
+    message: &str,
+    detail: Option<&str>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let dir = resolve_log_dir(app)?;
+    let now = chrono::Local::now();
+    let file_path = dir.join(format!("cms-live-{}.log", now.format("%Y-%m-%d")));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file_path)
+        .map_err(|e| format!("打开日志文件失败：{e}"))?;
+    let ts = now.format("%Y-%m-%d %H:%M:%S%.3f");
+    let clean_msg = message.replace('\r', " ").replace('\n', " ");
+    match detail.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            let clean_detail = d.replace('\r', " ").replace('\n', " ");
+            writeln!(file, "[{ts}] [{level}] [{category}] {clean_msg} | {clean_detail}")
+        }
+        None => writeln!(file, "[{ts}] [{level}] [{category}] {clean_msg}"),
+    }
+    .map_err(|e| format!("写入日志文件失败：{e}"))
+}
+
 #[tauri::command]
-pub async fn cms_request(request: CmsHttpRequest) -> Result<CmsHttpResponse, String> {
+pub async fn cms_append_log(
+    app: AppHandle,
+    level: String,
+    category: String,
+    message: String,
+    detail: Option<String>,
+) -> Result<(), String> {
+    let lvl = if level.trim().is_empty() { "INFO" } else { level.trim() };
+    let cat = if category.trim().is_empty() { "CMS" } else { category.trim() };
+    write_cms_log_line(&app, lvl, cat, &message, detail.as_deref())
+}
+
+#[tauri::command]
+pub async fn cms_get_log_dir(app: AppHandle) -> Result<String, String> {
+    let dir = resolve_log_dir(&app)?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn cms_open_log_dir(app: AppHandle) -> Result<String, String> {
+    let dir = resolve_log_dir(&app)?;
+    let path_str = dir.to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+    Ok(path_str)
+}
+
+#[tauri::command]
+pub async fn cms_request(app: AppHandle, request: CmsHttpRequest) -> Result<CmsHttpResponse, String> {
+    let started = std::time::Instant::now();
     let parsed_url = validate_cms_url(&request.url)?;
+    let url_path = parsed_url.path().to_string();
+    let method_upper = request.method.to_ascii_uppercase();
+    let body_len = request.body.len();
     // t.cmschina.com 仅支持 TLS 1.2 且对 rustls 握手存在兼容性问题，实盘接口改用系统原生 TLS（Windows Schannel / macOS Security.framework）+ HTTP/1.1
     let client = reqwest::Client::builder()
         .use_native_tls()
@@ -529,7 +754,7 @@ pub async fn cms_request(request: CmsHttpRequest) -> Result<CmsHttpResponse, Str
     if !request.method.eq_ignore_ascii_case("GET") {
         headers.insert(
             reqwest::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&request.body.len().to_string())
+            HeaderValue::from_str(&body_len.to_string())
                 .unwrap_or_else(|_| HeaderValue::from_static("0")),
         );
     }
@@ -540,11 +765,20 @@ pub async fn cms_request(request: CmsHttpRequest) -> Result<CmsHttpResponse, Str
         client.post(parsed_url).body(request.body)
     };
 
-    let response = req_builder
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| format!("招商证券接口请求失败：{}", format_error_chain(&e)))?;
+    let response = match req_builder.headers(headers).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            let chain = format_error_chain(&e);
+            let _ = write_cms_log_line(
+                &app,
+                "ERROR",
+                "HTTP",
+                &format!("{method_upper} {url_path} 失败 ({}ms)", started.elapsed().as_millis()),
+                Some(&chain),
+            );
+            return Err(format!("招商证券接口请求失败：{chain}"));
+        }
+    };
 
     let status = response.status().as_u16();
     let set_cookies = response
@@ -557,6 +791,20 @@ pub async fn cms_request(request: CmsHttpRequest) -> Result<CmsHttpResponse, Str
         .text()
         .await
         .map_err(|e| format!("读取招商证券响应失败：{e}"))?;
+
+    let _ = write_cms_log_line(
+        &app,
+        if status >= 400 { "WARN" } else { "INFO" },
+        "HTTP",
+        &format!(
+            "{method_upper} {url_path} -> HTTP {status} ({}ms, req={}B, resp={}B, setCookie={})",
+            started.elapsed().as_millis(),
+            body_len,
+            body.len(),
+            set_cookies.len()
+        ),
+        None,
+    );
 
     Ok(CmsHttpResponse {
         status,

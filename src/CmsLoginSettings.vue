@@ -15,9 +15,12 @@ import {
   keepAliveCmsLoginWindow,
   loadCmsBrokerConfig,
   openCmsLoginWindow,
+  openCmsLogDir,
   publishCmsConnectionStatus,
+  readMacosCmsSmsCode,
   recognizeCmsCaptcha,
   saveCmsBrokerConfig,
+  writeCmsFileLog,
   type CmsBrokerConfig,
 } from "./sim/cmsBroker";
 
@@ -40,6 +43,9 @@ let cmsKeepAliveTimer: ReturnType<typeof setTimeout> | undefined;
 let cmsSmsPollTimer: ReturnType<typeof setInterval> | undefined;
 let cmsLoginPollTimer: ReturnType<typeof setInterval> | null = null;
 let cmsLoginPollInFlight = false;
+let cmsMacSmsPollTimer: ReturnType<typeof setInterval> | null = null;
+let cmsMacSmsPollInFlight = false;
+let lastHandledMacSmsRowId = 0;
 let lastSeenSmsStamp = "";
 
 const CMS_DAILY_LOGIN_DATE_KEY = "t-calculator:cms-daily-login-date";
@@ -59,6 +65,20 @@ function nowText(): string {
 
 function appendCmsLog(line: string) {
   cmsLogs.value = [`[${nowText()}] ${line}`, ...cmsLogs.value].slice(0, 100);
+  const level = /失败|异常|错误/.test(line) ? "ERROR" : /跳过|警告|未/.test(line) ? "WARN" : "INFO";
+  writeCmsFileLog("LOGIN", line, undefined, level);
+}
+
+async function handleOpenLogDir() {
+  try {
+    const dir = await openCmsLogDir();
+    if (dir) {
+      cmsStatus.value = `已打开本地日志目录：${dir}`;
+      appendCmsLog(cmsStatus.value);
+    }
+  } catch (e) {
+    cmsStatus.value = `打开日志目录失败：${e instanceof Error ? e.message : String(e)}`;
+  }
 }
 
 watch(cmsConfig, () => saveCmsBrokerConfig({ ...cmsConfig }), { deep: true });
@@ -271,6 +291,7 @@ async function runCmsDailyAutoLoginIfDue() {
     });
     cmsStatus.value = `09:00 自动登录：${res.message}${captchaNote}${smsRes.clickedSms ? "，已触发发送手机短信验证码" : "，请检查登录页获取短信按钮"}`;
     appendCmsLog(cmsStatus.value);
+    startMacSmsAutoLoginPoll(Math.floor(Date.now() / 1000) - 10);
     startCmsLoginPollTimer();
   } catch (e) {
     cmsStatus.value = `09:00 自动登录失败：${e instanceof Error ? e.message : String(e)}`;
@@ -328,6 +349,46 @@ watch(
   },
   { immediate: true },
 );
+
+function stopMacSmsAutoLoginPoll() {
+  if (cmsMacSmsPollTimer !== null) {
+    clearInterval(cmsMacSmsPollTimer);
+    cmsMacSmsPollTimer = null;
+  }
+  cmsMacSmsPollInFlight = false;
+}
+
+/** macOS 桌面端：轮询本机“信息”数据库，收到招商 6 位短信验证码后自动填入并点击登录。 */
+function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
+  if (!isTauri()) return;
+  stopMacSmsAutoLoginPoll();
+  const startedAt = Date.now();
+  cmsMacSmsPollTimer = setInterval(async () => {
+    if (cmsConnected.value || Date.now() - startedAt > 3 * 60 * 1000) {
+      stopMacSmsAutoLoginPoll();
+      return;
+    }
+    if (cmsMacSmsPollInFlight) return;
+    cmsMacSmsPollInFlight = true;
+    try {
+      const sms = await readMacosCmsSmsCode(sinceUnixSec);
+      if (sms && sms.code && sms.rowid !== lastHandledMacSmsRowId) {
+        lastHandledMacSmsRowId = sms.rowid;
+        cmsSmsInput.value = sms.code;
+        await fillCmsSmsCode(sms.code, { autoSubmit: true });
+        const tip = `已从 Mac 信息自动读取招商短信验证码 ${sms.code}，已自动填入并点击登录`;
+        cmsStatus.value = tip;
+        appendCmsLog(tip);
+        stopMacSmsAutoLoginPoll();
+      }
+    } catch (e) {
+      appendCmsLog(`Mac 信息自动读取短信跳过：${e instanceof Error ? e.message : String(e)}`);
+      stopMacSmsAutoLoginPoll();
+    } finally {
+      cmsMacSmsPollInFlight = false;
+    }
+  }, 2500);
+}
 
 function startCmsLoginPollTimer() {
   stopCmsLoginPollTimer();
@@ -390,6 +451,7 @@ async function handleOpenCmsLogin() {
     }
     cmsStatus.value = `${res.message}${fillNote}${captchaNote}（登录成功后将自动检测并连接）`;
     appendCmsLog(cmsStatus.value);
+    startMacSmsAutoLoginPoll(Math.floor(Date.now() / 1000) - 5);
     startCmsLoginPollTimer();
   } catch (e) {
     cmsStatus.value = e instanceof Error ? e.message : "打开登录页失败";
@@ -613,6 +675,7 @@ onBeforeUnmount(() => {
   stopCmsKeepAliveTimer();
   stopCmsSmsPollTimer();
   stopCmsDailyLoginTimer();
+  stopMacSmsAutoLoginPoll();
   stopCmsLoginPollTimer();
 });
 </script>
@@ -794,6 +857,9 @@ onBeforeUnmount(() => {
         上次自动刷新/保活时间：{{ cmsLastKeepAliveAt }}
       </p>
       <p v-if="cmsStatus" class="cms-status-line">{{ cmsStatus }}</p>
+      <div v-if="isTauri()" class="cms-btn-row" style="margin-top: 6px;">
+        <button type="button" @click="handleOpenLogDir">打开本地日志目录</button>
+      </div>
       <ul v-if="cmsLogs.length" class="cms-login-logs">
         <li v-for="(log, idx) in cmsLogs" :key="idx">{{ log }}</li>
       </ul>

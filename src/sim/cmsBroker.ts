@@ -592,14 +592,58 @@ export async function fillCmsLoginFormWhenReady(
   return last;
 }
 
-/** 从短信文本或 4~6 位验证码中提取数字并自动填入招商登录页短信验证码输入框。 */
-export async function fillCmsSmsCode(text: string): Promise<{ code: string; filled: boolean }> {
+export interface CmsMacSmsCode {
+  rowid: number;
+  code: string;
+  receivedAt: number;
+  text: string;
+}
+
+/** macOS 桌面端：读取本机“信息”数据库中 sinceUnixSec 之后收到的招商证券 6 位短信验证码。 */
+export async function readMacosCmsSmsCode(sinceUnixSec: number): Promise<CmsMacSmsCode | null> {
+  if (!isTauri()) return null;
+  return invoke<CmsMacSmsCode | null>("cms_read_macos_sms_code", { sinceUnixSec });
+}
+
+/** 桌面端：将实盘关键事件写入本地按天滚动日志文件（cms-live-YYYY-MM-DD.log），失败时静默忽略以免阻塞交易。 */
+export function writeCmsFileLog(
+  category: string,
+  message: string,
+  detail?: string,
+  level: "INFO" | "WARN" | "ERROR" = "INFO",
+): void {
+  if (!isTauri()) return;
+  void invoke("cms_append_log", {
+    level,
+    category,
+    message,
+    detail: detail ?? null,
+  }).catch(() => {});
+}
+
+/** 桌面端：获取本地日志目录路径。 */
+export async function getCmsLogDir(): Promise<string> {
+  if (!isTauri()) return "";
+  return invoke<string>("cms_get_log_dir");
+}
+
+/** 桌面端：在系统文件管理器（Finder / 资源管理器）中打开本地日志目录。 */
+export async function openCmsLogDir(): Promise<string> {
+  if (!isTauri()) return "";
+  return invoke<string>("cms_open_log_dir");
+}
+
+/** 从短信文本或 4~6 位验证码中提取数字并自动填入招商登录页短信验证码输入框；桌面端可选自动点击登录。 */
+export async function fillCmsSmsCode(
+  text: string,
+  options: { autoSubmit?: boolean } = {},
+): Promise<{ code: string; filled: boolean }> {
   if (isTauri()) {
     const code = extractSmsVerificationCode(text);
     if (!code) {
       throw new Error("未能从内容中提取出 4~6 位数字短信验证码");
     }
-    await invoke("cms_fill_login_sms", { code });
+    await invoke("cms_fill_login_sms", { code, autoSubmit: Boolean(options.autoSubmit) });
     return { code, filled: true };
   }
   const res = await fetch("/api/broker/cms-browser/fill-sms", {
@@ -1323,6 +1367,7 @@ export async function recognizeCmsCaptcha(
   }
 
   const answer = solveCaptchaMath(rawText);
+  writeCmsFileLog("OCR", `验证码识别完成`, `raw=${rawText} answer=${answer}`);
   if (!answer) {
     throw new Error(`OCR 未识别出有效验证码（原始文本：${rawText || "空"}）`);
   }

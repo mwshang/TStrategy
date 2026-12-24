@@ -17,6 +17,7 @@ import {
   loadCmsBrokerConfig,
   publishCmsConnectionStatus,
   saveCmsBrokerConfig,
+  writeCmsFileLog,
   type CmsBrokerConfig,
 } from "./sim/cmsBroker";
 
@@ -85,6 +86,8 @@ function nowText(): string {
 
 function appendLog(line: string) {
   logs.value = [`[${nowText()}] ${line}`, ...logs.value].slice(0, 50);
+  const level = /失败|异常|错误/.test(line) ? "ERROR" : "INFO";
+  writeCmsFileLog("TRADE", line, undefined, level);
 }
 
 function syncCookie(updated?: string, refreshedKeys?: string[]) {
