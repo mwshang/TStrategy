@@ -23,6 +23,7 @@ import {
   writeCmsFileLog,
   type CmsBrokerConfig,
 } from "./sim/cmsBroker";
+import { loadTradeEmailConfig, sendTradeEmail } from "./sim/tradeEmail";
 
 const props = defineProps<{
   active?: boolean;
@@ -45,6 +46,7 @@ let cmsLoginPollInFlight = false;
 let cmsMacSmsPollTimer: ReturnType<typeof setInterval> | null = null;
 let cmsMacSmsPollInFlight = false;
 let lastHandledMacSmsRowId = 0;
+let cmsLoginTimeoutEmailTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSeenSmsStamp = "";
 
 const CMS_DAILY_LOGIN_DATE_KEY = "t-calculator:cms-daily-login-date";
@@ -293,6 +295,7 @@ async function runCmsDailyAutoLoginIfDue() {
     appendCmsLog(cmsStatus.value);
     startMacSmsAutoLoginPoll(smsSinceUnixSec);
     startCmsLoginPollTimer();
+    startCmsLoginTimeoutEmailTimer("09:00 自动登录");
   } catch (e) {
     cmsStatus.value = `09:00 自动登录失败：${e instanceof Error ? e.message : String(e)}`;
     appendCmsLog(cmsStatus.value);
@@ -350,6 +353,52 @@ watch(
   { immediate: true },
 );
 
+function stopCmsLoginTimeoutEmailTimer() {
+  if (cmsLoginTimeoutEmailTimer !== null) {
+    clearTimeout(cmsLoginTimeoutEmailTimer);
+    cmsLoginTimeoutEmailTimer = null;
+  }
+}
+
+/** 发起登录后 2 分钟仍未连接成功时，自动通过已配置的 SMTP 邮箱发送提醒。 */
+function startCmsLoginTimeoutEmailTimer(triggerLabel: string) {
+  stopCmsLoginTimeoutEmailTimer();
+  const startedAtText = nowText();
+  cmsLoginTimeoutEmailTimer = setTimeout(async () => {
+    cmsLoginTimeoutEmailTimer = null;
+    if (cmsConnected.value) return;
+    const emailCfg = loadTradeEmailConfig();
+    if (!emailCfg.from.trim() || !emailCfg.authCode.trim()) {
+      appendCmsLog("招商登录已超过 2 分钟仍未连接，但未配置发件邮箱或授权码，跳过邮件通知");
+      return;
+    }
+    const recentLogs = cmsLogs.value.slice(0, 8).join("\n");
+    const subject = `[T刻] 招商证券登录超时提醒（${triggerLabel}超过2分钟未成功）`;
+    const body = [
+      `触发来源：${triggerLabel}`,
+      `开始时间：${startedAtText}`,
+      `当前时间：${nowText()}`,
+      `资金账号：${cmsConfig.fundAccount || "未填写"}`,
+      `当前状态：${cmsStatus.value || "未连接"}`,
+      "",
+      "最近登录日志：",
+      recentLogs || "（无）",
+      "",
+      "请尽快检查招商证券登录窗口或短信验证码，以免影响实盘交易。",
+    ].join("\n");
+    try {
+      await sendTradeEmail(emailCfg, subject, body);
+      appendCmsLog(`招商登录超过 2 分钟仍未成功，已发送邮件通知至 ${emailCfg.to.trim() || emailCfg.from.trim()}`);
+    } catch (e) {
+      appendCmsLog(`招商登录超时邮件发送失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, 2 * 60 * 1000);
+}
+
+watch(cmsConnected, (ok) => {
+  if (ok) stopCmsLoginTimeoutEmailTimer();
+});
+
 function stopMacSmsAutoLoginPoll() {
   if (cmsMacSmsPollTimer !== null) {
     clearInterval(cmsMacSmsPollTimer);
@@ -363,9 +412,18 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
   if (!isTauri()) return;
   stopMacSmsAutoLoginPoll();
   const startedAt = Date.now();
-  appendCmsLog(`已启动 Mac 信息短信验证码监听（起点 ${sinceUnixSec}，最长 3 分钟）`);
+  const wasConnectedAtStart = cmsConnected.value;
+  appendCmsLog(
+    `已启动 Mac 信息短信验证码监听（起点 ${sinceUnixSec}，最长 3 分钟${wasConnectedAtStart ? "，重登模式" : ""}）`,
+  );
   cmsMacSmsPollTimer = setInterval(async () => {
-    if (cmsConnected.value || Date.now() - startedAt > 3 * 60 * 1000) {
+    if (!wasConnectedAtStart && cmsConnected.value) {
+      appendCmsLog("检测到招商证券已连接成功，停止 Mac 信息短信监听");
+      stopMacSmsAutoLoginPoll();
+      return;
+    }
+    if (Date.now() - startedAt > 3 * 60 * 1000) {
+      appendCmsLog("Mac 信息短信监听已超过 3 分钟未收到新验证码，自动停止");
       stopMacSmsAutoLoginPoll();
       return;
     }
@@ -377,7 +435,7 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
         lastHandledMacSmsRowId = sms.rowid;
         cmsSmsInput.value = sms.code;
         await fillCmsSmsCode(sms.code, { autoSubmit: true });
-        const tip = `已从 Mac 信息自动读取招商短信验证码 ${sms.code}，已自动填入并点击登录`;
+        const tip = `已从 Mac 信息自动读取招商短信验证码 ${sms.code}（rowid=${sms.rowid}），已自动填入并点击登录`;
         cmsStatus.value = tip;
         appendCmsLog(tip);
         stopMacSmsAutoLoginPoll();
@@ -394,9 +452,10 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
 function startCmsLoginPollTimer() {
   stopCmsLoginPollTimer();
   const startedAt = Date.now();
-  let lastTriedCookie = "";
+  const wasConnectedAtStart = cmsConnected.value;
+  let lastTriedCookie = wasConnectedAtStart ? cmsConfig.cookie : "";
   cmsLoginPollTimer = setInterval(async () => {
-    if (cmsConnected.value || Date.now() - startedAt > 10 * 60 * 1000) {
+    if ((!wasConnectedAtStart && cmsConnected.value) || Date.now() - startedAt > 10 * 60 * 1000) {
       stopCmsLoginPollTimer();
       return;
     }
@@ -471,6 +530,7 @@ async function handleOpenCmsLogin() {
     appendCmsLog(cmsStatus.value);
     startMacSmsAutoLoginPoll(smsSinceUnixSec);
     startCmsLoginPollTimer();
+    startCmsLoginTimeoutEmailTimer("手动打开登录页");
   } catch (e) {
     cmsStatus.value = e instanceof Error ? e.message : "打开登录页失败";
   } finally {
@@ -695,6 +755,7 @@ onBeforeUnmount(() => {
   stopCmsDailyLoginTimer();
   stopMacSmsAutoLoginPoll();
   stopCmsLoginPollTimer();
+  stopCmsLoginTimeoutEmailTimer();
 });
 </script>
 
