@@ -414,18 +414,40 @@ pub async fn cms_fill_login_sms(
           el.dispatchEvent(new Event('change', {{ bubbles: true }}));
           el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
           if ({submit_flag}) {{
+            const tryClickLogin = () => {{
+              const candidates = Array.from(
+                document.querySelectorAll('button, input[type="submit"], input[type="button"], a, [role="button"], div, span')
+              ).filter((node) => {{
+                if (!isVisible(node) || node.disabled) return false;
+                if (node.getAttribute('aria-disabled') === 'true') return false;
+                const cls = typeof node.className === 'string' ? node.className : '';
+                if (/disabled/i.test(cls)) return false;
+                const txt = ((node.value || node.innerText || node.textContent || '')).replace(/\s+/g, '');
+                const textMatch = /^(登录|立即登录|安全登录|确认登录)$/.test(txt);
+                const classMatch = /login[-_]?btn|submit[-_]?btn|btn[-_]?login/i.test(cls);
+                if (!textMatch && !classMatch) return false;
+                return node.tagName === 'BUTTON' || node.tagName === 'INPUT' || node.children.length <= 2;
+              }});
+              const target =
+                candidates.find((n) => n.tagName === 'BUTTON' || n.tagName === 'INPUT') ||
+                candidates.find((n) => /^(登录|立即登录|安全登录|确认登录)$/.test(((n.innerText || n.textContent || '')).replace(/\s+/g, ''))) ||
+                candidates[0];
+              if (target) {{
+                const clickable = target.closest('button, a, [role="button"]') || target;
+                clickable.focus && clickable.focus();
+                clickable.click();
+                clickable.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));
+                return true;
+              }}
+              el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+              el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+              return false;
+            }};
             setTimeout(() => {{
-              const loginBtn = Array.from(
-                document.querySelectorAll('button, a, div[role="button"], .el-button, [class*="login"]')
-              ).find(
-                (b) =>
-                  isVisible(b) &&
-                  !b.disabled &&
-                  (/^登\s*录$|立即登录|安全登录/.test((b.innerText || '').trim()) ||
-                    /login[-_]?btn/i.test(b.className || ''))
-              );
-              if (loginBtn) loginBtn.click();
-            }}, 300);
+              if (!tryClickLogin()) {{
+                setTimeout(tryClickLogin, 600);
+              }}
+            }}, 350);
           }}
         }})();
         "#
