@@ -2594,6 +2594,7 @@ function recomputeLiveResult() {
     return;
   }
   try {
+    error.value = "";
     const points = livePoints.value;
     const n = points.length;
     if (!liveResult.value || liveLedgerLength <= 0 || n < liveLedgerLength) {
@@ -2638,6 +2639,7 @@ function recomputeLiveResult() {
 function applyLiveParamChange() {
   if (mode.value !== "live" || !livePoints.value.length || !config.value) return;
   try {
+    error.value = "";
     if (liveLastCommitted && liveResult.value && liveLedgerLength === livePoints.value.length) {
       refreshLockedMark();
       return;

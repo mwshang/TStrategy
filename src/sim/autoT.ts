@@ -422,7 +422,7 @@ const num = (value: string | number | Decimal, label: string) => {
 
 /** Parse an "HH:MM" clock into minutes since midnight. */
 function clockMinutes(text: string | undefined, fallback: string, label: string): number {
-  const raw = (text ?? "").trim() || fallback;
+  const raw = (text ?? "").trim().replace(/：/g, ":") || fallback;
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(raw);
   if (!m) throw new Error(`${label}须为 HH:MM 格式`);
   return Number(m[1]) * 60 + Number(m[2]);
@@ -1207,7 +1207,11 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (!open) return;
     const leg = open;
     const price = exitPrice ?? p.price;
-    const closeTime = exitTime ?? (config.forceCloseAtEnd === false && config.liveExecutionTime ? config.liveExecutionTime : p.time);
+    const closeTime =
+      exitTime ??
+      (config.forceCloseAtEnd === false && config.liveExecutionTime && index === points.length - 1
+        ? config.liveExecutionTime
+        : p.time);
     let gross: Decimal, fees: Decimal, net: Decimal, buyPrice: string, sellPrice: string;
     if (leg.type === "forward") {
       buyPrice = leg.price;
@@ -2935,7 +2939,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       entryLocated = pathHit("forward", forwardHit);
       const fill: string = entryLocated?.fill ?? forwardHit.fill;
       const openTime: string =
-        live && config.liveExecutionTime
+        live && config.liveExecutionTime && i === points.length - 1
           ? config.liveExecutionTime
           : (entryLocated?.time ?? p.time);
       const buy = calculateFee({
@@ -2969,7 +2973,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       entryLocated = pathHit("reverse", reverseHit);
       const fill: string = entryLocated?.fill ?? reverseHit.fill;
       const openTime: string =
-        live && config.liveExecutionTime
+        live && config.liveExecutionTime && i === points.length - 1
           ? config.liveExecutionTime
           : (entryLocated?.time ?? p.time);
       const sell = calculateFee({
