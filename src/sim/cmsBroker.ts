@@ -12,6 +12,7 @@ export interface CmsBrokerConfig {
   oneClickLogin: boolean;
   fundAccount: string;
   loginPhone: string;
+  loginPassword: string;
   shGdzh: string;
   szGdzh: string;
   cookie: string;
@@ -192,6 +193,7 @@ export function defaultCmsBrokerConfig(): CmsBrokerConfig {
     oneClickLogin: false,
     fundAccount: "",
     loginPhone: "",
+    loginPassword: "",
     shGdzh: "",
     szGdzh: "",
     cookie: "",
@@ -221,6 +223,7 @@ export function loadCmsBrokerConfig(): CmsBrokerConfig {
       oneClickLogin: Boolean(parsed.oneClickLogin),
       fundAccount: typeof parsed.fundAccount === "string" ? parsed.fundAccount.trim() : "",
       loginPhone: typeof parsed.loginPhone === "string" ? parsed.loginPhone.trim() : "",
+      loginPassword: typeof parsed.loginPassword === "string" ? parsed.loginPassword : "",
       shGdzh: typeof parsed.shGdzh === "string" ? parsed.shGdzh.trim() : "",
       szGdzh: typeof parsed.szGdzh === "string" ? parsed.szGdzh.trim() : "",
       cookie: typeof parsed.cookie === "string" ? parsed.cookie.trim() : "",

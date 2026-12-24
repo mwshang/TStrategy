@@ -403,7 +403,8 @@ pub async fn cms_fill_login_sms(
           const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
           const el =
             inputs.find((i) => (i.placeholder || '').trim() === '请输入验证码') ||
-            inputs.find((i) => /短信|验证码/.test(i.placeholder || '') && !/计算结果/.test(i.placeholder || '') && i.maxLength === 6);
+            inputs.find((i) => /短信验证码/.test(i.placeholder || '')) ||
+            inputs.find((i) => /短信|验证码/.test(i.placeholder || '') && !/计算结果|图形/.test(i.placeholder || ''));
           if (!el) return;
           const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
           el.focus();
@@ -414,7 +415,9 @@ pub async fn cms_fill_login_sms(
           el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
           if ({submit_flag}) {{
             setTimeout(() => {{
-              const loginBtn = Array.from(document.querySelectorAll('button')).find(
+              const loginBtn = Array.from(
+                document.querySelectorAll('button, a, div[role="button"], .el-button, [class*="login"]')
+              ).find(
                 (b) =>
                   isVisible(b) &&
                   !b.disabled &&
@@ -422,7 +425,7 @@ pub async fn cms_fill_login_sms(
                     /login[-_]?btn/i.test(b.className || ''))
               );
               if (loginBtn) loginBtn.click();
-            }}, 250);
+            }}, 300);
           }}
         }})();
         "#

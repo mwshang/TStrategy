@@ -34,7 +34,6 @@ const cmsConnected = ref(false);
 const cmsStatus = ref("");
 const cmsLogs = ref<string[]>([]);
 const cmsCaptchaAnswer = ref("");
-const cmsLoginPassword = ref("");
 const cmsSmsInput = ref("");
 const cmsSmsWebhookUrl = ref("");
 const cmsLastKeepAliveAt = ref("");
@@ -264,10 +263,11 @@ async function runCmsDailyAutoLoginIfDue() {
   cmsBusy.value = true;
   cmsStatus.value = "已到交易日 09:00，正在自动打开招商登录页并发送手机验证码…";
   appendCmsLog(cmsStatus.value);
+  const smsSinceUnixSec = Math.floor(Date.now() / 1000) - 30;
   try {
     const res = await openCmsLoginWindow({
       account: cmsConfig.fundAccount,
-      password: cmsLoginPassword.value,
+      password: cmsConfig.loginPassword,
       phone: cmsConfig.loginPhone,
     });
     try {
@@ -285,13 +285,13 @@ async function runCmsDailyAutoLoginIfDue() {
     }
     const smsRes = await fillCmsLoginFormWhenReady({
       account: cmsConfig.fundAccount,
-      password: cmsLoginPassword.value,
+      password: cmsConfig.loginPassword,
       phone: cmsConfig.loginPhone,
       clickGetSms: true,
     });
     cmsStatus.value = `09:00 自动登录：${res.message}${captchaNote}${smsRes.clickedSms ? "，已触发发送手机短信验证码" : "，请检查登录页获取短信按钮"}`;
     appendCmsLog(cmsStatus.value);
-    startMacSmsAutoLoginPoll(Math.floor(Date.now() / 1000) - 10);
+    startMacSmsAutoLoginPoll(smsSinceUnixSec);
     startCmsLoginPollTimer();
   } catch (e) {
     cmsStatus.value = `09:00 自动登录失败：${e instanceof Error ? e.message : String(e)}`;
@@ -363,6 +363,7 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
   if (!isTauri()) return;
   stopMacSmsAutoLoginPoll();
   const startedAt = Date.now();
+  appendCmsLog(`已启动 Mac 信息短信验证码监听（起点 ${sinceUnixSec}，最长 3 分钟）`);
   cmsMacSmsPollTimer = setInterval(async () => {
     if (cmsConnected.value || Date.now() - startedAt > 3 * 60 * 1000) {
       stopMacSmsAutoLoginPoll();
@@ -424,17 +425,18 @@ function startCmsLoginPollTimer() {
 async function handleOpenCmsLogin() {
   cmsBusy.value = true;
   cmsStatus.value = "正在打开招商登录页并自动填充账号与手机号…";
+  const smsSinceUnixSec = Math.floor(Date.now() / 1000) - 30;
   try {
     const res = await openCmsLoginWindow({
       account: cmsConfig.fundAccount,
-      password: cmsLoginPassword.value,
+      password: cmsConfig.loginPassword,
       phone: cmsConfig.loginPhone,
     });
     let fillNote = "";
     if (isTauri() && !cmsConfig.oneClickLogin) {
       void fillCmsLoginFormWhenReady({
         account: cmsConfig.fundAccount,
-        password: cmsLoginPassword.value,
+        password: cmsConfig.loginPassword,
         phone: cmsConfig.loginPhone,
       }).then(() => appendCmsLog("桌面端登录窗口已尝试自动填充账号/手机号/密码"));
       fillNote = "；桌面端正在自动填充账号/手机号";
@@ -454,7 +456,7 @@ async function handleOpenCmsLogin() {
       try {
         const smsRes = await fillCmsLoginFormWhenReady({
           account: cmsConfig.fundAccount,
-          password: cmsLoginPassword.value,
+          password: cmsConfig.loginPassword,
           phone: cmsConfig.loginPhone,
           clickGetSms: true,
         });
@@ -467,7 +469,7 @@ async function handleOpenCmsLogin() {
     }
     cmsStatus.value = `${res.message}${fillNote}${captchaNote}${smsNote}（登录成功后将自动检测并连接）`;
     appendCmsLog(cmsStatus.value);
-    startMacSmsAutoLoginPoll(Math.floor(Date.now() / 1000) - 5);
+    startMacSmsAutoLoginPoll(smsSinceUnixSec);
     startCmsLoginPollTimer();
   } catch (e) {
     cmsStatus.value = e instanceof Error ? e.message : "打开登录页失败";
@@ -558,7 +560,7 @@ async function handleFillCmsLoginForm(clickGetSms: boolean) {
   try {
     const res = await fillCmsLoginForm({
       account: cmsConfig.fundAccount,
-      password: cmsLoginPassword.value,
+      password: cmsConfig.loginPassword,
       phone: cmsConfig.loginPhone,
       clickGetSms,
     });
@@ -736,8 +738,8 @@ onBeforeUnmount(() => {
           <input v-model="cmsConfig.loginPhone" placeholder="11位手机号" maxlength="11" />
         </label>
         <label>
-          <span>交易密码（仅内存不落盘）</span>
-          <input v-model="cmsLoginPassword" type="password" placeholder="选填，打开登录页自动填" />
+          <span>交易密码（本地保存，打开登录页自动填）</span>
+          <input v-model="cmsConfig.loginPassword" type="password" placeholder="选填，打开登录页自动填" />
         </label>
       </div>
 
