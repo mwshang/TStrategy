@@ -327,8 +327,11 @@ async function executeSubmitCancel(scdm: string | number, trimmedHth: string) {
     statusText.value = res.message;
     appendLog(`撤单：${res.message}`);
     if (res.ok) {
-      await queryCancelable();
-      await queryEntrusts();
+      if (activeTab.value === "entrusts") {
+        await queryEntrusts();
+      } else {
+        await queryCancelable();
+      }
     }
   } catch (e) {
     statusText.value = e instanceof Error ? e.message : "撤单失败";
