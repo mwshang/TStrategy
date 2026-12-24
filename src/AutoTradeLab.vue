@@ -1026,8 +1026,22 @@ async function syncPendingCmsEntrusts() {
           statusText: stText,
         };
         unmarkPositionOpenedByBroker(track.openKey);
+        const beforeCount = manualTrades.value.length;
+        manualTrades.value = manualTrades.value.filter((trade) => {
+          if (trade.closeTime) return true;
+          const k = cmsPositionOpenKey(
+            trade.securityId,
+            period.value,
+            trade.openTime,
+            trade.openPrice,
+            trade.direction,
+          );
+          return k !== track.openKey;
+        });
         changed = true;
-        appendCmsLog(`券商委托已撤单/未成（合同号 ${track.entrustNo}，状态：${stText}），已取消实盘持仓标记`);
+        appendCmsLog(
+          `券商委托已撤单/未成（合同号 ${track.entrustNo}，状态：${stText}），${manualTrades.value.length < beforeCount ? "已从持仓中移除" : "已取消实盘持仓标记"}`,
+        );
       } else if (stText && stText !== track.statusText) {
         nextTracks[track.openKey] = { ...track, statusText: stText };
         changed = true;
@@ -3275,6 +3289,12 @@ const openPositionRows = computed((): OpenPositionRow[] => {
       !manualTradeMatchesMode(trade, mode.value)
     )
       continue;
+    const track = getBrokerOrderTrack({
+      openTime: trade.openTime,
+      openPrice: trade.openPrice,
+      type: trade.direction,
+    });
+    if (track?.stage === "cancelled") continue;
     manualNo++;
     rows.push({
       key: `manual-${trade.id}`,
