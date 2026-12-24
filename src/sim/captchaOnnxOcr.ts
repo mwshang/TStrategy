@@ -59,8 +59,8 @@ interface CleanedSlot {
 const SLOT_PAD = 14;
 const TARGET_HEIGHT = 64;
 const DIGIT_CHARS = "0123456789";
-const OP_CHARS = "+-*/xX";
-const FULL_CHARS = "0123456789+-*/=?xX";
+const OP_CHARS = "+-";
+const FULL_CHARS = "0123456789+-=?";
 
 /** 双线性 RGBA 缩放：桌面端原生验证码（如 100×40）放大到与 CDP 2x 截图（200×80）一致的尺度 */
 export function resizeRgbaBilinear(img: RgbaImage, dw: number, dh: number): RgbaImage {
@@ -165,8 +165,8 @@ export function detectOpGeometry(grid: Uint8Array, w: number, h: number): "+" | 
       }
     }
   }
-  if (maxVert >= 15 && maxHoriz >= 12) return "+";
-  if (maxHoriz >= 12 && maxVert <= 7) return "-";
+  if (maxVert >= 10 && maxHoriz >= 10) return "+";
+  if (maxHoriz >= 12 && maxVert <= 5) return "-";
   return null;
 }
 
@@ -333,7 +333,11 @@ export async function classifySlot(model: CaptchaOcrModel, slot: CleanedSlot, al
  * - 桌面端原生图片往往只有 1x 尺寸（如 100×40），先等比放大到 >=200×48 再走三槽清洗切分；
  * - 若切槽未命中，则回退整图识别（与 Python ddddocr_worker.py 的 ocr_full 一致）。
  */
-export async function recognizeCaptchaRgba(model: CaptchaOcrModel, img: RgbaImage): Promise<string> {
+export async function recognizeCaptchaRgba(
+  model: CaptchaOcrModel,
+  img: RgbaImage,
+  mlp?: DigitMlpModel,
+): Promise<string> {
   if (img.width <= 0 || img.height <= 0) return "";
   let work = img;
   if (work.width < 140 || work.height < 45) {
@@ -348,8 +352,10 @@ export async function recognizeCaptchaRgba(model: CaptchaOcrModel, img: RgbaImag
   const op = cleanNeutralSlot(work, Math.trunc(W * 0.22), Math.trunc(W * 0.41), y1);
   const right = cleanNeutralSlot(work, Math.trunc(W * 0.42), Math.trunc(W * 0.61), y1);
   if (left.ink >= 25 && right.ink >= 25) {
-    const leftNum = await classifySlot(model, left, DIGIT_CHARS);
-    const rightNum = await classifySlot(model, right, DIGIT_CHARS);
+    let leftNum = await classifySlot(model, left, DIGIT_CHARS);
+    let rightNum = await classifySlot(model, right, DIGIT_CHARS);
+    if (!leftNum && mlp) leftNum = classifyDigitMlp(mlp, left.grid, left.width, left.height);
+    if (!rightNum && mlp) rightNum = classifyDigitMlp(mlp, right.grid, right.width, right.height);
     if (leftNum && rightNum) {
       let operator: string | null = detectOpGeometry(op.grid, op.width, op.height);
       if (!operator) {
@@ -657,15 +663,16 @@ export async function decodeCaptchaImageBase64(imageBase64: string): Promise<Rgb
  */
 export async function recognizeCaptchaOnDevice(imageBase64: string): Promise<string> {
   const image = await decodeCaptchaImageBase64(imageBase64);
+  const mlp = await loadDigitMlpModel().catch(() => undefined);
   if (!onnxUnavailable) {
     try {
       const model = await loadCaptchaOcrModel();
-      const raw = await recognizeCaptchaRgba(model, image);
+      const raw = await recognizeCaptchaRgba(model, image, mlp);
       if (raw) return raw;
     } catch {
       onnxUnavailable = true;
     }
   }
-  const mlp = await loadDigitMlpModel();
-  return recognizeCaptchaWithMlp(mlp, image);
+  const fallbackMlp = mlp ?? (await loadDigitMlpModel());
+  return recognizeCaptchaWithMlp(fallbackMlp, image);
 }

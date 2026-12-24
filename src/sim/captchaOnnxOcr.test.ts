@@ -116,6 +116,25 @@ describe("captchaOnnxOcr 与 Python 版结果一致", () => {
     const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_3plus3_small.png"));
     expect(solveCaptchaMath(raw)).toBe("6");
   });
+
+  it("桌面小尺寸截图 cms_captcha_5plus2_small.png (80×21) 识别为 5 + 2，计算结果 7", async () => {
+    const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_5plus2_small.png"));
+    expect(raw).toBe("5 + 2");
+    expect(solveCaptchaMath(raw)).toBe("7");
+  });
+
+  it("桌面小尺寸截图 cms_captcha_4plus1_small.png (80×21) 结合 MLP 补槽识别为 4 + 1，计算结果 5", async () => {
+    const mlp = parseDigitMlpJson(JSON.parse(readFileSync(mlpPath, "utf-8")) as DigitMlpJson);
+    const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_4plus1_small.png"), mlp);
+    expect(raw).toBe("4 + 1");
+    expect(solveCaptchaMath(raw)).toBe("5");
+  });
+
+  it("桌面小尺寸截图 cms_captcha_3plus7_small.png (80×21) 识别为 3 + 7，计算结果 10", async () => {
+    const raw = await recognizeCaptchaRgba(model, loadPng("cms_captcha_3plus7_small.png"));
+    expect(raw).toBe("3 + 7");
+    expect(solveCaptchaMath(raw)).toBe("10");
+  });
 });
 
 describe("captchaOnnxOcr 纯 TS MLP 回退（零 WASM，macOS WKWebView 兼容）", () => {
@@ -139,5 +158,17 @@ describe("captchaOnnxOcr 纯 TS MLP 回退（零 WASM，macOS WKWebView 兼容�
     const raw = recognizeCaptchaWithMlp(mlp, loadPng("cms_captcha_3plus3_small.png"));
     expect(raw).toBe("3 + 3");
     expect(solveCaptchaMath(raw)).toBe("6");
+  });
+
+  it("桌面小尺寸截图 cms_captcha_8plus3_small.png (80×21) 纯 TS 识别为 8 + 3，计算结果 11", () => {
+    const raw = recognizeCaptchaWithMlp(mlp, loadPng("cms_captcha_8plus3_small.png"));
+    expect(raw).toBe("8 + 3");
+    expect(solveCaptchaMath(raw)).toBe("11");
+  });
+
+  it("桌面小尺寸截图 cms_captcha_4plus1_small.png (80×21) 纯 TS 识别为 4 + 1，计算结果 5", () => {
+    const raw = recognizeCaptchaWithMlp(mlp, loadPng("cms_captcha_4plus1_small.png"));
+    expect(raw).toBe("4 + 1");
+    expect(solveCaptchaMath(raw)).toBe("5");
   });
 });
