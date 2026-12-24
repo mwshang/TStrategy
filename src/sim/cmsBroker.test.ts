@@ -10,6 +10,7 @@ import {
   extractSetCookieNames,
   extractSmsVerificationCode,
   formatBrokerHeaderBadge,
+  getCmsConnectionStatus,
   mergeCookieHeader,
   recognizeCmsCaptcha,
   resolveCmsMarket,
@@ -240,8 +241,8 @@ describe("cmsBroker order & account requests (t.cmschina.com)", () => {
               code: "000000",
               content: {
                 khh: "0099887766",
-                zjlist: [{ ky: "50000.00", zc: "120000.00" }],
-                holding: [{ zqdm: "600519" }],
+                zjlist: [{ ky: "50000.00", zc: "120000.00", ye: "52000.00", kq: "48000.00" }],
+                holding: [{ zqdm: "600519", sz: "70000.00", fdyk: "5000.00" }],
               },
             }),
             setCookies: [],
@@ -272,10 +273,17 @@ describe("cmsBroker order & account requests (t.cmschina.com)", () => {
     expect(res.ok).toBe(true);
     expect(res.availableCash).toBe("50000.00");
     expect(res.totalAsset).toBe("120000.00");
+    expect(res.fundBalance).toBe("52000.00");
+    expect(res.withdrawableCash).toBe("48000.00");
+    expect(res.marketValue).toBe("70000.00");
+    expect(res.floatingProfit).toBe("5000.00");
+    expect(res.floatingProfitPercent).toBe("7.69");
     expect(res.holdingsCount).toBe(1);
     expect(res.fundAccount).toBe("0099887766");
     expect(res.shGdzh).toBe("A111111111");
     expect(res.szGdzh).toBe("0222222222");
+    expect(getCmsConnectionStatus().accountSummary?.totalAsset).toBe("120000.00");
+    expect(getCmsConnectionStatus().accountSummary?.marketValue).toBe("70000.00");
   });
 
   it("queries cancelable orders and cancels by scdm + hth", async () => {

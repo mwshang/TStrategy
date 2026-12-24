@@ -42,10 +42,32 @@ export interface CmsOrderResult {
   refreshedCookieKeys?: string[];
 }
 
+export interface CmsLiveSummarySnapshot {
+  totalAsset?: string;
+  availableCash?: string;
+  fundBalance?: string;
+  withdrawableCash?: string;
+  marketValue?: string;
+  floatingProfit?: string;
+  floatingProfitPercent?: string;
+  dailyProfit?: string;
+  dailyProfitPercent?: string;
+  holdingsCount: number;
+  fundAccount?: string;
+  updatedAt: string;
+}
+
 export interface CmsAccountSummary {
   ok: boolean;
   availableCash?: string;
   totalAsset?: string;
+  fundBalance?: string;
+  withdrawableCash?: string;
+  marketValue?: string;
+  floatingProfit?: string;
+  floatingProfitPercent?: string;
+  dailyProfit?: string;
+  dailyProfitPercent?: string;
   holdingsCount?: number;
   fundAccount?: string;
   shGdzh?: string;
@@ -88,6 +110,7 @@ export interface CmsConnectionStatus {
   autoTrade?: boolean;
   brokerName: string;
   fundAccount: string;
+  accountSummary?: CmsLiveSummarySnapshot;
 }
 
 export const CMS_STATUS_EVENT = "t-calculator:cms-status";
@@ -771,13 +794,68 @@ export async function cmsQueryCapitalAndHolding(
   const zj = Array.isArray(content.zjlist)
     ? ((content.zjlist[0] ?? {}) as Record<string, unknown>)
     : ((content.zjlist ?? content) as Record<string, unknown>);
-  const holdings = Array.isArray(content.holding)
-    ? content.holding
-    : Array.isArray(content.gflist)
-      ? content.gflist
-      : [];
-  const availableCash = zj.ky != null ? String(zj.ky) : undefined;
-  const totalAsset = zj.zc != null ? String(zj.zc) : undefined;
+  const holdings = (
+    Array.isArray(content.holding)
+      ? content.holding
+      : Array.isArray(content.gflist)
+        ? content.gflist
+        : []
+  ) as Array<Record<string, unknown>>;
+
+  const parseDecimal = (val: unknown): string | undefined => {
+    if (val == null) return undefined;
+    const cleaned = String(val).trim().replace(/,/g, "");
+    if (!/^-?\d+(?:\.\d+)?$/.test(cleaned)) return undefined;
+    return cleaned;
+  };
+  const pickDecimal = (obj: Record<string, unknown>, keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const parsed = parseDecimal(obj[k]);
+      if (parsed !== undefined) return parsed;
+    }
+    return undefined;
+  };
+  const sumHoldings = (keys: string[]): string | undefined => {
+    if (!holdings.length) return "0.00";
+    let sum = 0;
+    let found = false;
+    for (const row of holdings) {
+      const parsed = pickDecimal(row, keys);
+      if (parsed !== undefined) {
+        sum += Number(parsed);
+        found = true;
+      }
+    }
+    return found ? sum.toFixed(2) : undefined;
+  };
+
+  const availableCash = pickDecimal(zj, ["ky", "kyzj", "enableBalance"]);
+  const totalAsset = pickDecimal(zj, ["zc", "zzc", "assetBalance"]);
+  const fundBalance = pickDecimal(zj, ["ye", "zjye", "currentBalance"]) ?? availableCash;
+  const withdrawableCash = pickDecimal(zj, ["kq", "kqzj", "fetchBalance"]);
+  const marketValue =
+    pickDecimal(zj, ["sz", "zsz", "zqsz", "marketValue"]) ?? sumHoldings(["sz", "zxsz", "marketValue"]);
+  const floatingProfit =
+    pickDecimal(zj, ["fdyk", "yk", "zyke", "zsy", "profit"]) ?? sumHoldings(["fdyk", "yk", "profit"]);
+  const dailyProfit =
+    pickDecimal(zj, ["drckyk", "jryk", "dryk", "drsy", "dayProfit"]) ??
+    sumHoldings(["jryk", "dryk", "drckyk"]);
+
+  let floatingProfitPercent: string | undefined;
+  if (marketValue !== undefined && floatingProfit !== undefined) {
+    const cost = Number(marketValue) - Number(floatingProfit);
+    if (Number.isFinite(cost) && cost > 0) {
+      floatingProfitPercent = ((Number(floatingProfit) / cost) * 100).toFixed(2);
+    }
+  }
+  let dailyProfitPercent: string | undefined;
+  if (dailyProfit !== undefined && totalAsset !== undefined) {
+    const prevAsset = Number(totalAsset) - Number(dailyProfit);
+    if (Number.isFinite(prevAsset) && prevAsset > 0) {
+      dailyProfitPercent = ((Number(dailyProfit) / prevAsset) * 100).toFixed(2);
+    }
+  }
+
   const fundAccount = content.khh != null ? String(content.khh).trim() : undefined;
 
   let shGdzh: string | undefined;
@@ -797,10 +875,37 @@ export async function cmsQueryCapitalAndHolding(
     }
   }
 
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  const accountSummary: CmsLiveSummarySnapshot = {
+    totalAsset,
+    availableCash,
+    fundBalance,
+    withdrawableCash,
+    marketValue,
+    floatingProfit,
+    floatingProfitPercent,
+    dailyProfit,
+    dailyProfitPercent,
+    holdingsCount: holdings.length,
+    fundAccount: fundAccount || config.fundAccount.trim() || undefined,
+    updatedAt: `${hh}:${mm}:${ss}`,
+  };
+  publishCmsConnectionStatus({ accountSummary });
+
   return {
     ok: true,
     availableCash,
     totalAsset,
+    fundBalance,
+    withdrawableCash,
+    marketValue,
+    floatingProfit,
+    floatingProfitPercent,
+    dailyProfit,
+    dailyProfitPercent,
     holdingsCount: holdings.length,
     fundAccount,
     shGdzh,

@@ -1155,6 +1155,11 @@ const cmsHeaderState = ref<CmsConnectionStatus>({
   autoTrade: initialCmsCfg.autoTrade,
   fundAccount: initialCmsCfg.fundAccount,
 });
+const cmsLiveSummary = computed(() =>
+  cmsHeaderState.value.connected && cmsHeaderState.value.accountSummary
+    ? cmsHeaderState.value.accountSummary
+    : null,
+);
 const brokerHeaderParts = computed(() => {
   const full = formatBrokerHeaderBadge(isTauri(), cmsHeaderState.value);
   const sep = " · ";
@@ -1338,6 +1343,189 @@ onBeforeUnmount(() => {
       </span>
     </header>
     <section v-if="page !== 'settings'" class="desk-summary">
+      <template v-if="cmsLiveSummary">
+        <div>
+          <div class="summary-label">
+            <span>实盘总资产</span>
+            <SummaryHelp label="实盘总资产">
+              <dl class="summary-breakdown">
+                <div>
+                  <dt>持仓市值</dt>
+                  <dd>{{ money(cmsLiveSummary.marketValue) }}</dd>
+                </div>
+                <div>
+                  <dt>可用资金</dt>
+                  <dd>{{ money(cmsLiveSummary.availableCash) }}</dd>
+                </div>
+                <div>
+                  <dt>资金余额</dt>
+                  <dd>{{ money(cmsLiveSummary.fundBalance) }}</dd>
+                </div>
+                <div class="breakdown-total">
+                  <dt>实盘总资产</dt>
+                  <dd>{{ money(cmsLiveSummary.totalAsset) }}</dd>
+                </div>
+              </dl>
+              <p class="summary-breakdown-note">
+                数据来自招商证券实盘资金持仓接口（更新于 {{ cmsLiveSummary.updatedAt }}）；断开连接后自动回退显示本机账本。
+              </p>
+            </SummaryHelp>
+          </div>
+          <b>{{ money(cmsLiveSummary.totalAsset) }}</b>
+        </div>
+        <div>
+          <div class="summary-label">
+            <span>可用资金</span>
+            <SummaryHelp label="可用资金">
+              <dl class="summary-breakdown">
+                <div>
+                  <dt>当前可用资金</dt>
+                  <dd>{{ money(cmsLiveSummary.availableCash) }}</dd>
+                </div>
+                <div>
+                  <dt>资金余额</dt>
+                  <dd>{{ money(cmsLiveSummary.fundBalance) }}</dd>
+                </div>
+                <div v-if="cmsLiveSummary.withdrawableCash != null">
+                  <dt>可取资金</dt>
+                  <dd>{{ money(cmsLiveSummary.withdrawableCash) }}</dd>
+                </div>
+              </dl>
+              <p class="summary-breakdown-note">
+                招商证券当前可用于下单买入的实盘资金。
+              </p>
+            </SummaryHelp>
+          </div>
+          <b>{{ money(cmsLiveSummary.availableCash) }}</b>
+        </div>
+        <div>
+          <div class="summary-label">
+            <span>持仓市值</span>
+            <SummaryHelp label="持仓市值">
+              <dl class="summary-breakdown">
+                <div>
+                  <dt>实盘持仓证券</dt>
+                  <dd>{{ cmsLiveSummary.holdingsCount }}只</dd>
+                </div>
+                <div class="breakdown-total">
+                  <dt>持仓市值合计</dt>
+                  <dd>{{ money(cmsLiveSummary.marketValue) }}</dd>
+                </div>
+              </dl>
+              <p class="summary-breakdown-note">
+                按招商证券实盘持仓返回市值汇总（更新于 {{ cmsLiveSummary.updatedAt }}）。
+              </p>
+            </SummaryHelp>
+          </div>
+          <b>{{ money(cmsLiveSummary.marketValue) }}</b>
+        </div>
+        <div class="summary-with-return">
+          <div class="summary-label">
+            <span>今日盈亏</span>
+            <SummaryHelp label="今日盈亏">
+              <dl class="summary-breakdown">
+                <div class="breakdown-total">
+                  <dt>实盘今日盈亏</dt>
+                  <dd :class="tone(cmsLiveSummary.dailyProfit)">
+                    {{ money(cmsLiveSummary.dailyProfit) }} ·
+                    {{ percent(cmsLiveSummary.dailyProfitPercent ?? null) }}
+                  </dd>
+                </div>
+              </dl>
+              <p class="summary-breakdown-note">
+                优先读取招商证券接口返回的当日盈亏；若券商接口未返回当日盈亏字段，则显示“—”。
+              </p>
+            </SummaryHelp>
+          </div>
+          <div class="summary-values">
+            <b :class="tone(cmsLiveSummary.dailyProfit)">{{
+              money(cmsLiveSummary.dailyProfit)
+            }}</b>
+            <small
+              class="summary-return"
+              :class="tone(cmsLiveSummary.dailyProfitPercent)"
+              data-summary-rate="daily"
+              >{{ percent(cmsLiveSummary.dailyProfitPercent ?? null) }}</small
+            >
+          </div>
+        </div>
+        <div class="summary-with-return">
+          <div class="summary-label">
+            <span>持仓浮动盈亏</span>
+            <SummaryHelp label="持仓浮动盈亏">
+              <dl class="summary-breakdown">
+                <div>
+                  <dt>当前持仓市值</dt>
+                  <dd>{{ money(cmsLiveSummary.marketValue) }}</dd>
+                </div>
+                <div class="breakdown-total">
+                  <dt>持仓浮动盈亏</dt>
+                  <dd :class="tone(cmsLiveSummary.floatingProfit)">
+                    {{ money(cmsLiveSummary.floatingProfit) }} ·
+                    {{ percent(cmsLiveSummary.floatingProfitPercent ?? null) }}
+                  </dd>
+                </div>
+              </dl>
+              <p class="summary-breakdown-note">
+                招商证券当前所有实盘持仓的浮动盈亏合计及收益率。
+              </p>
+            </SummaryHelp>
+          </div>
+          <div class="summary-values">
+            <b :class="tone(cmsLiveSummary.floatingProfit)">{{
+              money(cmsLiveSummary.floatingProfit)
+            }}</b>
+            <small
+              class="summary-return"
+              :class="tone(cmsLiveSummary.floatingProfitPercent)"
+              data-summary-rate="cycle"
+              >{{ percent(cmsLiveSummary.floatingProfitPercent ?? null) }}</small
+            >
+          </div>
+        </div>
+        <div>
+          <div class="summary-label">
+            <span>{{
+              cmsLiveSummary.withdrawableCash != null ? "可取资金" : "资金余额"
+            }}</span>
+            <SummaryHelp
+              :label="
+                cmsLiveSummary.withdrawableCash != null ? '可取资金' : '资金余额'
+              "
+            >
+              <dl class="summary-breakdown">
+                <div v-if="cmsLiveSummary.fundAccount">
+                  <dt>资金账号</dt>
+                  <dd>{{ cmsLiveSummary.fundAccount }}</dd>
+                </div>
+                <div>
+                  <dt>实盘持仓</dt>
+                  <dd>{{ cmsLiveSummary.holdingsCount }}只</dd>
+                </div>
+                <div>
+                  <dt>资金余额</dt>
+                  <dd>{{ money(cmsLiveSummary.fundBalance) }}</dd>
+                </div>
+                <div v-if="cmsLiveSummary.withdrawableCash != null">
+                  <dt>可取资金</dt>
+                  <dd>{{ money(cmsLiveSummary.withdrawableCash) }}</dd>
+                </div>
+                <div class="breakdown-total">
+                  <dt>更新时间</dt>
+                  <dd>{{ cmsLiveSummary.updatedAt }}</dd>
+                </div>
+              </dl>
+              <p class="summary-breakdown-note">
+                可在「招商证券 → 实盘交易」点击「查资金与持仓」手动刷新最新实盘资产。
+              </p>
+            </SummaryHelp>
+          </div>
+          <b>{{
+            money(cmsLiveSummary.withdrawableCash ?? cmsLiveSummary.fundBalance)
+          }}</b>
+        </div>
+      </template>
+      <template v-else>
       <div>
         <div class="summary-label">
           <span>账面总资产</span>
@@ -1540,6 +1728,7 @@ onBeforeUnmount(() => {
         </div>
         <b :class="tone(ledger.income)">{{ money(ledger.income) }}</b>
       </div>
+      </template>
     </section>
     <FloatingNotice :message="failure" />
     <FloatingNotice
