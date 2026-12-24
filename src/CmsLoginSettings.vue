@@ -16,6 +16,7 @@ import {
   loadCmsBrokerConfig,
   openCmsLoginWindow,
   openCmsLogDir,
+  openMacosFdaSettings,
   publishCmsConnectionStatus,
   readMacosCmsSmsCode,
   recognizeCmsCaptcha,
@@ -38,6 +39,7 @@ const cmsCaptchaAnswer = ref("");
 const cmsSmsInput = ref("");
 const cmsSmsWebhookUrl = ref("");
 const cmsLastKeepAliveAt = ref("");
+const macFdaWarning = ref("");
 
 let cmsKeepAliveTimer: ReturnType<typeof setTimeout> | undefined;
 let cmsSmsPollTimer: ReturnType<typeof setInterval> | undefined;
@@ -79,6 +81,26 @@ async function handleOpenLogDir() {
     }
   } catch (e) {
     cmsStatus.value = `打开日志目录失败：${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
+async function probeMacSmsPermission() {
+  if (!isTauri()) return;
+  try {
+    await readMacosCmsSmsCode(Math.floor(Date.now() / 1000) + 60);
+    macFdaWarning.value = "";
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    macFdaWarning.value = `Mac 短信读取权限未生效（覆盖安装新版本后，请在「完全磁盘访问权限」中先关闭再重新打开 TStock，或删除后重新添加，再重启应用）：${msg}`;
+    appendCmsLog(macFdaWarning.value);
+  }
+}
+
+async function handleOpenMacFdaSettings() {
+  try {
+    await openMacosFdaSettings();
+  } catch (e) {
+    cmsStatus.value = e instanceof Error ? e.message : "打开系统设置失败";
   }
 }
 
@@ -746,6 +768,7 @@ function onExternalStatus() {
 onMounted(() => {
   window.addEventListener(CMS_STATUS_EVENT, onExternalStatus);
   if (cmsConfig.enabled) void autoConnectCmsWithSavedCookie("启动自动连接");
+  void probeMacSmsPermission();
 });
 
 onBeforeUnmount(() => {
@@ -940,9 +963,15 @@ onBeforeUnmount(() => {
       <p v-if="cmsLastKeepAliveAt" class="cms-hint">
         上次自动刷新/保活时间：{{ cmsLastKeepAliveAt }}
       </p>
+      <p v-if="macFdaWarning" class="cms-status-line" style="color: #b42318;">
+        {{ macFdaWarning }}
+      </p>
       <p v-if="cmsStatus" class="cms-status-line">{{ cmsStatus }}</p>
       <div v-if="isTauri()" class="cms-btn-row" style="margin-top: 6px;">
         <button type="button" @click="handleOpenLogDir">打开本地日志目录</button>
+        <button v-if="macFdaWarning" type="button" @click="handleOpenMacFdaSettings">
+          打开完全磁盘访问权限设置
+        </button>
       </div>
       <ul v-if="cmsLogs.length" class="cms-login-logs">
         <li v-for="(log, idx) in cmsLogs" :key="idx">{{ log }}</li>

@@ -584,6 +584,23 @@ pub async fn cms_read_macos_sms_code(since_unix_sec: i64) -> Result<Option<CmsMa
     }
 }
 
+/// macOS 专用：打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」面板。
+#[tauri::command]
+pub async fn cms_open_macos_fda_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            .spawn()
+            .map_err(|e| format!("打开完全磁盘访问权限设置失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
 #[tauri::command]
 pub async fn cms_ocr_baidu(request: BaiduOcrRequest) -> Result<BaiduOcrResponse, String> {
     let api_key = request.api_key.trim();

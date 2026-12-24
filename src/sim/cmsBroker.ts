@@ -634,6 +634,11 @@ export async function readMacosCmsSmsCode(sinceUnixSec: number): Promise<CmsMacS
   return invoke<CmsMacSmsCode | null>("cms_read_macos_sms_code", { sinceUnixSec });
 }
 
+export async function openMacosFdaSettings(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cms_open_macos_fda_settings");
+}
+
 /** 桌面端：将实盘关键事件写入本地按天滚动日志文件（cms-live-YYYY-MM-DD.log），失败时静默忽略以免阻塞交易。 */
 export function writeCmsFileLog(
   category: string,

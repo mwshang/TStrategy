@@ -325,6 +325,7 @@ pub fn run() {
             broker_cms::cms_fill_login_form,
             broker_cms::cms_fill_login_sms,
             broker_cms::cms_read_macos_sms_code,
+            broker_cms::cms_open_macos_fda_settings,
             broker_cms::cms_capture_login_captcha,
             broker_cms::cms_append_log,
             broker_cms::cms_get_log_dir,

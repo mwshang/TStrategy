@@ -173,10 +173,6 @@ const showCmsBroker = ref(true);
 const cmsConfig = reactive<CmsBrokerConfig>(loadCmsBrokerConfig());
 const cmsBusy = ref(false);
 const cmsConnected = ref(false);
-const manualTradeUseBroker = ref(false);
-watch(cmsConnected, (connected) => {
-  manualTradeUseBroker.value = connected;
-});
 const cmsStatus = ref("");
 const cmsLogs = ref<string[]>([]);
 const cmsCaptchaAnswer = ref("");
@@ -1072,9 +1068,9 @@ async function executeCmsOrder(
   quantity: string,
   sourceLabel: string,
   dedupKey?: string,
-): Promise<{ ok: boolean; entrustNo?: string }> {
+): Promise<{ ok: boolean; entrustNo?: string; message?: string }> {
   if (dedupKey) {
-    if (sentCmsOrderKeys.has(dedupKey)) return { ok: false };
+    if (sentCmsOrderKeys.has(dedupKey)) return { ok: false, message: "重复委托已拦截" };
     sentCmsOrderKeys.add(dedupKey);
   }
   cmsBusy.value = true;
@@ -1090,7 +1086,7 @@ async function executeCmsOrder(
       cmsConfig.autoTrade = false;
       appendCmsLog("实盘自动下单异常，已自动关闭“自动实盘下单”开关（安全熔断）");
     }
-    return { ok: res.ok, entrustNo: res.entrustNo };
+    return { ok: res.ok, entrustNo: res.entrustNo, message: res.message };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     cmsStatus.value = `${sourceLabel}失败：${msg}`;
@@ -1099,7 +1095,7 @@ async function executeCmsOrder(
       cmsConfig.autoTrade = false;
       appendCmsLog("实盘自动下单异常，已自动关闭“自动实盘下单”开关（安全熔断）");
     }
-    return { ok: false };
+    return { ok: false, message: msg };
   } finally {
     cmsBusy.value = false;
   }
@@ -3121,10 +3117,17 @@ const summary = computed(() => shown.value?.summary ?? null);
 
 const manualTrades = ref<ManualTrade[]>(loadManualTrades());
 watch(manualTrades, (next, prev) => {
-  if (!manualTradeUseBroker.value || !cmsConnected.value || !prev) return;
+  if (!cmsConfig.enabled || !prev) return;
   const prevIds = new Set(prev.map((item) => item.id));
   const added = next.filter((item) => !prevIds.has(item.id) && !item.closeTime);
+  if (!added.length) return;
   for (const trade of added) {
+    if (!cmsConnected.value) {
+      manualTrades.value = manualTrades.value.filter((item) => item.id !== trade.id);
+      error.value = "已启用招商证券实盘接口，但当前未连接券商，请先登录连接后再开仓（未添加到持仓）";
+      appendCmsLog(error.value);
+      continue;
+    }
     const side: "buy" | "sell" = trade.direction === "forward" ? "buy" : "sell";
     const openKey = cmsPositionOpenKey(
       trade.securityId,
@@ -3136,7 +3139,14 @@ watch(manualTrades, (next, prev) => {
     const dedupKey = `cms-manual-open|${trade.id}`;
     void executeCmsOrder(side, trade.openPrice, trade.quantity, "做T管理实盘开仓", dedupKey).then(
       (res) => {
-        if (res.ok) markPositionOpenedByBroker(openKey, res.entrustNo);
+        if (res.ok) {
+          markPositionOpenedByBroker(openKey, res.entrustNo);
+          status.value = `券商实盘开仓已提交${res.entrustNo ? `（合同号 ${res.entrustNo}）` : ""}`;
+        } else {
+          manualTrades.value = manualTrades.value.filter((item) => item.id !== trade.id);
+          error.value = `券商实盘开仓失败（未添加到持仓）：${res.message || "券商拒单"}`;
+          appendCmsLog(error.value);
+        }
       },
     );
   }
@@ -3318,7 +3328,7 @@ const hasResultView = computed(
   () => !!shown.value || displayCycles.value.length > 0 || openPositionRows.value.length > 0,
 );
 
-function closeOpenRow(row: OpenPositionRow) {
+async function closeOpenRow(row: OpenPositionRow) {
   error.value = "";
   const price = markPrice.value.trim();
   if (!price || Number(price) <= 0) {
@@ -3339,7 +3349,6 @@ function closeOpenRow(row: OpenPositionRow) {
       error.value = "平仓价无效";
       return;
     }
-    manualTrades.value = manualTrades.value.map((item) => (item.id === row.manualId ? closed : item));
     const openKey = cmsPositionOpenKey(
       settings.securityId,
       period.value,
@@ -3347,20 +3356,29 @@ function closeOpenRow(row: OpenPositionRow) {
       row.openPrice,
       row.type,
     );
-    if (isBrokerFilledRow(row) && manualTradeUseBroker.value && cmsConnected.value) {
+    if (cmsConfig.enabled) {
+      if (!cmsConnected.value) {
+        error.value = "已启用招商证券实盘接口，但当前未连接券商，无法提交实盘平仓";
+        appendCmsLog(error.value);
+        return;
+      }
+      if (isBrokerPendingRow(row)) {
+        const track = getBrokerOrderTrack(row);
+        error.value = `开仓委托（合同号 ${track?.entrustNo || "—"}）尚未成交，禁止反向平仓`;
+        appendCmsLog(error.value);
+        return;
+      }
       const closeSide: "buy" | "sell" = row.type === "forward" ? "sell" : "buy";
       const dedupKey = `cms-manual-close|${row.manualId}|${price}`;
-      void executeCmsOrder(closeSide, price, row.quantity, "做T管理实盘平仓", dedupKey).then((res) => {
-        if (res.ok) unmarkPositionOpenedByBroker(openKey);
-      });
-    } else if (manualTradeUseBroker.value && cmsConnected.value) {
-      const track = getBrokerOrderTrack(row);
-      appendCmsLog(
-        track?.stage === "pending"
-          ? `跳过券商实盘平仓：开仓委托（合同号 ${track.entrustNo}）尚未成交，禁止反向平仓`
-          : `跳过券商实盘平仓：手动仓位（${row.openTime} @ ${row.openPrice}）为模拟实盘开仓，仅执行模拟平仓`,
-      );
+      const res = await executeCmsOrder(closeSide, price, row.quantity, "做T管理实盘平仓", dedupKey);
+      if (!res.ok) {
+        error.value = `券商实盘平仓失败（持仓未变动）：${res.message || "券商拒单"}`;
+        appendCmsLog(error.value);
+        return;
+      }
+      unmarkPositionOpenedByBroker(openKey);
     }
+    manualTrades.value = manualTrades.value.map((item) => (item.id === row.manualId ? closed : item));
     status.value = `平仓 @ ${price}，净利 ${fmt(closed.net)} 元 · 已写入配对明细`;
     return;
   }
@@ -4206,19 +4224,14 @@ const stepChart = computed(() => {
           <span class="lab-collapse-tag">手动开仓 · 右侧持仓平仓</span>
         </button>
         <div v-show="showTradeManager" class="lab-trade-manager">
-          <label class="lab-check" style="margin-bottom: 6px;">
-            <input
-              v-model="manualTradeUseBroker"
-              type="checkbox"
-              :disabled="!cmsConnected"
-            />
-            <span>
-              使用券商实盘成交
-              <small style="color: #5c6b7a;">
-                （{{ cmsConnected ? "券商已连接，勾选后开/平仓将提交真实委托" : "券商未连接，仅模拟成交" }}）
-              </small>
-            </span>
-          </label>
+          <p class="lab-hint" style="margin: 0 0 6px;">
+            <template v-if="cmsConfig.enabled">
+              当前模式：<strong>招商证券实盘</strong>（已启用实盘接口，手动开/平仓均提交真实委托；券商拒单或未连接时不写入持仓并提示）
+            </template>
+            <template v-else>
+              当前模式：<strong>模拟操作</strong>（未启用招商证券实盘接口，仅本地模拟记账）
+            </template>
+          </p>
           <AutoTTradeManager
             v-model:trades="manualTrades"
             :visible="showTradeManager"
