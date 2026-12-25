@@ -612,10 +612,13 @@ export async function fillCmsLoginFormWhenReady(
     await sleep(intervalMs);
   }
   if (opts.clickGetSms) {
-    try {
-      last = await fillCmsLoginForm({ ...opts, clickGetSms: true });
-    } catch {
-      /* 忽略，由调用方提示用户手动点击 */
+    for (let i = 0; i < 4; i++) {
+      try {
+        last = await fillCmsLoginForm({ ...opts, clickGetSms: true });
+      } catch {
+        /* 页面未就绪，继续重试点击获取验证码 */
+      }
+      await sleep(800);
     }
   }
   return last;

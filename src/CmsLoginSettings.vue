@@ -226,13 +226,16 @@ async function runCmsAutoKeepAliveTick() {
       const res = await cmsQueryCapitalAndHolding({ ...cmsConfig });
       applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
       if (res.ok) {
+        cmsConnected.value = true;
         cmsLastKeepAliveAt.value = nowText();
         appendCmsLog("自动保活心跳成功（接口会话已刷新）");
       } else {
-        appendCmsLog(`自动保活失败：${res.message}`);
+        cmsConnected.value = false;
+        appendCmsLog(`自动保活失败，已标记为未连接：${res.message}`);
       }
     } catch (e) {
-      appendCmsLog(`自动保活失败：${e instanceof Error ? e.message : String(e)}`);
+      cmsConnected.value = false;
+      appendCmsLog(`自动保活失败，已标记为未连接：${e instanceof Error ? e.message : String(e)}`);
     }
   }
 }
@@ -271,8 +274,33 @@ function beijingDateParts(now = new Date()) {
   };
 }
 
+async function verifyCmsSessionAlive(): Promise<boolean> {
+  if (!cmsConfig.enabled) {
+    cmsConnected.value = false;
+    return false;
+  }
+  const snap = inspectCmsCookie(cmsConfig.cookie);
+  if (!snap.hasCms1 && !snap.hasSso && !snap.hasCmsToken) {
+    cmsConnected.value = false;
+    return false;
+  }
+  try {
+    const res = await cmsQueryCapitalAndHolding({ ...cmsConfig });
+    applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+    cmsConnected.value = res.ok;
+    if (!res.ok) {
+      appendCmsLog(`招商会话已失效：${res.message}`);
+    }
+    return res.ok;
+  } catch (e) {
+    cmsConnected.value = false;
+    appendCmsLog(`招商会话校验失败：${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
+}
+
 async function runCmsDailyAutoLoginIfDue() {
-  if (!cmsConfig.autoDailyLogin || cmsDailyLoginInFlight || cmsConnected.value || cmsBusy.value) {
+  if (!cmsConfig.autoDailyLogin || cmsDailyLoginInFlight || cmsBusy.value) {
     return;
   }
   const { dateKey, weekday, hour, minute } = beijingDateParts();
@@ -282,6 +310,19 @@ async function runCmsDailyAutoLoginIfDue() {
     if (localStorage.getItem(CMS_DAILY_LOGIN_DATE_KEY) === dateKey) return;
   } catch {
     /* ignore */
+  }
+  if (cmsConnected.value) {
+    const alive = await verifyCmsSessionAlive();
+    if (alive) {
+      appendCmsLog("09:00 检查：招商证券会话仍有效，跳过自动登录");
+      try {
+        localStorage.setItem(CMS_DAILY_LOGIN_DATE_KEY, dateKey);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    appendCmsLog("09:00 检查：隔夜会话已失效，开始自动重新登录");
   }
   cmsDailyLoginInFlight = true;
   cmsBusy.value = true;
@@ -344,6 +385,14 @@ watch(
   },
   { immediate: true },
 );
+
+function onAppBecameActive() {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  void runCmsDailyAutoLoginIfDue();
+  if (cmsConfig.enabled && cmsConnected.value) {
+    void verifyCmsSessionAlive();
+  }
+}
 
 async function refreshCmsSmsWebhookInfo() {
   const info = await fetchCmsSmsWebhookStatus();
@@ -463,21 +512,35 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
         stopMacSmsAutoLoginPoll();
       }
     } catch (e) {
-      appendCmsLog(`Mac 信息自动读取短信跳过：${e instanceof Error ? e.message : String(e)}`);
-      stopMacSmsAutoLoginPoll();
+      appendCmsLog(`Mac 信息自动读取短信暂未成功，继续监听：${e instanceof Error ? e.message : String(e)}`);
     } finally {
       cmsMacSmsPollInFlight = false;
     }
   }, 2500);
+  void (async () => {
+    try {
+      const sms = await readMacosCmsSmsCode(sinceUnixSec);
+      if (sms && sms.code && sms.rowid !== lastHandledMacSmsRowId) {
+        lastHandledMacSmsRowId = sms.rowid;
+        cmsSmsInput.value = sms.code;
+        await fillCmsSmsCode(sms.code, { autoSubmit: true });
+        const tip = `已从 Mac 信息自动读取招商短信验证码 ${sms.code}（rowid=${sms.rowid}），已自动填入并点击登录`;
+        cmsStatus.value = tip;
+        appendCmsLog(tip);
+        stopMacSmsAutoLoginPoll();
+      }
+    } catch (e) {
+      appendCmsLog(`Mac 信息自动读取短信暂未成功，继续监听：${e instanceof Error ? e.message : String(e)}`);
+    }
+  })();
 }
 
 function startCmsLoginPollTimer() {
   stopCmsLoginPollTimer();
   const startedAt = Date.now();
-  const wasConnectedAtStart = cmsConnected.value;
-  let lastTriedCookie = wasConnectedAtStart ? cmsConfig.cookie : "";
+  const cookieAtStart = cmsConfig.cookie;
   cmsLoginPollTimer = setInterval(async () => {
-    if ((!wasConnectedAtStart && cmsConnected.value) || Date.now() - startedAt > 10 * 60 * 1000) {
+    if (Date.now() - startedAt > 10 * 60 * 1000) {
       stopCmsLoginPollTimer();
       return;
     }
@@ -485,8 +548,8 @@ function startCmsLoginPollTimer() {
     cmsLoginPollInFlight = true;
     try {
       const snap = await extractCmsWindowCookie();
-      if ((snap.hasCms1 || snap.hasSso) && snap.cookie && snap.cookie !== lastTriedCookie) {
-        lastTriedCookie = snap.cookie;
+      const cookieChanged = Boolean(snap.cookie && snap.cookie !== cookieAtStart);
+      if ((snap.hasCms1 || snap.hasSso) && snap.cookie && (cookieChanged || !cmsConnected.value)) {
         cmsConfig.cookie = snap.cookie;
         if (snap.userAgent) cmsConfig.userAgent = snap.userAgent;
         if (!cmsConfig.enabled) cmsConfig.enabled = true;
@@ -533,7 +596,7 @@ async function handleOpenCmsLogin() {
       appendCmsLog(`图形验证码自动识别跳过：${e instanceof Error ? e.message : String(e)}`);
     }
     let smsNote = "";
-    if (cmsConfig.oneClickLogin) {
+    if (cmsConfig.oneClickLogin || cmsConfig.autoDailyLogin) {
       try {
         const smsRes = await fillCmsLoginFormWhenReady({
           account: cmsConfig.fundAccount,
@@ -767,12 +830,16 @@ function onExternalStatus() {
 
 onMounted(() => {
   window.addEventListener(CMS_STATUS_EVENT, onExternalStatus);
+  window.addEventListener("focus", onAppBecameActive);
+  document.addEventListener("visibilitychange", onAppBecameActive);
   if (cmsConfig.enabled) void autoConnectCmsWithSavedCookie("启动自动连接");
   void probeMacSmsPermission();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener(CMS_STATUS_EVENT, onExternalStatus);
+  window.removeEventListener("focus", onAppBecameActive);
+  document.removeEventListener("visibilitychange", onAppBecameActive);
   stopCmsKeepAliveTimer();
   stopCmsSmsPollTimer();
   stopCmsDailyLoginTimer();
