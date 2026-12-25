@@ -453,11 +453,16 @@ pub async fn cms_fill_login_form(
               report(true, ((countdownBtn.innerText || countdownBtn.textContent || '')).replace(/\s+/g, ''));
               return;
             }}
+            // 60 秒内已自动点过“获取验证码”则不再重复点击，避免重复发送短信
+            if (window.__cmsSmsClickedAt && Date.now() - window.__cmsSmsClickedAt < 60000) {{
+              report(true, 'recent');
+              return;
+            }}
             if (readyBtn && !readyBtn.disabled) {{
               const txt = ((readyBtn.innerText || readyBtn.textContent || '')).replace(/\s+/g, '');
+              window.__cmsSmsClickedAt = Date.now();
               readyBtn.focus && readyBtn.focus();
               readyBtn.click();
-              readyBtn.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));
               setTimeout(() => report(true, txt), 80);
               return;
             }}
@@ -527,11 +532,13 @@ pub async fn cms_fill_login_sms(
             const txt = ((node.value || node.innerText || node.textContent || '')).replace(/\s+/g, '');
             return /^(登录|立即登录|安全登录|确认登录)$/.test(txt) || /login[-_]?btn|submit[-_]?btn|btn[-_]?login/i.test(cls);
           });
+          // 5 秒内已自动点过“登录”则不再重复点击，避免重复提交登录请求
+          if (window.__cmsLoginClickedAt && Date.now() - window.__cmsLoginClickedAt < 5000) return;
           const target = candidates.find((n) => n.tagName === 'BUTTON' || n.tagName === 'INPUT') || candidates[0];
           if (target) {
+            window.__cmsLoginClickedAt = Date.now();
             target.focus && target.focus();
             target.click();
-            target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
             return;
           }
           const sms = Array.from(document.querySelectorAll('input')).find((i) => isVisible(i) && /验证码/.test(i.placeholder || '') && !/计算结果|图形/.test(i.placeholder || ''));
