@@ -369,12 +369,12 @@ pub async fn cms_fill_login_form(
             if (el) setVal(el, cfg.phone);
           }}
           if (cfg.clickSms) {{
-            const btn = Array.from(document.querySelectorAll('button, a, span, div')).find((b) => {
+            const btn = Array.from(document.querySelectorAll('button, a, span, div')).find((b) => {{
               if (!isVisible(b) || b.disabled) return false;
               const txt = ((b.innerText || b.textContent || '')).replace(/\s+/g, '');
               const cls = typeof b.className === 'string' ? b.className : '';
               return /获取验证码|发送验证码/.test(txt) || /vcode-btn|sms-btn|get-code/i.test(cls);
-            });
+            }});
             if (btn && !btn.disabled) btn.click();
           }}
         }})();
