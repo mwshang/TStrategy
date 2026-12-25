@@ -84,6 +84,7 @@ import {
   extractCmsWindowCookie,
   fetchCmsSmsWebhookStatus,
   fillCmsLoginCaptcha,
+  clickCmsGetSmsWhenReady,
   fillCmsLoginForm,
   fillCmsLoginFormWhenReady,
   fillCmsSmsCode,
@@ -371,6 +372,11 @@ async function runCmsDailyAutoLoginIfDue() {
     } catch {
       /* ignore */
     }
+    await fillCmsLoginFormWhenReady({
+      account: cmsConfig.fundAccount,
+      password: cmsLoginPassword.value,
+      phone: cmsConfig.loginPhone,
+    });
     let captchaNote = "";
     try {
       const cap = await autoSolveCmsLoginCaptcha(cmsConfig);
@@ -379,11 +385,10 @@ async function runCmsDailyAutoLoginIfDue() {
     } catch (e) {
       appendCmsLog(`09:00 图形验证码自动识别跳过：${e instanceof Error ? e.message : String(e)}`);
     }
-    const smsRes = await fillCmsLoginFormWhenReady({
+    const smsRes = await clickCmsGetSmsWhenReady({
       account: cmsConfig.fundAccount,
       password: cmsLoginPassword.value,
       phone: cmsConfig.loginPhone,
-      clickGetSms: true,
     });
     cmsStatus.value = `09:00 自动登录：${res.message}${captchaNote}${smsRes.clickedSms ? "，已触发发送手机短信验证码" : "，请检查登录页获取短信按钮"}`;
     appendCmsLog(cmsStatus.value);

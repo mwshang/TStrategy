@@ -11,6 +11,7 @@ const CMS_COOKIE_ORIGIN: &str = "https://t.cmschina.com/";
 /// 这样不需要向外部登录页开放任何 IPC 命令，外部页面无法主动调用应用能力。
 const CAPTCHA_BRIDGE_HOST: &str = "cms-bridge.invalid";
 const CAPTCHA_EVENT: &str = "cms-login-captcha";
+const LOGIN_ACTION_EVENT: &str = "cms-login-action";
 /// 单张验证码图片的最大 data URL 长度（招商验证码约 20KB，留足余量并防滥用）
 const CAPTCHA_MAX_BYTES: usize = 300 * 1024;
 const CHROME_WIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -129,6 +130,32 @@ fn handle_captcha_bridge(app: &AppHandle, url: &Url) {
     let _ = app.emit(CAPTCHA_EVENT, CmsLoginCaptchaPayload { status, data_url });
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmsLoginActionPayload {
+    pub clicked_sms: bool,
+    pub sms_button_text: String,
+}
+
+fn handle_login_action_bridge(app: &AppHandle, url: &Url) {
+    let mut clicked_sms = false;
+    let mut sms_button_text = String::new();
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "clickedSms" => clicked_sms = value == "1" || value.eq_ignore_ascii_case("true"),
+            "smsText" => sms_button_text = value.into_owned(),
+            _ => {}
+        }
+    }
+    let _ = app.emit(
+        LOGIN_ACTION_EVENT,
+        CmsLoginActionPayload {
+            clicked_sms,
+            sms_button_text,
+        },
+    );
+}
+
 /// 将登录窗口可靠唤起到前台（短时置顶再取消，避免 09:00 后台自动登录时被系统防抢焦点拦截）。
 fn bring_login_window_to_front(window: tauri::WebviewWindow) {
     let _ = window.unminimize();
@@ -186,7 +213,11 @@ pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
         .initialization_script(ANTI_DETECT_INIT_SCRIPT)
         .on_navigation(move |target| {
             if target.host_str() == Some(CAPTCHA_BRIDGE_HOST) {
-                handle_captcha_bridge(&nav_app, target);
+                if target.path().contains("login-action") {
+                    handle_login_action_bridge(&nav_app, target);
+                } else {
+                    handle_captcha_bridge(&nav_app, target);
+                }
                 return false;
             }
             true
@@ -342,6 +373,7 @@ pub async fn cms_fill_login_captcha(app: AppHandle, code: String) -> Result<(), 
             else el.value = {val_json};
             el.dispatchEvent(new Event('input', {{ bubbles: true }}));
             el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
           }}
         }})();
         "#
@@ -399,14 +431,38 @@ pub async fn cms_fill_login_form(
             const el = findInput((i) => /手机/.test(i.placeholder || '') || i.maxLength === 11);
             if (el) setVal(el, cfg.phone);
           }}
+          const report = (clickedSms, smsText) => {{
+            location.href = 'https://cms-bridge.invalid/login-action?clickedSms=' + (clickedSms ? '1' : '0')
+              + '&smsText=' + encodeURIComponent(smsText || '');
+          }};
           if (cfg.clickSms) {{
-            const btn = Array.from(document.querySelectorAll('button, a, span, div')).find((b) => {
+            const nodes = Array.from(document.querySelectorAll('button, a, [role="button"], .vcode-btn'));
+            const readyBtn = nodes.find((b) => {{
               if (!isVisible(b) || b.disabled) return false;
               const txt = ((b.innerText || b.textContent || '')).replace(/\s+/g, '');
               const cls = typeof b.className === 'string' ? b.className : '';
-              return /获取验证码|发送验证码/.test(txt) || /vcode-btn|sms-btn|get-code/i.test(cls);
-            });
-            if (btn && !btn.disabled) btn.click();
+              if (/^\d+s$/.test(txt) || /秒/.test(txt)) return false;
+              return /^(获取验证码|发送验证码)$/.test(txt) || /vcode-btn|sms-btn|get-code/i.test(cls);
+            }});
+            const countdownBtn = nodes.find((b) => {{
+              if (!isVisible(b)) return false;
+              const txt = ((b.innerText || b.textContent || '')).replace(/\s+/g, '');
+              return /^\d+s$/.test(txt) || /秒后重新|重新获取/.test(txt);
+            }});
+            if (countdownBtn) {{
+              report(true, ((countdownBtn.innerText || countdownBtn.textContent || '')).replace(/\s+/g, ''));
+              return;
+            }}
+            if (readyBtn && !readyBtn.disabled) {{
+              const txt = ((readyBtn.innerText || readyBtn.textContent || '')).replace(/\s+/g, '');
+              readyBtn.focus && readyBtn.focus();
+              readyBtn.click();
+              readyBtn.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));
+              setTimeout(() => report(true, txt), 80);
+              return;
+            }}
+            report(false, '');
+            return;
           }}
         }})();
         "#
@@ -418,7 +474,7 @@ pub async fn cms_fill_login_form(
 }
 
 /// 桌面版：将短信验证码填入登录窗口当前可见的短信输入框（逻辑与 fillCmsSmsCodeInCdp 一致）。
-/// 当 `auto_submit = Some(true)` 时，填入后延迟 250ms 自动点击“登录”按钮。
+/// 当 `auto_submit = Some(true)` 时，填入后由主程序多次点击“登录”，避免登录页定时器被系统节流。
 #[tauri::command]
 pub async fn cms_fill_login_sms(
     app: AppHandle,
@@ -429,7 +485,6 @@ pub async fn cms_fill_login_sms(
         .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
         .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”".to_string())?;
     let val_json = serde_json::to_string(code.trim()).map_err(|e| e.to_string())?;
-    let submit_flag = if auto_submit.unwrap_or(false) { "true" } else { "false" };
     let script = format!(
         r#"
         (() => {{
@@ -447,48 +502,47 @@ pub async fn cms_fill_login_sms(
           el.dispatchEvent(new Event('input', {{ bubbles: true }}));
           el.dispatchEvent(new Event('change', {{ bubbles: true }}));
           el.dispatchEvent(new Event('blur', {{ bubbles: true }}));
-          if ({submit_flag}) {{
-            const tryClickLogin = () => {{
-              const candidates = Array.from(
-                document.querySelectorAll('button, input[type="submit"], input[type="button"], a, [role="button"], div, span')
-              ).filter((node) => {{
-                if (!isVisible(node) || node.disabled) return false;
-                if (node.getAttribute('aria-disabled') === 'true') return false;
-                const cls = typeof node.className === 'string' ? node.className : '';
-                if (/disabled/i.test(cls)) return false;
-                const txt = ((node.value || node.innerText || node.textContent || '')).replace(/\s+/g, '');
-                const textMatch = /^(登录|立即登录|安全登录|确认登录)$/.test(txt);
-                const classMatch = /login[-_]?btn|submit[-_]?btn|btn[-_]?login/i.test(cls);
-                if (!textMatch && !classMatch) return false;
-                return node.tagName === 'BUTTON' || node.tagName === 'INPUT' || node.children.length <= 2;
-              }});
-              const target =
-                candidates.find((n) => n.tagName === 'BUTTON' || n.tagName === 'INPUT') ||
-                candidates.find((n) => /^(登录|立即登录|安全登录|确认登录)$/.test(((n.innerText || n.textContent || '')).replace(/\s+/g, ''))) ||
-                candidates[0];
-              if (target) {{
-                const clickable = target.closest('button, a, [role="button"]') || target;
-                clickable.focus && clickable.focus();
-                clickable.click();
-                clickable.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, view: window }}));
-                return true;
-              }}
-              el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
-              el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
-              return false;
-            }};
-            setTimeout(() => {{
-              if (!tryClickLogin()) {{
-                setTimeout(tryClickLogin, 600);
-              }}
-            }}, 350);
-          }}
         }})();
         "#
     );
     window
         .eval(&script)
         .map_err(|e| format!("向登录窗口填入短信验证码失败：{e}"))?;
+    if auto_submit.unwrap_or(false) {
+        let click_script = r#"
+        (() => {
+          const isVisible = (el) => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden';
+          const candidates = Array.from(
+            document.querySelectorAll('button, input[type="submit"], input[type="button"], a, [role="button"]')
+          ).filter((node) => {
+            if (!isVisible(node) || node.disabled) return false;
+            if (node.getAttribute('aria-disabled') === 'true') return false;
+            const cls = typeof node.className === 'string' ? node.className : '';
+            if (/disabled/i.test(cls)) return false;
+            const txt = ((node.value || node.innerText || node.textContent || '')).replace(/\s+/g, '');
+            return /^(登录|立即登录|安全登录|确认登录)$/.test(txt) || /login[-_]?btn|submit[-_]?btn|btn[-_]?login/i.test(cls);
+          });
+          const target = candidates.find((n) => n.tagName === 'BUTTON' || n.tagName === 'INPUT') || candidates[0];
+          if (target) {
+            target.focus && target.focus();
+            target.click();
+            target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+            return;
+          }
+          const sms = Array.from(document.querySelectorAll('input')).find((i) => isVisible(i) && /验证码/.test(i.placeholder || '') && !/计算结果|图形/.test(i.placeholder || ''));
+          if (sms) {
+            sms.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+            sms.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+          }
+        })();
+        "#;
+        for i in 0..6 {
+            tokio::time::sleep(Duration::from_millis(if i == 0 { 250 } else { 400 })).await;
+            window
+                .eval(click_script)
+                .map_err(|e| format!("向登录窗口点击登录失败：{e}"))?;
+        }
+    }
     Ok(())
 }
 

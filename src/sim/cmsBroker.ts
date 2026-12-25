@@ -506,7 +506,7 @@ export async function captureCmsLoginCaptchaDesktop(
   const { listen } = await import("@tauri-apps/api/event");
   const attempts = opts.attempts ?? 8;
   const timeoutMs = opts.timeoutMs ?? 1500;
-  const initialDelayMs = opts.initialDelayMs ?? 1500;
+  const initialDelayMs = opts.initialDelayMs ?? 400;
   if (initialDelayMs > 0) {
     await sleep(initialDelayMs);
   }
@@ -566,18 +566,47 @@ export async function fillCmsLoginForm(opts: {
   clickGetSms?: boolean;
 }): Promise<{ filled: string[]; clickedSms: boolean }> {
   if (isTauri()) {
-    await invoke("cms_fill_login_form", {
-      account: opts.account ?? "",
-      password: opts.password ?? "",
-      phone: opts.phone ?? "",
-      clickSms: Boolean(opts.clickGetSms),
-    });
-    // 桌面端 eval 无返回值，这里按请求的字段推断已填写项（页面未就绪时由调用方重试）
     const filled: string[] = [];
     if (opts.account?.trim()) filled.push("账号");
     if (opts.password) filled.push("密码");
     if (opts.phone?.trim()) filled.push("手机号");
-    return { filled, clickedSms: Boolean(opts.clickGetSms) };
+    if (!opts.clickGetSms) {
+      await invoke("cms_fill_login_form", {
+        account: opts.account ?? "",
+        password: opts.password ?? "",
+        phone: opts.phone ?? "",
+        clickSms: false,
+      });
+      return { filled, clickedSms: false };
+    }
+    const { listen } = await import("@tauri-apps/api/event");
+    const action = await new Promise<{ clickedSms: boolean; smsButtonText: string } | null>((resolve) => {
+      let unlisten: (() => void) | undefined;
+      let settled = false;
+      const finish = (value: { clickedSms: boolean; smsButtonText: string } | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        unlisten?.();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null), 3000);
+      void listen<{ clickedSms: boolean; smsButtonText: string }>("cms-login-action", (event) =>
+        finish(event.payload),
+      ).then((fn) => {
+        unlisten = fn;
+        if (settled) fn();
+        else {
+          invoke("cms_fill_login_form", {
+            account: opts.account ?? "",
+            password: opts.password ?? "",
+            phone: opts.phone ?? "",
+            clickSms: true,
+          }).catch(() => finish(null));
+        }
+      });
+    });
+    return { filled, clickedSms: Boolean(action?.clickedSms) };
   }
   const res = await fetch("/api/broker/cms-browser/fill-login", {
     method: "POST",
@@ -600,8 +629,8 @@ export async function fillCmsLoginFormWhenReady(
   if (!isTauri()) {
     return fillCmsLoginForm(opts);
   }
-  const attempts = retry.attempts ?? 8;
-  const intervalMs = retry.intervalMs ?? 1500;
+  const attempts = retry.attempts ?? 6;
+  const intervalMs = retry.intervalMs ?? 400;
   let last: { filled: string[]; clickedSms: boolean } = { filled: [], clickedSms: false };
   for (let i = 0; i < attempts; i++) {
     try {
@@ -612,14 +641,26 @@ export async function fillCmsLoginFormWhenReady(
     await sleep(intervalMs);
   }
   if (opts.clickGetSms) {
-    for (let i = 0; i < 4; i++) {
-      try {
-        last = await fillCmsLoginForm({ ...opts, clickGetSms: true });
-      } catch {
-        /* 页面未就绪，继续重试点击获取验证码 */
-      }
-      await sleep(800);
+    last = await clickCmsGetSmsWhenReady(opts);
+  }
+  return last;
+}
+
+/** 图形验证码填好后立即点击“获取验证码”；未点到则短间隔重试，避免验证码过期。 */
+export async function clickCmsGetSmsWhenReady(opts: {
+  account?: string;
+  password?: string;
+  phone?: string;
+}): Promise<{ filled: string[]; clickedSms: boolean }> {
+  let last: { filled: string[]; clickedSms: boolean } = { filled: [], clickedSms: false };
+  for (let i = 0; i < 4; i++) {
+    try {
+      last = await fillCmsLoginForm({ ...opts, clickGetSms: true });
+      if (last.clickedSms) return last;
+    } catch {
+      /* 页面未就绪，继续重试点击获取验证码 */
     }
+    await sleep(400);
   }
   return last;
 }

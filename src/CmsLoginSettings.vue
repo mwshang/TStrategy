@@ -8,6 +8,7 @@ import {
   extractCmsWindowCookie,
   fetchCmsSmsWebhookStatus,
   fillCmsLoginCaptcha,
+  clickCmsGetSmsWhenReady,
   fillCmsLoginForm,
   fillCmsLoginFormWhenReady,
   fillCmsSmsCode,
@@ -340,6 +341,11 @@ async function runCmsDailyAutoLoginIfDue() {
     } catch {
       /* ignore */
     }
+    await fillCmsLoginFormWhenReady({
+      account: cmsConfig.fundAccount,
+      password: cmsConfig.loginPassword,
+      phone: cmsConfig.loginPhone,
+    });
     let captchaNote = "";
     try {
       const cap = await autoSolveCmsLoginCaptcha(cmsConfig);
@@ -348,11 +354,10 @@ async function runCmsDailyAutoLoginIfDue() {
     } catch (e) {
       appendCmsLog(`09:00 图形验证码自动识别跳过：${e instanceof Error ? e.message : String(e)}`);
     }
-    const smsRes = await fillCmsLoginFormWhenReady({
+    const smsRes = await clickCmsGetSmsWhenReady({
       account: cmsConfig.fundAccount,
       password: cmsConfig.loginPassword,
       phone: cmsConfig.loginPhone,
-      clickGetSms: true,
     });
     cmsStatus.value = `09:00 自动登录：${res.message}${captchaNote}${smsRes.clickedSms ? "，已触发发送手机短信验证码" : "，请检查登录页获取短信按钮"}`;
     appendCmsLog(cmsStatus.value);
@@ -577,13 +582,13 @@ async function handleOpenCmsLogin() {
       phone: cmsConfig.loginPhone,
     });
     let fillNote = "";
-    if (isTauri() && !cmsConfig.oneClickLogin) {
-      void fillCmsLoginFormWhenReady({
+    if (isTauri()) {
+      await fillCmsLoginFormWhenReady({
         account: cmsConfig.fundAccount,
         password: cmsConfig.loginPassword,
         phone: cmsConfig.loginPhone,
-      }).then(() => appendCmsLog("桌面端登录窗口已尝试自动填充账号/手机号/密码"));
-      fillNote = "；桌面端正在自动填充账号/手机号";
+      });
+      fillNote = "；桌面端已自动填充账号/手机号";
     }
     let captchaNote = "";
     try {
@@ -598,14 +603,13 @@ async function handleOpenCmsLogin() {
     let smsNote = "";
     if (cmsConfig.oneClickLogin || cmsConfig.autoDailyLogin) {
       try {
-        const smsRes = await fillCmsLoginFormWhenReady({
+        const smsRes = await clickCmsGetSmsWhenReady({
           account: cmsConfig.fundAccount,
           password: cmsConfig.loginPassword,
           phone: cmsConfig.loginPhone,
-          clickGetSms: true,
         });
         smsNote = smsRes.clickedSms
-          ? "；一键登录已触发发送手机短信验证码，等待自动登录"
+          ? "；一键登录已点击“获取验证码”，等待自动登录"
           : "；一键登录未检测到“获取验证码”按钮，请检查登录页";
       } catch (e) {
         appendCmsLog(`一键登录触发发送短信失败：${e instanceof Error ? e.message : String(e)}`);
