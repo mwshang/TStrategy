@@ -141,11 +141,42 @@ fn bring_login_window_to_front(window: tauri::WebviewWindow) {
     });
 }
 
+fn reload_login_page(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let url = Url::parse(CMS_LOGIN_URL).map_err(|e| format!("解析登录地址失败：{e}"))?;
+    if window.navigate(url).is_ok() {
+        return Ok(());
+    }
+    let href = serde_json::to_string(CMS_LOGIN_URL).unwrap_or_else(|_| "\"\"".into());
+    window
+        .eval(&format!(
+            "try {{ location.replace({href}); }} catch (_) {{ location.href = {href}; }}"
+        ))
+        .map_err(|e| format!("重新加载招商登录页失败：{e}"))
+}
+
+async fn close_login_window_if_any(app: &AppHandle) {
+    if let Some(existing) = app.get_webview_window(CMS_LOGIN_WINDOW_LABEL) {
+        let _ = existing.close();
+        for _ in 0..20 {
+            if app.get_webview_window(CMS_LOGIN_WINDOW_LABEL).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window(CMS_LOGIN_WINDOW_LABEL) {
-        bring_login_window_to_front(existing);
-        return Ok(());
+    // 登录窗口若从昨天一直开着，页面通常已停在失效交易页或空白页。
+    // 再次打开时必须关掉旧窗口并重新加载登录页，否则看不到登录表单，也无法发短信。
+    if app.get_webview_window(CMS_LOGIN_WINDOW_LABEL).is_some() {
+        close_login_window_if_any(&app).await;
+        if let Some(existing) = app.get_webview_window(CMS_LOGIN_WINDOW_LABEL) {
+            reload_login_page(&existing)?;
+            bring_login_window_to_front(existing);
+            return Ok(());
+        }
     }
     let url = Url::parse(CMS_LOGIN_URL).map_err(|e| format!("解析登录地址失败：{e}"))?;
     let nav_app = app.clone();
