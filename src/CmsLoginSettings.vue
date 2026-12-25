@@ -483,6 +483,21 @@ function stopMacSmsAutoLoginPoll() {
   cmsMacSmsPollInFlight = false;
 }
 
+/** 填入短信验证码并点击登录；发送短信后登录页可能清空密码，点击前先补填账号/密码/手机号。 */
+async function autoFillSmsAndLogin(code: string) {
+  await fillCmsSmsCode(code, { autoSubmit: false });
+  try {
+    await fillCmsLoginForm({
+      account: cmsConfig.fundAccount,
+      password: cmsConfig.loginPassword,
+      phone: cmsConfig.loginPhone,
+    });
+  } catch {
+    /* 补填失败时仍尝试登录 */
+  }
+  await fillCmsSmsCode(code, { autoSubmit: true });
+}
+
 /** macOS 桌面端：轮询本机“信息”数据库，收到招商 6 位短信验证码后自动填入并点击登录。 */
 function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
   if (!isTauri()) return;
@@ -510,7 +525,7 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
       if (sms && sms.code && sms.rowid !== lastHandledMacSmsRowId) {
         lastHandledMacSmsRowId = sms.rowid;
         cmsSmsInput.value = sms.code;
-        await fillCmsSmsCode(sms.code, { autoSubmit: true });
+        await autoFillSmsAndLogin(sms.code);
         const tip = `已从 Mac 信息自动读取招商短信验证码 ${sms.code}（rowid=${sms.rowid}），已自动填入并点击登录`;
         cmsStatus.value = tip;
         appendCmsLog(tip);
@@ -528,7 +543,7 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
       if (sms && sms.code && sms.rowid !== lastHandledMacSmsRowId) {
         lastHandledMacSmsRowId = sms.rowid;
         cmsSmsInput.value = sms.code;
-        await fillCmsSmsCode(sms.code, { autoSubmit: true });
+        await autoFillSmsAndLogin(sms.code);
         const tip = `已从 Mac 信息自动读取招商短信验证码 ${sms.code}（rowid=${sms.rowid}），已自动填入并点击登录`;
         cmsStatus.value = tip;
         appendCmsLog(tip);

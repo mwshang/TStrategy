@@ -512,6 +512,11 @@ pub async fn cms_fill_login_sms(
         let click_script = r#"
         (() => {
           const isVisible = (el) => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden';
+          // 发送短信后页面可能重新渲染清空密码，密码为空时先不点登录，等待主程序补填后下一轮再点
+          const pwd = Array.from(document.querySelectorAll('input')).find(
+            (i) => isVisible(i) && (i.type === 'password' || /交易密码|密码/.test(i.placeholder || ''))
+          );
+          if (pwd && !pwd.value) return;
           const candidates = Array.from(
             document.querySelectorAll('button, input[type="submit"], input[type="button"], a, [role="button"]')
           ).filter((node) => {
