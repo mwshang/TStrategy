@@ -112,8 +112,13 @@ describe("T策略参数面板折叠", () => {
       props: { account: makeAccount(), symbol: "", quotes: {} },
     });
     expect(hidden(".lab-basics")).toBe(true);
-    expect(hidden(".lab-rules")).toBe(true);
+    expect(hidden(".lab-global-rules")).toBe(true);
+    expect(hidden(".lab-entry-rules")).toBe(true);
     expect(hidden(".lab-source-params")).toBe(true);
+    const toggles = wrapper.findAll(".lab-collapse-toggle").map((t) => t.text());
+    expect(toggles.findIndex((t) => t.includes("全局规则"))).toBeLessThan(
+      toggles.findIndex((t) => t.includes("做T触发规则")),
+    );
   });
 
   it("点击「交易基础设置」展开与收起周期、仓位、方向等基础项（浮度已移入平仓规则）", async () => {
@@ -134,6 +139,7 @@ describe("T策略参数面板折叠", () => {
     expect(wrapper.find(".lab-basics").text()).not.toContain("单股涨跌浮度");
     expect(labels.some((t) => t.includes("最多次数"))).toBe(true);
     expect(labels.some((t) => t.includes("开仓冷却K线根数"))).toBe(true);
+    expect(wrapper.find(".lab-basics").text()).not.toContain("分批开仓");
     const cooldown = wrapper
       .findAll(".lab-basics .lab-field")
       .find((field) => field.text().includes("开仓冷却K线根数"))!
@@ -172,9 +178,9 @@ describe("T策略参数面板折叠", () => {
     const rulesBtn = toggles.find((t) => t.text().includes("做T触发规则"));
     expect(rulesBtn).toBeDefined();
     await rulesBtn!.trigger("click");
-    expect(hidden(".lab-rules")).toBe(false);
+    expect(hidden(".lab-entry-rules")).toBe(false);
     await rulesBtn!.trigger("click");
-    expect(hidden(".lab-rules")).toBe(true);
+    expect(hidden(".lab-entry-rules")).toBe(true);
   });
 
   it("点击「设置数据源」按钮展开与收起，并只保留一个数据源下拉", async () => {
@@ -559,6 +565,55 @@ describe("回测结果展示", () => {
     expect(cells[5]).toBe("5分钟（主周期）");
     expect(cells[6]).toBe("T2");
     expect(cells[7]).toBe("10.2");
+  });
+
+  it("配对明细可删除错误配对，并在再次回测后保持删除", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const engineResult = runAutoT(
+      {
+        asset: "stock",
+        fees: defaults.stock,
+        quantity: "100",
+        baseQuantity: "1000",
+        cash: "50000",
+        deviation: "0.5",
+        movePercent: "2",
+        direction: "forward",
+        maxCycles: 0,
+        maxHoldBars: 0,
+      },
+      [
+        { time: "T0", price: "10" },
+        { time: "T1", price: "9.8" },
+        { time: "T2", price: "10.2" },
+        { time: "T3", price: "10" },
+        { time: "T4", price: "9.8" },
+        { time: "T5", price: "10.2" },
+      ],
+    );
+    expect(engineResult.cycles.length).toBeGreaterThan(1);
+    (wrapper.vm as unknown as { result: AutoTResult | null }).result = engineResult;
+    await nextTick();
+    const before = wrapper.findAll(".lab-trades tbody tr").length;
+    expect(wrapper.get(".lab-trades").text()).toContain("删除");
+    await wrapper.get(".lab-trades .lab-pair-delete").trigger("click");
+    await nextTick();
+    expect(confirm).toHaveBeenCalled();
+    expect(wrapper.findAll(".lab-trades tbody tr")).toHaveLength(before - 1);
+    const keptOpen = engineResult.cycles[1].openTime;
+    expect(wrapper.get(".lab-trades").text()).toContain(keptOpen);
+
+    wrapper.unmount();
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    (wrapper.vm as unknown as { result: AutoTResult | null }).result = engineResult;
+    await nextTick();
+    expect(wrapper.findAll(".lab-trades tbody tr")).toHaveLength(before - 1);
+    confirm.mockRestore();
   });
 
   it("配对明细的开仓时间和平仓时间显示年份", async () => {
@@ -999,7 +1054,7 @@ describe("组合规则适用类型与子规则命名", () => {
       .find(".lab-rule-kind")
       .findAll("option")
       .map((o) => o.attributes("value"));
-    expect(entryOptions).toEqual(["change", "volume", "deviation", "time", "streak", "deadline"]);
+    expect(entryOptions).toEqual(["change", "volume", "deviation", "time", "streak", "deadline", "batchOpen"]);
 
     // 平仓组合提供通用 + 仅平仓规则
     await toggleExit();
@@ -1042,6 +1097,39 @@ describe("组合规则适用类型与子规则命名", () => {
       .findAll("option")
       .map((o) => o.attributes("value"));
     expect(exitOptions).not.toContain("deadline");
+    expect(exitOptions).not.toContain("batchOpen");
+  });
+
+  it("做T触发规则可添加分批开仓，合批默认开启并写入存档", async () => {
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    const rulesBtn = wrapper.findAll(".lab-collapse-toggle").find((t) => t.text().includes("做T触发规则"))!;
+    await rulesBtn.trigger("click");
+    const add = wrapper.findAll(".lab-entry-rules .lab-add-row").find((btn) => btn.text().includes("添加子规则"));
+    expect(add).toBeTruthy();
+    await add!.trigger("click");
+    await flushPromises();
+    const kinds = wrapper.findAll(".lab-entry-rules .lab-rule-kind");
+    const added = kinds[kinds.length - 1];
+    expect(added.findAll("option").map((o) => o.attributes("value"))).toContain("batchOpen");
+    await added.setValue("batchOpen");
+    await flushPromises();
+    const row = wrapper.findAll(".lab-entry-rules .lab-rule-row").find((item) => item.find(".lab-rule-kind").element instanceof HTMLSelectElement && (item.find(".lab-rule-kind").element as HTMLSelectElement).value === "batchOpen")!;
+    const labels = row.findAll(".lab-rule-param").map((item) => item.text());
+    expect(labels.some((text) => text.includes("分几次"))).toBe(true);
+    expect(labels.some((text) => text.includes("再跌/涨"))).toBe(true);
+    const merge = row.findAll(".lab-rule-param").find((item) => item.text().includes("合批"))!.get("select");
+    expect((merge.element as HTMLSelectElement).value).toBe("1");
+    await merge.setValue("0");
+    await flushPromises();
+    const saved = savedSettings().ruleGroups;
+    expect(saved).toContain('"kind":"batchOpen"');
+    expect(saved).toContain('"merge":false');
+    const globalOptions = wrapper
+      .findAll(".lab-global-rules .lab-rule-kind")
+      .flatMap((select) => select.findAll("option").map((o) => o.attributes("value")));
+    expect(globalOptions).not.toContain("batchOpen");
   });
 
   it("做T交易管理区可展开并手动开仓", async () => {
@@ -1096,6 +1184,11 @@ describe("组合规则适用类型与子规则命名", () => {
     const pairs = wrapper.get(".lab-trades").text();
     expect(pairs).toContain("手动开仓");
     expect(pairs).toContain("手动平仓");
+    const confirmDelete = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await wrapper.get(".lab-trades .lab-pair-delete").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".lab-trades").exists() ? wrapper.get(".lab-trades").text() : "").not.toContain("手动平仓");
+    confirmDelete.mockRestore();
     await wrapper
       .findAll("button")
       .find((b) => b.text().includes("历史回测"))!
@@ -1107,7 +1200,7 @@ describe("组合规则适用类型与子规则命名", () => {
     ).not.toContain("手动平仓");
     await liveBtn().trigger("click");
     await flushPromises();
-    expect(wrapper.get(".lab-trades").text()).toContain("手动平仓");
+    expect(wrapper.find(".lab-trades").exists() ? wrapper.get(".lab-trades").text() : "").not.toContain("手动平仓");
   });
 
   it("平仓面板选择时间窗口子规则时默认从 14:45 起，子标题带完整悬停提示", async () => {
@@ -1120,7 +1213,7 @@ describe("组合规则适用类型与子规则命名", () => {
     await flushPromises();
     expect(savedSettings().exitRuleGroups).toContain('"windows":"14:45~-"');
 
-    const entryTitle = wrapper.find(".lab-rules .lab-rules-title");
+    const entryTitle = wrapper.find(".lab-entry-rules .lab-rules-title");
     expect(entryTitle.find(".lab-rules-sub").text()).toBe(entryTitle.attributes("title"));
     expect(entryTitle.attributes("title")).toContain("组合1");
     const exitTitle = wrapper.find(".lab-exit-rules .lab-rules-title");

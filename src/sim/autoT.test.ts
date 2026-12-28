@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import Decimal from "decimal.js";
-import { averageLine, demoPoints, formatTradeTime, positionExitPrice, positionProfitPrice, runAutoT, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
+import { averageLine, cyclePairKey, demoPoints, formatTradeTime, positionExitPrice, positionProfitPrice, removePairedCycles, runAutoT, splitBatchQuantities, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
 import { calculateRoundTrip, type FeeProfile } from "../core/calculator";
 
 const fees: FeeProfile = {
@@ -517,6 +517,34 @@ describe("盘中最高/最低价触发平仓", () => {
     expect(r.cycles[0].closeTime).toBe("T2");
   });
 
+  it("券商开仓未成交前，实盘达到盈利也不平仓、不写入配对", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8", high: "10.5", low: "9.7" },
+      { time: "T2", price: "10.3", high: "10.4", low: "9.9" },
+    ];
+    const held = runAutoT(
+      { ...forward(), forceCloseAtEnd: false, holdLiveExit: true, liveFilledOpens: [] },
+      bars,
+    );
+    expect(held.cycles).toHaveLength(0);
+    expect(held.openPosition).not.toBeNull();
+    expect(held.diagnostics.some((row) => row.detail.includes("等待券商开仓成交，暂不平仓"))).toBe(true);
+
+    const open = held.openPosition!;
+    const filled = runAutoT(
+      {
+        ...forward(),
+        forceCloseAtEnd: false,
+        holdLiveExit: true,
+        liveFilledOpens: [`${open.openTime}|${open.openPrice}|${open.type}`],
+      },
+      bars,
+    );
+    expect(filled.cycles).toHaveLength(1);
+    expect(filled.cycles[0].closeReason).toContain("达到涨跌幅度");
+  });
+
   it("实时模式不依赖更小周期，开仓当根可以按已走出的价格止盈", () => {
     const bars: PricePoint[] = [
       { time: "T0", price: "10" },
@@ -594,6 +622,44 @@ describe("盘中最高/最低价触发平仓", () => {
       closeTime: "2026/11/18 09:38",
       openPathPeriod: "1",
     });
+  });
+
+  it("实盘未走完的K线按当前成交时间判断开仓窗口，09:34不能因K线标成09:45而提前开仓", () => {
+    const bars: PricePoint[] = [
+      { time: "2026/12/28 09:30", price: "10.00", open: "10.00", high: "10.00", low: "10.00" },
+      { time: "2026/12/28 09:45", price: "10.20", open: "10.00", high: "10.25", low: "10.00" },
+    ];
+    const groups = [
+      {
+        logic: "and" as const,
+        rules: [
+          { kind: "change" as const, threshold: "1.7" },
+          { kind: "time" as const, windows: "09:38~09:45;13:04~13:20" },
+        ],
+      },
+    ];
+    const liveCfg = (liveExecutionTime: string) =>
+      cfg({
+        direction: "reverse",
+        movePercent: "50",
+        maxCycles: 1,
+        forceCloseAtEnd: false,
+        liveExecutionTime,
+        rules: { change: false, changeThreshold: "0", volume: false, volumeMultiple: "0", deviation: false, groups },
+      });
+    const early = runAutoT(liveCfg("2026/12/28 09:34"), bars);
+    expect(early.trades).toHaveLength(0);
+    expect(early.diagnostics[1].action).toBe("");
+    expect(early.diagnostics[1].detail).toContain("时间09:38–09:45,13:04–13:20✗");
+
+    const inside = runAutoT(liveCfg("2026/12/28 09:40"), bars);
+    expect(inside.trades).toHaveLength(1);
+    expect(inside.trades[0].time).toBe("2026/12/28 09:40");
+    expect(inside.diagnostics[1].detail).toContain("时间09:38–09:45,13:04–13:20✓");
+
+    const after = runAutoT(liveCfg("2026/12/28 09:46"), bars);
+    expect(after.trades).toHaveLength(0);
+    expect(after.diagnostics[1].detail).toContain("时间09:38–09:45,13:04–13:20✗");
   });
 
   it("实盘模式使用当前成交时间作为开仓和平仓时间，不记录小周期确认周期", () => {
@@ -1400,6 +1466,80 @@ describe("规则组合、逆向止损与尾盘禁开", () => {
     );
     expect(r.trades).toHaveLength(0);
     expect(r.diagnostics[1].detail).toContain("规则组无可用规则");
+  });
+
+  it("开仓全局规则未满足时，组合规则命中也不开仓", () => {
+    const bars: PricePoint[] = [
+      { time: "2026/12/28 09:30", price: "10", volume: "100" },
+      { time: "2026/12/28 09:34", price: "9.8", volume: "100" },
+      { time: "2026/12/28 09:40", price: "9.6", volume: "100" },
+      { time: "2026/12/28 09:45", price: "9.6", volume: "100" },
+    ];
+    const groups = [{ logic: "and" as const, rules: [{ kind: "change" as const, threshold: "1.5" }] }];
+    const blocked = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "50",
+        maxCycles: 1,
+        rules: { change: false, changeThreshold: "0", volume: false, volumeMultiple: "0", deviation: false, groups },
+        globalEntry: {
+          logic: "and",
+          type: "entry",
+          name: "全局开仓",
+          rules: [{ kind: "time", windows: "09:38~09:45" }],
+        },
+      }),
+      bars,
+    );
+    expect(blocked.trades.filter((trade) => trade.side === "buy")).toHaveLength(1);
+    expect(blocked.trades[0].time).toBe("2026/12/28 09:40");
+    expect(blocked.diagnostics[1].action).toBe("");
+
+    const opened = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "50",
+        maxCycles: 1,
+        rules: { change: false, changeThreshold: "0", volume: false, volumeMultiple: "0", deviation: false, groups },
+      }),
+      bars,
+    );
+    expect(opened.trades[0].time).toBe("2026/12/28 09:34");
+  });
+
+  it("平仓全局规则命中即平仓，不依赖平仓组合", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10" },
+      { time: "T1", price: "9.8", high: "9.85", low: "9.75" },
+      { time: "T2", price: "9.7", high: "9.72", low: "9.68" },
+      { time: "T3", price: "9.6", high: "9.65", low: "9.55" },
+    ];
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "50",
+        maxCycles: 1,
+        exitComposite: true,
+        rules: {
+          change: false,
+          changeThreshold: "0",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: false,
+          groups: [{ logic: "and", rules: [{ kind: "change", threshold: "1.5" }] }],
+        },
+        globalExit: {
+          logic: "or",
+          type: "exit",
+          name: "全局平仓",
+          rules: [{ kind: "stop", threshold: "1", cooldownBars: 0 }],
+        },
+      }),
+      bars,
+    );
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].closeReason).toContain("全局平仓");
+    expect(r.cycles[0].closeReason).toContain("逆向止损");
   });
 
   it("独立规则各自带参数，开仓时间可作为组内规则参与判断", () => {
@@ -2573,5 +2713,146 @@ describe("开仓侧截止时间平仓规则", () => {
     const r = runAutoT(deadlineCfg("14:45", "尾盘强平"), bars);
     expect(r.cycles[0].closeReason).toBe("到达截止时间平仓（尾盘强平）");
     expect(() => runAutoT(deadlineCfg("收盘"), bars)).toThrow("截止时间须为 HH:MM 格式");
+  });
+});
+
+describe("分批开仓", () => {
+  it("总数量按整手均分，余数放在最后一批", () => {
+    expect(splitBatchQuantities("10000", 2)).toEqual(["5000", "5000"]);
+    expect(splitBatchQuantities("1000", 3)).toEqual(["300", "300", "400"]);
+  });
+
+  it("关闭时仍一次开满，开启后先开第一批", () => {
+    const price = points(["10", "10", "9.8", "9.85", "9.86"]);
+    const full = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "50", quantity: "200", forceCloseAtEnd: false }), price);
+    expect(full.trades[0].quantity).toBe("200");
+    const batched = runAutoT(cfg({
+      direction: "forward",
+      deviation: "0.5",
+      movePercent: "50",
+      quantity: "200",
+      forceCloseAtEnd: false,
+      batchOpen: { count: 2, stepPercent: "1" },
+    }), price);
+    expect(batched.trades.filter((trade) => trade.side === "buy").map((trade) => trade.quantity)).toEqual(["100"]);
+    expect(batched.openPosition?.quantity).toBe("100");
+    expect(batched.openPosition?.openPrice).toBe("9.80");
+  });
+
+  it("正T再跌达到幅度后加仓，平仓按已成交数量和加权均价结算", () => {
+    const price = points(["10", "10", "9.8", "9.70", "10.2", "10.3"]);
+    const r = runAutoT(cfg({
+      direction: "forward",
+      deviation: "0.5",
+      movePercent: "2",
+      quantity: "200",
+      batchOpen: { count: 2, stepPercent: "1" },
+    }), price);
+    const buys = r.trades.filter((trade) => trade.side === "buy");
+    expect(buys.map((trade) => trade.quantity)).toEqual(["100", "100"]);
+    expect(buys[1].price).toBe("9.70");
+    expect(buys[1].reason).toContain("第2批");
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].quantity).toBe("200");
+    expect(r.cycles[0].openPrice).toBe("9.80");
+    expect(r.cycles[0].avgOpenPrice).toBe("9.75");
+    expect(r.trades.find((trade) => trade.side === "sell")?.quantity).toBe("200");
+  });
+
+  it("反T再涨达到幅度后加仓", () => {
+    const price = points(["10", "10.1", "10.2", "10.31", "9.9", "9.85"]);
+    const r = runAutoT(cfg({
+      direction: "reverse",
+      deviation: "0.5",
+      movePercent: "2",
+      quantity: "200",
+      batchOpen: { count: 2, stepPercent: "1" },
+    }), price);
+    const sells = r.trades.filter((trade) => trade.side === "sell");
+    expect(sells.map((trade) => trade.quantity)).toEqual(["100", "100"]);
+    expect(Number(sells[1].price)).toBeGreaterThan(Number(sells[0].price));
+    expect(r.cycles[0]?.quantity).toBe("200");
+  });
+
+  it("第二批尚未走出加仓幅度时，平仓只处理第一批", () => {
+    const price = points(["10", "10", "9.8", "10.1", "10.2"]);
+    const r = runAutoT(cfg({
+      direction: "forward",
+      deviation: "0.5",
+      movePercent: "2",
+      quantity: "200",
+      batchOpen: { count: 2, stepPercent: "1" },
+    }), price);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].quantity).toBe("100");
+    expect(r.trades.filter((trade) => trade.side === "buy")).toHaveLength(1);
+  });
+
+  it("次数或幅度不合法时拒绝回测", () => {
+    expect(() => runAutoT(cfg({ quantity: "200", batchOpen: { count: 1, stepPercent: "1" } }), points(["10", "9.8"]))).toThrow(/2 至 10/);
+    expect(() => runAutoT(cfg({ quantity: "100", batchOpen: { count: 2, stepPercent: "1" } }), points(["10", "9.8"]))).toThrow(/至少 100/);
+  });
+
+  it("开仓规则里的分批开仓默认合批，第二批并入后按新成本结算", () => {
+    const price = points(["10", "10", "9.8", "9.70", "10.2", "10.3"]);
+    const r = runAutoT(cfg({
+      direction: "forward",
+      movePercent: "2",
+      quantity: "200",
+      rules: {
+        change: false,
+        changeThreshold: "0",
+        volume: false,
+        volumeMultiple: "0",
+        deviation: false,
+        groups: [{
+          logic: "and",
+          rules: [
+            { kind: "deviation", threshold: "0.5" },
+            { kind: "batchOpen", bars: 2, threshold: "1" },
+          ],
+        }],
+      },
+    }), price);
+    expect(r.cycles).toHaveLength(1);
+    expect(r.cycles[0].quantity).toBe("200");
+    expect(r.cycles[0].avgOpenPrice).toBe("9.75");
+  });
+
+  it("关闭合批后各批独立持仓，并按各自开仓价止盈", () => {
+    const price = points(["10", "10", "9.8", "9.70", "9.90", "10.20"]);
+    const r = runAutoT(cfg({
+      direction: "forward",
+      movePercent: "2",
+      quantity: "200",
+      forceCloseAtEnd: false,
+      batchOpen: { count: 2, stepPercent: "1", merge: false },
+    }), price);
+    expect(r.trades.filter((trade) => trade.side === "buy").map((trade) => trade.quantity)).toEqual(["100", "100"]);
+    expect(r.cycles).toHaveLength(2);
+    expect(r.cycles.map((cycle) => cycle.quantity)).toEqual(["100", "100"]);
+    expect(r.cycles.map((cycle) => cycle.openPrice)).toEqual(["9.70", "9.80"]);
+    expect(r.cycles[0].closePrice).toBe("9.90");
+    expect(r.cycles[1].closePrice).toBe("10.20");
+    expect(r.openPosition).toBeNull();
+  });
+});
+
+describe("删除配对明细", () => {
+  it("去掉指定配对后重算净收益和次数", () => {
+    const r = runAutoT(cfg({
+      direction: "forward",
+      deviation: "0.5",
+      movePercent: "2",
+      quantity: "100",
+    }), points(["10", "9.8", "10.2", "10", "9.8", "10.2"]));
+    expect(r.cycles.length).toBeGreaterThan(1);
+    const removed = r.cycles[0];
+    const next = removePairedCycles(r, [cyclePairKey(removed)]);
+    expect(next.cycles).toHaveLength(r.cycles.length - 1);
+    expect(next.cycles.some((cycle) => cyclePairKey(cycle) === cyclePairKey(removed))).toBe(false);
+    expect(next.summary.cycles).toBe(next.cycles.length);
+    expect(next.summary.totalNet).toBe(next.cycles.reduce((sum, cycle) => sum.plus(cycle.net), new Decimal(0)).toFixed(2));
+    expect(next.trades.every((trade) => trade.cycle !== removed.index)).toBe(true);
   });
 });

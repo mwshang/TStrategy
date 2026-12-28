@@ -23,6 +23,9 @@ import {
   autoTradeDefaults,
   encodeRuleGroups,
   parseRuleGroups,
+  parseGlobalRules,
+  encodeGlobalRules,
+  GLOBAL_RULE_KINDS,
   encodeExitGroups,
   parseExitGroups,
   ruleKindScope,
@@ -30,6 +33,11 @@ import {
   type RuleGroupConfig,
   type RuleDefConfig,
   type RuleKindConfig,
+  type GlobalRuleKindConfig,
+  type GlobalRuleDef,
+  type GlobalSubRuleDef,
+  type GlobalSubRuleKindConfig,
+  isOpenCancelRule,
   type RuleScopeConfig,
   type ExitGroupConfig,
   type ExitRuleKindConfig,
@@ -49,9 +57,12 @@ import {
   barDayKey,
   formatTradeTime,
   stampResultTimes,
+  cyclePairKey,
+  removePairedCycles,
   positionExitPrice,
   positionProfitPrice,
   closeOpenLegAtPrice,
+  dropLastOpenBatch,
   parseTimeWindows,
   encodeTimeWindows,
   timeWindowLabel,
@@ -100,12 +111,15 @@ import {
 } from "./sim/cmsBroker";
 import {
   closeManualTrade,
+  deletedPairScope,
+  loadDeletedPairKeys,
   loadManualTrades,
   manualDaysHeld,
   manualFloating,
   manualNowText,
   manualTradeMatchesMode,
   manualTradeToCycle,
+  saveDeletedPairKeys,
   saveManualTrades,
   type ManualTrade,
 } from "./sim/autoTradeManual";
@@ -127,6 +141,7 @@ const settings = reactive<AutoTradeSettings>(loadAutoTradeSettings());
 /** Unified composite rules; persisted split by 开仓 / 平仓 / 两者都适用. */
 /** Unified composite rules; persisted split by 开仓 / 平仓 / 两者都适用. */
 const ruleGroups = ref<RuleGroupConfig[]>([]);
+const globalRuleRows = ref<GlobalRuleDef[]>([]);
 /** Views: type=both appears in both panels and shares the same object. */
 const groupRows = computed(() => ruleGroups.value.filter((g) => groupType(g) !== "exit"));
 const exitGroupRows = computed(() => ruleGroups.value.filter((g) => groupType(g) !== "entry"));
@@ -160,6 +175,7 @@ const gridEl = ref<HTMLElement | null>(null);
 const leftWidth = ref(loadLeftWidth());
 const showBasics = ref(false);
 const showRules = ref(false);
+const showGlobalRules = ref(false);
 const showExitRules = ref(false);
 const showDemoParams = ref(false);
 const showEmailSettings = ref(false);
@@ -753,6 +769,7 @@ interface BrokerOrderTrack {
   stage: BrokerOrderStage;
   filledPrice?: string;
   statusText?: string;
+  submittedAt?: number;
 }
 
 function loadCmsLiveOpenedPositions(): Set<string> {
@@ -787,6 +804,8 @@ const cmsLiveOpenedPositionKeys = ref<Set<string>>(loadCmsLiveOpenedPositions())
 const cmsLiveOrderTracks = ref<Record<string, BrokerOrderTrack>>(loadCmsLiveOrderTracks());
 let cmsEntrustPollTimer: ReturnType<typeof setInterval> | null = null;
 let cmsEntrustPollInFlight = false;
+let cmsOpenCancelTimer: ReturnType<typeof setInterval> | null = null;
+let cmsOpenCancelInFlight = false;
 
 function saveCmsLiveOpenedPositions() {
   try {
@@ -814,8 +833,29 @@ function cmsPositionOpenKey(
   openTime: string,
   openPrice: string,
   type: "forward" | "reverse",
+  batch?: number,
 ): string {
-  return `${securityId}|${klinePeriod}|${openTime}|${openPrice}|${type}`;
+  const base = `${securityId}|${klinePeriod}|${openTime}|${openPrice}|${type}`;
+  return batch && batch > 1 ? `${base}|${batch}` : base;
+}
+
+function strategyBatchKeys(row: {
+  openTime: string;
+  openPrice: string;
+  type: "forward" | "reverse";
+  fills?: { price: string }[];
+}): string[] {
+  const fills = row.fills?.length ? row.fills : [{ price: row.openPrice }];
+  return fills.map((fill, index) =>
+    cmsPositionOpenKey(
+      settings.securityId,
+      period.value,
+      row.openTime,
+      index === 0 ? row.openPrice : fill.price,
+      row.type,
+      index + 1,
+    ),
+  );
 }
 
 function markPositionOpenedByBroker(openKey: string, entrustNo = "") {
@@ -831,10 +871,14 @@ function markPositionOpenedByBroker(openKey: string, entrustNo = "") {
     entrustNo,
     stage: entrustNo ? "pending" : "filled",
     statusText: entrustNo ? "委托已报，待成交" : "已提交",
+    submittedAt: Date.now(),
   };
   cmsLiveOrderTracks.value = nextTracks;
   saveCmsLiveOrderTracks();
-  if (entrustNo) startCmsEntrustPollTimer();
+  if (entrustNo) {
+    startCmsEntrustPollTimer();
+    startCmsOpenCancelTimer();
+  }
 }
 
 function unmarkPositionOpenedByBroker(openKey: string) {
@@ -850,7 +894,9 @@ function getBrokerOrderTrack(row: {
   openTime: string;
   openPrice: string;
   type: "forward" | "reverse";
+  fills?: { price: string }[];
 }): BrokerOrderTrack | null {
+  if (row.fills?.length) return strategyOrderTrack(row);
   const openKey = cmsPositionOpenKey(
     settings.securityId,
     period.value,
@@ -861,14 +907,25 @@ function getBrokerOrderTrack(row: {
   return cmsLiveOrderTracks.value[openKey] ?? null;
 }
 
+function strategyOrderTrack(row: {
+  openTime: string;
+  openPrice: string;
+  type: "forward" | "reverse";
+  fills?: { price: string }[];
+}): BrokerOrderTrack | null {
+  const tracks = strategyBatchKeys(row)
+    .map((key) => cmsLiveOrderTracks.value[key])
+    .filter((track): track is BrokerOrderTrack => !!track);
+  return tracks.find((track) => track.stage === "pending") ?? tracks[0] ?? null;
+}
+
 function isBrokerOpenedRow(row: {
   openTime: string;
   openPrice: string;
   type: "forward" | "reverse";
+  fills?: { price: string }[];
 }): boolean {
-  return cmsLiveOpenedPositionKeys.value.has(
-    cmsPositionOpenKey(settings.securityId, period.value, row.openTime, row.openPrice, row.type),
-  );
+  return strategyBatchKeys(row).some((key) => cmsLiveOpenedPositionKeys.value.has(key));
 }
 
 function isBrokerPendingRow(row: {
@@ -893,18 +950,7 @@ async function cancelPendingBrokerRow(row: OpenPositionRow) {
     cmsStatus.value = `撤单（合同号 ${track.entrustNo}）：${res.message}`;
     appendCmsLog(cmsStatus.value);
     if (res.ok) {
-      const nextTracks = { ...cmsLiveOrderTracks.value };
-      nextTracks[track.openKey] = {
-        ...track,
-        stage: "cancelled",
-        statusText: "已撤单",
-      };
-      cmsLiveOrderTracks.value = nextTracks;
-      saveCmsLiveOrderTracks();
-      unmarkPositionOpenedByBroker(track.openKey);
-      if (row.manual && row.manualId) {
-        manualTrades.value = manualTrades.value.filter((item) => item.id !== row.manualId);
-      }
+      applyCancelledOpenTrack(track, "已撤单");
       status.value = `已撤单（合同号 ${track.entrustNo}）`;
     } else {
       error.value = res.message || "撤单失败";
@@ -921,10 +967,14 @@ function isBrokerFilledRow(row: {
   openTime: string;
   openPrice: string;
   type: "forward" | "reverse";
+  fills?: { price: string }[];
 }): boolean {
   if (!isBrokerOpenedRow(row)) return false;
-  const track = getBrokerOrderTrack(row);
-  return !track || track.stage === "filled";
+  return strategyBatchKeys(row).every((key) => {
+    if (!cmsLiveOpenedPositionKeys.value.has(key)) return false;
+    const track = cmsLiveOrderTracks.value[key];
+    return !track || track.stage === "filled";
+  });
 }
 
 function brokerChannelBadge(row: {
@@ -974,6 +1024,160 @@ function stopCmsEntrustPollTimer() {
   }
 }
 
+function stopCmsOpenCancelTimer() {
+  if (cmsOpenCancelTimer) {
+    clearInterval(cmsOpenCancelTimer);
+    cmsOpenCancelTimer = null;
+  }
+}
+
+function openCancelRule(): Extract<GlobalSubRuleDef, { kind: "openCancel" }> | undefined {
+  const fromRows = globalRuleRows.value
+    .find((rule) => rule.kind === "entry")
+    ?.rules?.find(isOpenCancelRule);
+  if (fromRows) return fromRows;
+  return parseGlobalRules(settings.globalRules)
+    .find((rule) => rule.kind === "entry")
+    ?.rules?.find(isOpenCancelRule);
+}
+
+function openCancelTimeoutMs(): number {
+  const seconds = Number(openCancelRule()?.seconds ?? settings.openCancelSeconds);
+  if (!Number.isFinite(seconds) || seconds <= 0) return 30_000;
+  return Math.round(seconds) * 1000;
+}
+
+function discardUnfilledStrategyOpen(track: BrokerOrderTrack) {
+  const current = liveResult.value;
+  const positions = current?.openPositions?.length
+    ? current.openPositions
+    : current?.openPosition
+      ? [current.openPosition]
+      : [];
+  if (!current || !positions.length || !config.value || mode.value !== "live") return;
+  const pos = positions.find((item) => strategyBatchKeys(item).includes(track.openKey));
+  if (!pos) return;
+  const keys = strategyBatchKeys(pos);
+  const batchIndex = keys.indexOf(track.openKey);
+  if (batchIndex < 0) return;
+  if (batchIndex > 0) {
+    const dropped = dropLastOpenBatch(current, config.value, pos.fills?.[batchIndex]?.price ?? "", batchIndex + 1);
+    if (!dropped) return;
+    liveResult.value = dropped;
+    liveLastCommitted = true;
+    persistLiveSession();
+    return;
+  }
+  const next = closeOpenLegAtPrice(
+    current,
+    config.value,
+    pos.openPrice,
+    manualNowText(),
+    "开仓超时撤单",
+    pos.cycle,
+  );
+  if (!next) return;
+  liveResult.value = next;
+  liveLastCommitted = true;
+  persistLiveSession();
+}
+
+function applyCancelledOpenTrack(track: BrokerOrderTrack, statusText: string) {
+  const nextTracks = { ...cmsLiveOrderTracks.value };
+  nextTracks[track.openKey] = {
+    ...track,
+    stage: "cancelled",
+    statusText,
+  };
+  cmsLiveOrderTracks.value = nextTracks;
+  saveCmsLiveOrderTracks();
+  unmarkPositionOpenedByBroker(track.openKey);
+  manualTrades.value = manualTrades.value.filter((trade) => {
+    if (trade.closeTime) return true;
+    const key = cmsPositionOpenKey(
+      trade.securityId,
+      period.value,
+      trade.openTime,
+      trade.openPrice,
+      trade.direction,
+    );
+    return key !== track.openKey;
+  });
+  discardUnfilledStrategyOpen(track);
+}
+
+/** 开仓委托超过指定秒数仍未全部成交时，自动向券商撤单。 */
+async function autoCancelTimedOutOpenOrders() {
+  if (!openCancelRule()) return;
+  if (!cmsConfig.enabled || !cmsConnected.value || cmsOpenCancelInFlight || cmsBusy.value || cmsEntrustPollInFlight)
+    return;
+  const timeoutMs = openCancelTimeoutMs();
+  const now = Date.now();
+  let stamped = false;
+  const stampedTracks = { ...cmsLiveOrderTracks.value };
+  for (const track of Object.values(stampedTracks)) {
+    if (track.stage === "pending" && track.entrustNo && !track.submittedAt) {
+      stampedTracks[track.openKey] = { ...track, submittedAt: now };
+      stamped = true;
+    }
+  }
+  if (stamped) {
+    cmsLiveOrderTracks.value = stampedTracks;
+    saveCmsLiveOrderTracks();
+  }
+  const due = Object.values(cmsLiveOrderTracks.value).filter((track) => {
+    if (track.stage !== "pending" || !track.entrustNo) return false;
+    const submittedAt = track.submittedAt ?? now;
+    return now - submittedAt >= timeoutMs;
+  });
+  if (!due.length) {
+    const stillPending = Object.values(cmsLiveOrderTracks.value).some(
+      (t) => t.stage === "pending" && t.entrustNo,
+    );
+    if (!stillPending) stopCmsOpenCancelTimer();
+    return;
+  }
+  cmsOpenCancelInFlight = true;
+  try {
+    await syncPendingCmsEntrusts();
+    for (const track of due) {
+      const latest = cmsLiveOrderTracks.value[track.openKey];
+      if (!latest || latest.stage !== "pending" || !latest.entrustNo) continue;
+      const submittedAt = latest.submittedAt ?? now;
+      if (Date.now() - submittedAt < timeoutMs) continue;
+      const scdm: "1" | "2" = settings.securityId.toLowerCase().startsWith("sz") ? "2" : "1";
+      cmsBusy.value = true;
+      try {
+        const res = await cmsCancelOrder({ ...cmsConfig }, { scdm, hth: latest.entrustNo });
+        applyCmsUpdatedCookie(res.updatedCookie, res.refreshedCookieKeys);
+        const waited = Math.round((Date.now() - submittedAt) / 1000);
+        if (res.ok) {
+          applyCancelledOpenTrack(latest, "超时未成交已撤单");
+          const tip = `开仓委托超过 ${Math.round(openCancelTimeoutMs() / 1000)} 秒未成交，已自动撤单（合同号 ${latest.entrustNo}，已等待 ${waited} 秒）`;
+          cmsStatus.value = tip;
+          status.value = tip;
+          appendCmsLog(tip);
+        } else {
+          appendCmsLog(`开仓委托超时撤单失败（合同号 ${latest.entrustNo}）：${res.message || "撤单失败"}`);
+        }
+      } catch (e) {
+        appendCmsLog(
+          `开仓委托超时撤单失败（合同号 ${latest.entrustNo}）：${e instanceof Error ? e.message : String(e)}`,
+        );
+      } finally {
+        cmsBusy.value = false;
+      }
+    }
+  } finally {
+    cmsOpenCancelInFlight = false;
+  }
+}
+
+function startCmsOpenCancelTimer() {
+  if (cmsOpenCancelTimer) return;
+  cmsOpenCancelTimer = setInterval(() => void autoCancelTimedOutOpenOrders(), 1000);
+}
+
 /** 轮询券商今日委托与今日成交，将「委托中(pending)」的实盘单同步更新为「券商已成(filled)」或「已撤单(cancelled)」。 */
 async function syncPendingCmsEntrusts() {
   if (!cmsConfig.enabled || !cmsConnected.value || cmsEntrustPollInFlight) return;
@@ -982,6 +1186,7 @@ async function syncPendingCmsEntrusts() {
   );
   if (!pending.length) {
     stopCmsEntrustPollTimer();
+    stopCmsOpenCancelTimer();
     return;
   }
   cmsEntrustPollInFlight = true;
@@ -1030,19 +1235,8 @@ async function syncPendingCmsEntrusts() {
           stage: "cancelled",
           statusText: stText,
         };
-        unmarkPositionOpenedByBroker(track.openKey);
+        applyCancelledOpenTrack(track, stText);
         const beforeCount = manualTrades.value.length;
-        manualTrades.value = manualTrades.value.filter((trade) => {
-          if (trade.closeTime) return true;
-          const k = cmsPositionOpenKey(
-            trade.securityId,
-            period.value,
-            trade.openTime,
-            trade.openPrice,
-            trade.direction,
-          );
-          return k !== track.openKey;
-        });
         changed = true;
         appendCmsLog(
           `券商委托已撤单/未成（合同号 ${track.entrustNo}，状态：${stText}），${manualTrades.value.length < beforeCount ? "已从持仓中移除" : "已取消实盘持仓标记"}`,
@@ -1059,7 +1253,10 @@ async function syncPendingCmsEntrusts() {
     const stillPending = Object.values(cmsLiveOrderTracks.value).some(
       (t) => t.stage === "pending" && t.entrustNo,
     );
-    if (!stillPending) stopCmsEntrustPollTimer();
+    if (!stillPending) {
+      stopCmsEntrustPollTimer();
+      stopCmsOpenCancelTimer();
+    }
   } finally {
     cmsEntrustPollInFlight = false;
   }
@@ -1076,6 +1273,7 @@ watch(
     if (ok && Object.values(cmsLiveOrderTracks.value).some((t) => t.stage === "pending")) {
       void syncPendingCmsEntrusts();
       startCmsEntrustPollTimer();
+      startCmsOpenCancelTimer();
     }
   },
   { immediate: true },
@@ -1139,13 +1337,18 @@ async function handleManualCmsOrder(side: "buy" | "sell") {
   );
 }
 
-async function triggerCmsAutoOpen(pos: NonNullable<AutoTResult["openPosition"]>) {
+async function triggerCmsAutoOpen(
+  pos: NonNullable<AutoTResult["openPosition"]>,
+  batch?: { price: string; quantity: string; index: number },
+) {
+  const batchIndex = batch?.index ?? 1;
   const openKey = cmsPositionOpenKey(
     settings.securityId,
     period.value,
     pos.openTime,
-    pos.openPrice,
+    batchIndex === 1 ? pos.openPrice : (batch?.price ?? pos.openPrice),
     pos.type,
+    batchIndex,
   );
   const key = `cms-open|${openKey}`;
   if (restoringLive) {
@@ -1154,7 +1357,9 @@ async function triggerCmsAutoOpen(pos: NonNullable<AutoTResult["openPosition"]>)
   }
   if (mode.value !== "live" || !running.value || !cmsConfig.enabled || !cmsConfig.autoTrade) return;
   const side: "buy" | "sell" = pos.type === "forward" ? "buy" : "sell";
-  const res = await executeCmsOrder(side, pos.openPrice, pos.quantity, "券商实盘自动开仓", key);
+  const price = batchIndex === 1 ? pos.openPrice : (batch?.price ?? pos.openPrice);
+  const quantity = batch?.quantity ?? pos.quantity;
+  const res = await executeCmsOrder(side, price, quantity, batchIndex > 1 ? `券商实盘自动开仓第${batchIndex}批` : "券商实盘自动开仓", key);
   if (res.ok) {
     markPositionOpenedByBroker(openKey, res.entrustNo);
   }
@@ -1187,7 +1392,7 @@ async function triggerCmsAutoClose(cycle: AutoTResult["cycles"][number]) {
   const side: "buy" | "sell" = cycle.type === "forward" ? "sell" : "buy";
   const res = await executeCmsOrder(side, cycle.closePrice, cycle.quantity, "券商实盘自动平仓", key);
   if (res.ok) {
-    unmarkPositionOpenedByBroker(openKey);
+    for (const key of strategyBatchKeys(cycle)) unmarkPositionOpenedByBroker(key);
   }
 }
 
@@ -1326,6 +1531,8 @@ const config = computed<AutoTConfig | null>(() => {
     lastSessionOpen: dataWindow.value?.lastSessionComplete === false,
     entryWindows: settings.entryWindows,
     exitWindows: settings.exitWindows,
+    globalEntry: globalComposite("entry"),
+    globalExit: globalComposite("exit"),
     exitGroups: [],
     exitComposite: true,
     stagnation: {
@@ -1356,17 +1563,23 @@ const tone = (value: string | null | undefined) =>
 
 const ruleShortLabels: Record<RuleKindConfig, string> = {
   change: "涨跌", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
-  streak: "连续涨跌", deadline: "截止时间平仓",
+  streak: "连续涨跌", deadline: "截止时间平仓", batchOpen: "分批开仓",
   move: "达到涨跌幅度", profit: "盈利", stop: "达到逆向止损", exitTime: "到达平仓时间",
   stagnation: "盈利回落平仓", hold: "时间止损（根）", holdDays: "时间平仓（天）",
 };
-const ruleOptionLabels: Record<RuleKindConfig, string> = {
+const ruleOptionLabels: Record<GlobalSubRuleKindConfig, string> = {
   change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
   time: "时间窗口", streak: "连续涨跌（连X根 + 幅度）", deadline: "截止时间平仓（开仓用）",
+  batchOpen: "分批开仓",
   move: "达到涨跌幅度（单股浮度）", profit: "盈利（开仓价起算）", stop: "逆向止损", exitTime: "到达平仓时间",
   stagnation: "盈利回落平仓", hold: "时间止损（根）", holdDays: "时间平仓（天，可过夜）",
+  openCancel: "开仓委托超时未成交自动撤单",
 };
-const ENTRY_KIND_OPTIONS: RuleKindConfig[] = ["change", "volume", "deviation", "time", "streak", "deadline"];
+const globalRuleLabels: Record<GlobalRuleKindConfig, string> = {
+  entry: "全局开仓规则",
+  exit: "平仓全局规则",
+};
+const ENTRY_KIND_OPTIONS: RuleKindConfig[] = ["change", "volume", "deviation", "time", "streak", "deadline", "batchOpen"];
 const EXIT_KIND_OPTIONS: RuleKindConfig[] = ["move", "profit", "stop", "exitTime", "stagnation", "hold", "holdDays"];
 
 function groupType(group: RuleGroupConfig): RuleScopeConfig {
@@ -1375,7 +1588,7 @@ function groupType(group: RuleGroupConfig): RuleScopeConfig {
 /** 子规则固有适用类型：仅平仓规则固定 exit，其余通用规则为 both。 */
 function kindAllowedForGroup(kind: RuleKindConfig, type: RuleScopeConfig): boolean {
   // 截止时间平仓专用于开仓侧，只出现在开仓组合中。
-  if (kind === "deadline") return type === "entry";
+  if (kind === "deadline" || kind === "batchOpen") return type === "entry";
   const scope = ruleKindScope(kind);
   if (type === "both") return scope === "both";
   return scope === "both" || scope === type;
@@ -1383,8 +1596,11 @@ function kindAllowedForGroup(kind: RuleKindConfig, type: RuleScopeConfig): boole
 /** 组合规则可选子规则：开仓只显示通用规则；平仓显示通用 + 仅平仓；两者都适用只显示通用规则。 */
 function kindsForGroup(group: RuleGroupConfig): RuleKindConfig[] {
   const type = groupType(group);
+  const batchTaken = ruleGroups.value.some(
+    (item) => item !== group && item.rules.some((rule) => rule.kind === "batchOpen"),
+  );
   return [...ENTRY_KIND_OPTIONS, ...EXIT_KIND_OPTIONS].filter((kind) =>
-    kindAllowedForGroup(kind, type),
+    kindAllowedForGroup(kind, type) && (kind !== "batchOpen" || !batchTaken || group.rules.some((rule) => rule.kind === "batchOpen")),
   );
 }
 /** 子规则不再单独设置类型：清理不适用于当前组合类型的子规则并去掉遗留 type。 */
@@ -1395,10 +1611,12 @@ function sanitizeGroupRules(group: RuleGroupConfig) {
   if (!kept.length) kept.push(newRule(groupType(group) === "exit" ? "move" : "change"));
   group.rules = kept;
 }
-function ruleIsTime(rule: RuleDefConfig): boolean {
+function ruleIsTime(rule: { kind: string }): boolean {
   return rule.kind === "time" || rule.kind === "exitTime";
 }
-function ruleThresholdHint(rule: RuleDefConfig): string {
+function ruleThresholdHint(rule: GlobalSubRuleDef): string {
+  if (isOpenCancelRule(rule))
+    return "从提交开仓委托开始计时。超时仍未全部成交则自动撤单。";
   if (rule.kind === "change")
     return "单根涨跌幅阈值，单位%。正T看盘中最低价相对上一收盘的跌幅，反T看最高价涨幅；触及后按触发价开仓。";
   if (rule.kind === "volume")
@@ -1414,7 +1632,8 @@ function ruleThresholdHint(rule: RuleDefConfig): string {
   return "该子规则的判断阈值。";
 }
 
-function ruleParamLabel(rule: RuleDefConfig): string {
+function ruleParamLabel(rule: GlobalSubRuleDef): string {
+  if (isOpenCancelRule(rule)) return "未成交秒数";
   if (rule.kind === "volume") return "倍数";
   if (rule.kind === "streak") return "幅度 %";
   if (rule.kind === "holdDays") return "天数";
@@ -1446,6 +1665,8 @@ function ruleShortName(rule: RuleDefConfig, context: "entry" | "exit" = "entry")
       return `时间平仓${rule.bars ?? 5}天`;
     case "deadline":
       return `截止时间${rule.deadline ?? "14:45"}`;
+    case "batchOpen":
+      return `分批开仓${rule.bars ?? 2}次${rule.merge === false ? "不合批" : "合批"}`;
     case "move":
       return `达到涨跌幅度${rule.threshold ?? ""}%`;
     case "profit":
@@ -1473,6 +1694,8 @@ function ruleDefLabel(rule: RuleDefConfig, context: "entry" | "exit" = "entry"):
       return `${custom || "时间平仓"} ${rule.bars ?? 5}天`;
     case "deadline":
       return `${custom || "截止时间平仓"} ${rule.deadline ?? "14:45"}`;
+    case "batchOpen":
+      return `${custom || "分批开仓"} ${rule.bars ?? 2}次，再跌/涨 ${rule.threshold ?? "1"}%，${rule.merge === false ? "不合批" : "合批"}`;
     case "volume":
       return `${custom || ruleShortLabels.volume} ${rule.threshold ?? ""}倍`;
     default:
@@ -1589,6 +1812,13 @@ function syncWindowRows() {
 }
 syncWindowRows();
 watch(
+  globalRuleRows,
+  (rules) => {
+    settings.globalRules = encodeGlobalRules(rules);
+  },
+  { deep: true },
+);
+watch(
   ruleGroups,
   (groups) => {
     settings.ruleGroups = encodeRuleGroups(groups.filter((group) => groupType(group) !== "exit"));
@@ -1598,6 +1828,7 @@ watch(
 );
 function syncRuleGroups() {
   ruleGroups.value = parseAllRuleGroups(settings);
+  globalRuleRows.value = parseGlobalRules(settings.globalRules);
 }
 function newRule(kind: RuleKindConfig = "change"): RuleDefConfig {
   if (kind === "volume") return { kind, threshold: settings.volumeMultiple || "2" };
@@ -1605,6 +1836,7 @@ function newRule(kind: RuleKindConfig = "change"): RuleDefConfig {
   if (kind === "time") return { kind, windows: "09:38~-" };
   if (kind === "exitTime") return { kind, windows: "14:45~-" };
   if (kind === "deadline") return { kind, deadline: "14:45" };
+  if (kind === "batchOpen") return { kind, bars: 2, threshold: "1", merge: true };
   if (kind === "streak") return { kind, threshold: "5", bars: 3, period: period.value };
   if (kind === "move") return { kind, threshold: effectiveMovePercent.value };
   if (kind === "profit") return { kind, threshold: "1.5" };
@@ -1646,6 +1878,69 @@ function removeRuleGroup(group: RuleGroupConfig) {
   const index = ruleGroups.value.indexOf(group);
   if (index >= 0) ruleGroups.value.splice(index, 1);
 }
+const globalRuleAddKind = ref<GlobalRuleKindConfig>("entry");
+const availableGlobalRuleKinds = computed(() =>
+  GLOBAL_RULE_KINDS.filter((kind) => !globalRuleRows.value.some((rule) => rule.kind === kind)),
+);
+function globalRuleKindsForRow(rule: GlobalRuleDef): GlobalRuleKindConfig[] {
+  return GLOBAL_RULE_KINDS.filter(
+    (kind) => kind === rule.kind || !globalRuleRows.value.some((item) => item.kind === kind),
+  );
+}
+function newGlobalRule(kind: GlobalRuleKindConfig): GlobalRuleDef {
+  if (kind === "exit") return { kind, logic: "or", rules: [newRule("move")] };
+  return { kind, logic: "and", rules: [newRule("time")] };
+}
+function globalComposite(kind: "entry" | "exit"): RuleGroupConfig | undefined {
+  const rule = globalRuleRows.value.find((item) => item.kind === kind);
+  const rules = (rule?.rules ?? []).filter((item): item is RuleDefConfig => !isOpenCancelRule(item));
+  if (!rules.length) return undefined;
+  return {
+    logic: rule!.logic === "or" ? "or" : rule!.logic === "and" ? "and" : kind === "exit" ? "or" : "and",
+    type: kind,
+    name: rule!.name?.trim() || (kind === "entry" ? "全局开仓" : "全局平仓"),
+    rules,
+  };
+}
+function globalSubKinds(rule: GlobalRuleDef, current?: GlobalSubRuleDef): GlobalSubRuleKindConfig[] {
+  if (rule.kind === "exit")
+    return [...ENTRY_KIND_OPTIONS.filter((kind) => kind !== "deadline" && kind !== "batchOpen"), ...EXIT_KIND_OPTIONS];
+  const kinds: GlobalSubRuleKindConfig[] = [...ENTRY_KIND_OPTIONS.filter((kind) => kind !== "batchOpen")];
+  const cancelTaken = (rule.rules ?? []).some((item) => item.kind === "openCancel");
+  if (!cancelTaken || current?.kind === "openCancel") kinds.push("openCancel");
+  return kinds;
+}
+function newGlobalSubRule(kind: GlobalSubRuleKindConfig): GlobalSubRuleDef {
+  if (kind === "openCancel") return { kind, seconds: 30 };
+  return newRule(kind);
+}
+function addGlobalSubRule(rule: GlobalRuleDef) {
+  if (rule.kind !== "entry" && rule.kind !== "exit") return;
+  if (!rule.rules) rule.rules = [];
+  if (rule.rules.length >= 8) return;
+  rule.rules.push(newRule(rule.kind === "exit" ? "move" : "change"));
+}
+function changeGlobalSubRuleKind(rule: GlobalRuleDef, index: number, kind: GlobalSubRuleKindConfig) {
+  if (!rule.rules || !globalSubKinds(rule).includes(kind)) return;
+  if (kind === "openCancel" && rule.rules.some((item, i) => i !== index && item.kind === "openCancel")) return;
+  const next = newGlobalSubRule(kind);
+  if (kind === "time" && rule.kind === "exit" && !isOpenCancelRule(next)) next.windows = "14:45~-";
+  rule.rules[index] = next;
+}
+function addGlobalRule() {
+  const kind = availableGlobalRuleKinds.value.includes(globalRuleAddKind.value)
+    ? globalRuleAddKind.value
+    : availableGlobalRuleKinds.value[0];
+  if (!kind || globalRuleRows.value.length >= 8) return;
+  globalRuleRows.value.push(newGlobalRule(kind));
+  globalRuleAddKind.value = availableGlobalRuleKinds.value[0] ?? kind;
+}
+function changeGlobalRuleKind(index: number, kind: GlobalRuleKindConfig) {
+  const current = globalRuleRows.value[index];
+  if (!current || current.kind === kind) return;
+  if (globalRuleRows.value.some((rule, i) => i !== index && rule.kind === kind)) return;
+  globalRuleRows.value[index] = newGlobalRule(kind);
+}
 function addRule(group: RuleGroupConfig) {
   if (group.rules.length >= 8) return;
   group.rules.push(newRule("change"));
@@ -1658,10 +1953,11 @@ function setRuleBars(rule: RuleDefConfig, value: string) {
   rule.bars = Number.isInteger(bars) && bars > 0 ? Math.min(bars, 16) : 1;
 }
 function setRuleNumber(
-  rule: RuleDefConfig,
+  rule: GlobalSubRuleDef,
   field: "threshold" | "startBar" | "bars" | "cooldownBars",
   value: string,
 ) {
+  if (isOpenCancelRule(rule)) return;
   if (field === "threshold") rule.threshold = value;
   else if (field === "cooldownBars")
     rule.cooldownBars = Math.min(16, Math.max(0, Number(value) || 2));
@@ -1671,21 +1967,25 @@ function setRuleNumber(
     rule.bars = Math.min(60, Math.max(1, Number(value) || 1));
   else rule.bars = Number(value) || 1;
 }
-function ruleWindowRows(rule: RuleDefConfig): TimeWindowText[] {
+function ruleWindowRows(rule: GlobalSubRuleDef): TimeWindowText[] {
+  if (isOpenCancelRule(rule)) return [];
   return parseTimeWindows(rule.windows ?? "");
 }
-function setRuleWindow(rule: RuleDefConfig, index: number, field: keyof TimeWindowText, value: string) {
+function setRuleWindow(rule: GlobalSubRuleDef, index: number, field: keyof TimeWindowText, value: string) {
+  if (isOpenCancelRule(rule)) return;
   const rows = ruleWindowRows(rule);
   if (!rows[index]) return;
   rows[index][field] = value;
   rule.windows = encodeTimeWindows(rows);
 }
-function addRuleWindow(rule: RuleDefConfig, context: "entry" | "exit" = "entry") {
+function addRuleWindow(rule: GlobalSubRuleDef, context: "entry" | "exit" = "entry") {
+  if (isOpenCancelRule(rule)) return;
   const rows = ruleWindowRows(rule);
   rows.push({ from: context === "exit" ? "14:45" : "09:38", to: "-" });
   rule.windows = encodeTimeWindows(rows);
 }
-function removeRuleWindow(rule: RuleDefConfig, index: number) {
+function removeRuleWindow(rule: GlobalSubRuleDef, index: number) {
+  if (isOpenCancelRule(rule)) return;
   const rows = ruleWindowRows(rule);
   rows.splice(index, 1);
   rule.windows = encodeTimeWindows(rows);
@@ -2135,6 +2435,10 @@ async function fetchStreakSeries(mainPoints: PricePoint[]): Promise<Record<strin
     for (const rule of group.rules)
       if (rule.kind === "streak" && rule.period) needed.add(rule.period);
   }
+  for (const rule of globalRuleRows.value) {
+    for (const sub of rule.rules ?? [])
+      if (!isOpenCancelRule(sub) && sub.kind === "streak" && sub.period) needed.add(sub.period);
+  }
   const series: Record<string, PricePoint[]> = {};
   if (needed.has(period.value)) series[period.value] = mainPoints;
   if (needed.has("day") && period.value !== "day" && !series.day)
@@ -2326,11 +2630,39 @@ function applyTuneResult() {
 const livePoints = ref<PricePoint[]>([]);
 const liveResult = ref<AutoTResult | null>(null);
 watch(
-  () => liveResult.value?.openPosition,
-  (pos) => {
-    if (pos) {
+  () => (liveResult.value?.openPositions ?? (liveResult.value?.openPosition ? [liveResult.value.openPosition] : []))
+    .map((pos) => pos.cycle)
+    .join(","),
+  () => {
+    for (const pos of liveResult.value?.openPositions ?? (liveResult.value?.openPosition ? [liveResult.value.openPosition] : []))
       void notifyLiveOpenByEmail(pos);
-      void triggerCmsAutoOpen(pos);
+  },
+);
+watch(
+  () => liveResult.value?.trades.length ?? 0,
+  (len, prevLen) => {
+    if (len <= (prevLen ?? 0)) return;
+    const result = liveResult.value;
+    const positions = result?.openPositions?.length
+      ? result.openPositions
+      : result?.openPosition
+        ? [result.openPosition]
+        : [];
+    if (!result || !positions.length) return;
+    for (let i = prevLen ?? 0; i < len; i++) {
+      const trade = result.trades[i];
+      const pos = positions.find((item) => item.cycle === trade?.cycle);
+      if (!trade || !pos) continue;
+      const opening = pos.type === "forward" ? trade.side === "buy" : trade.side === "sell";
+      if (!opening) continue;
+      const batchIndex = (pos.fills ?? []).findIndex(
+        (fill) => fill.time === trade.time && fill.price === trade.price && fill.quantity === trade.quantity,
+      );
+      void triggerCmsAutoOpen(pos, {
+        price: trade.price,
+        quantity: trade.quantity,
+        index: batchIndex >= 0 ? batchIndex + 1 : 1,
+      });
     }
   },
 );
@@ -2517,11 +2849,21 @@ function applyFetchedBars(points: PricePoint[], seed?: { price: string; volume?:
   return true;
 }
 
+function liveFilledOpenIds(): string[] {
+  return Object.values(cmsLiveOrderTracks.value)
+    .filter((track) => track.stage === "filled")
+    .map((track) => {
+      const parts = track.openKey.split("|");
+      return parts.slice(2).join("|");
+    });
+}
+
 function liveRunConfig(
   points: PricePoint[],
   resume?: AutoTCheckpoint | null,
   startIndex?: number,
 ): AutoTConfig {
+  const brokerAuto = cmsConfig.enabled && cmsConfig.autoTrade;
   return {
     ...config.value!,
     forceCloseAtEnd: false,
@@ -2532,6 +2874,8 @@ function liveRunConfig(
     liveExecutionTime: manualNowText(),
     liveSeriesLength: livePoints.value.length,
     resume: resume && startIndex !== undefined ? { ...resume, startIndex } : undefined,
+    holdLiveExit: brokerAuto,
+    liveFilledOpens: brokerAuto ? liveFilledOpenIds() : undefined,
   };
 }
 
@@ -2557,23 +2901,34 @@ function mergeLiveRun(previous: AutoTResult | null, next: AutoTResult, startInde
 function refreshLockedMark() {
   const current = liveResult.value;
   const last = livePoints.value[livePoints.value.length - 1];
-  if (!current?.openPosition || !last || !config.value) return;
-  const qty = new Decimal(config.value.quantity);
-  const openPrice = new Decimal(current.openPosition.openPrice);
+  const positions = current?.openPositions?.length
+    ? current.openPositions
+    : current?.openPosition
+      ? [current.openPosition]
+      : [];
+  if (!current || !positions.length || !last || !config.value) return;
   const mark = new Decimal(last.price);
-  const floating =
-    current.openPosition.type === "forward"
-      ? mark.minus(openPrice).mul(qty)
-      : openPrice.minus(mark).mul(qty);
+  let floating = new Decimal(0);
+  const marked = positions.map((pos) => {
+    const qty = new Decimal(pos.quantity || config.value!.quantity);
+    const openPrice = new Decimal(pos.avgOpenPrice || pos.openPrice);
+    const legFloating =
+      pos.type === "forward"
+        ? mark.minus(openPrice).mul(qty)
+        : openPrice.minus(mark).mul(qty);
+    floating = floating.plus(legFloating);
+    return {
+      ...pos,
+      lastTime: last.time,
+      lastPrice: last.price,
+      floating: legFloating.toFixed(2),
+    };
+  });
   const realized = new Decimal(current.summary.totalNet);
   liveResult.value = {
     ...current,
-    openPosition: {
-      ...current.openPosition,
-      lastTime: last.time,
-      lastPrice: last.price,
-      floating: floating.toFixed(2),
-    },
+    openPosition: marked[0] ?? null,
+    openPositions: marked,
     summary: {
       ...current.summary,
       floatingNet: floating.toFixed(2),
@@ -2778,6 +3133,8 @@ onBeforeUnmount(() => {
   stopLiveKlineTick();
   stopCmsKeepAliveTimer();
   stopCmsSmsPollTimer();
+  stopCmsEntrustPollTimer();
+  stopCmsOpenCancelTimer();
   liveKlineSeq += 1;
 });
 
@@ -3131,7 +3488,22 @@ const liveLatestDiagnosis = computed(() => {
   return rows?.length ? rows[rows.length - 1] : null;
 });
 
-const shown = computed(() => (mode.value === "backtest" ? result.value : liveResult.value));
+const deletedPairKeys = ref<string[]>(
+  loadDeletedPairKeys(deletedPairScope(settings.securityId, period.value, "backtest")),
+);
+function reloadDeletedPairKeys() {
+  deletedPairKeys.value = loadDeletedPairKeys(
+    deletedPairScope(settings.securityId, period.value, mode.value),
+  );
+}
+watch(
+  () => `${settings.securityId}|${period.value}|${mode.value}`,
+  () => reloadDeletedPairKeys(),
+);
+const shown = computed(() => {
+  const raw = mode.value === "backtest" ? result.value : liveResult.value;
+  return raw ? removePairedCycles(raw, deletedPairKeys.value) : null;
+});
 const summary = computed(() => shown.value?.summary ?? null);
 
 const manualTrades = ref<ManualTrade[]>(loadManualTrades());
@@ -3181,6 +3553,7 @@ type OpenPositionRow = {
   quantity: string;
   openTime: string;
   openPrice: string;
+  fills?: { price: string; quantity: string; time: string }[];
   lastTime: string;
   lastPrice: string;
   calendarDays: number;
@@ -3199,10 +3572,28 @@ function tradeTimeText(time: string) {
   return formatTradeTime(time, timeSeries.value);
 }
 
+function remapDeletedPairKeys(before: SimCycle[], after: SimCycle[]) {
+  if (!deletedPairKeys.value.length || before.length !== after.length) return;
+  const mapped = new Map(before.map((cycle, index) => [cyclePairKey(cycle), cyclePairKey(after[index])]));
+  const next = deletedPairKeys.value.map((key) => mapped.get(key) ?? key);
+  if (next.some((key, index) => key !== deletedPairKeys.value[index])) {
+    deletedPairKeys.value = next;
+    saveDeletedPairKeys(deletedPairScope(settings.securityId, period.value, mode.value), next);
+  }
+}
+
 function stampShownResults(series: Array<{ time: string }>) {
   if (!series.some((point) => /^\d{4}[/-]/.test(point.time))) return;
-  if (result.value) result.value = stampResultTimes(result.value, series);
-  if (liveResult.value) liveResult.value = stampResultTimes(liveResult.value, series);
+  if (result.value) {
+    const before = result.value.cycles;
+    result.value = stampResultTimes(result.value, series);
+    remapDeletedPairKeys(before, result.value.cycles);
+  }
+  if (liveResult.value) {
+    const before = liveResult.value.cycles;
+    liveResult.value = stampResultTimes(liveResult.value, series);
+    remapDeletedPairKeys(before, liveResult.value.cycles);
+  }
   let manualChanged = false;
   const nextManual = manualTrades.value.map((trade) => {
     const openTime = formatTradeTime(trade.openTime, series);
@@ -3217,7 +3608,12 @@ function stampShownResults(series: Array<{ time: string }>) {
 watch(timeSeries, (series) => stampShownResults(series), { deep: true });
 
 /** 当前周期已启用的止盈/止损阈值。多条时取离开仓价最近的一档。 */
-function nearestExitPrice(openPrice: string, type: "forward" | "reverse", kind: "move" | "stop") {
+function nearestExitPrice(
+  openPrice: string,
+  type: "forward" | "reverse",
+  kind: "move" | "stop",
+  quantity = settings.quantity,
+) {
   const asset = selected.value?.asset ?? "stock";
   const prices: string[] = [];
   for (const group of exitGroupRows.value) {
@@ -3235,7 +3631,7 @@ function nearestExitPrice(openPrice: string, type: "forward" | "reverse", kind: 
             rule.threshold,
             type,
             asset,
-            settings.quantity,
+            quantity,
             fees.value,
           );
           if (solved) prices.push(solved);
@@ -3261,37 +3657,43 @@ const markPrice = computed(() => {
 
 const openPositionRows = computed((): OpenPositionRow[] => {
   const rows: OpenPositionRow[] = [];
-  const pos = shown.value?.openPosition;
-  if (pos) {
-    const posPending =
-      getBrokerOrderTrack({
-        openTime: pos.openTime,
-        openPrice: pos.openPrice,
-        type: pos.type,
-      })?.stage === "pending";
-    rows.push({
+  const positions = shown.value?.openPositions?.length
+    ? shown.value.openPositions
+    : shown.value?.openPosition
+      ? [shown.value.openPosition]
+      : [];
+  for (const pos of positions) {
+    const posTrack = getBrokerOrderTrack({
+      openTime: pos.openTime,
+      openPrice: pos.openPrice,
+      type: pos.type,
+      fills: pos.fills,
+    });
+    const posPending = posTrack?.stage === "pending";
+    if (posTrack?.stage !== "cancelled") rows.push({
       key: `strategy-${pos.cycle}`,
       manual: false,
       cycle: pos.cycle,
       type: pos.type,
       quantity: pos.quantity,
       openTime: pos.openTime,
-      openPrice: pos.openPrice,
+      openPrice: pos.avgOpenPrice || pos.openPrice,
+      fills: pos.fills,
       lastTime: pos.lastTime,
       lastPrice: pos.lastPrice,
       calendarDays: pos.calendarDays,
       floating: posPending ? "0.00" : pos.floating,
       openReason: pos.openReason,
       reason: posPending ? "等待券商成交" : pos.reason,
-      stopPrice: nearestExitPrice(pos.openPrice, pos.type, "stop"),
-      takeProfitPrice: nearestExitPrice(pos.openPrice, pos.type, "move"),
+      stopPrice: nearestExitPrice(pos.avgOpenPrice || pos.openPrice, pos.type, "stop", pos.quantity),
+      takeProfitPrice: nearestExitPrice(pos.avgOpenPrice || pos.openPrice, pos.type, "move", pos.quantity),
     });
   }
   const asset = selected.value?.asset ?? "stock";
   const feeProfile = fees.value;
   const mark = markPrice.value;
   const lastTime =
-    liveLatestBar.value?.time ?? pos?.lastTime ?? manualNowText();
+    liveLatestBar.value?.time ?? positions[0]?.lastTime ?? manualNowText();
   let manualNo = 0;
   for (const trade of manualTrades.value) {
     if (
@@ -3334,13 +3736,15 @@ const openPositionRows = computed((): OpenPositionRow[] => {
   return rows;
 });
 
-const displayCycles = computed((): SimCycle[] => {
+type PairCycle = SimCycle & { manualId?: string };
+
+const displayCycles = computed((): PairCycle[] => {
   const base = shown.value?.cycles ?? [];
   const asset = selected.value?.asset ?? "stock";
   const feeProfile = fees.value;
   if (!feeProfile) return [...base];
   let index = base.length;
-  const extra: SimCycle[] = [];
+  const extra: PairCycle[] = [];
   for (const trade of manualTrades.value) {
     if (
       !trade.closeTime ||
@@ -3350,10 +3754,24 @@ const displayCycles = computed((): SimCycle[] => {
       continue;
     index += 1;
     const cycle = manualTradeToCycle(trade, index, asset, feeProfile);
-    if (cycle) extra.push(cycle);
+    if (cycle) extra.push({ ...cycle, manualId: trade.id });
   }
   return [...base, ...extra];
 });
+
+function deletePairCycle(cycle: PairCycle) {
+  const label = `${cycle.type === "forward" ? "正T" : "反T"} ${tradeTimeText(cycle.openTime)} → ${tradeTimeText(cycle.closeTime)}`;
+  if (typeof window !== "undefined" && !window.confirm(`删除这条配对？\n${label}`)) return;
+  if (cycle.manualId) {
+    manualTrades.value = manualTrades.value.filter((trade) => trade.id !== cycle.manualId);
+    status.value = "已删除配对明细";
+    return;
+  }
+  const key = cyclePairKey(cycle);
+  if (!deletedPairKeys.value.includes(key)) deletedPairKeys.value = [...deletedPairKeys.value, key];
+  saveDeletedPairKeys(deletedPairScope(settings.securityId, period.value, mode.value), deletedPairKeys.value);
+  status.value = "已删除配对明细";
+}
 
 function cycleConfirmPeriodText(cycle: SimCycle): string {
   if (cycle.openPathPeriod) return klinePeriodLabel(cycle.openPathPeriod as KlinePeriod);
@@ -3423,12 +3841,25 @@ async function closeOpenRow(row: OpenPositionRow) {
     return;
   }
   const current = shown.value;
-  if (!current?.openPosition) return;
+  const closing = (current?.openPositions ?? (current?.openPosition ? [current.openPosition] : []))
+    .find((item) => item.cycle === row.cycle) ?? current?.openPosition;
+  if (!current || !closing) return;
+  if (
+    mode.value === "live" &&
+    cmsConfig.enabled &&
+    cmsConfig.autoTrade &&
+    !isBrokerFilledRow(closing)
+  ) {
+    const track = getBrokerOrderTrack(closing);
+    error.value = `开仓委托（合同号 ${track?.entrustNo || "—"}）尚未成交，禁止反向平仓`;
+    appendCmsLog(error.value);
+    return;
+  }
   const closeTime =
     mode.value === "live"
       ? manualNowText()
-      : (liveLatestBar.value?.time ?? current.openPosition.lastTime ?? manualNowText());
-  const next = closeOpenLegAtPrice(current, config.value, price, closeTime, "手动平仓");
+      : (liveLatestBar.value?.time ?? closing.lastTime ?? manualNowText());
+  const next = closeOpenLegAtPrice(current, config.value, price, closeTime, "手动平仓", closing.cycle);
   if (!next) {
     error.value = "平仓价无效";
     return;
@@ -3451,6 +3882,7 @@ const RULE_EXPLAIN: Record<RuleKindConfig, string> = {
   time: "仅在该时间窗口内允许开仓。",
   streak: "连续N根同向涨跌且幅度达标。前面各根看收盘价，当前这根看盘中最高/最低价；连跌触发正T、连涨触发反T，可指定K线周期。",
   deadline: "开仓后到达该时刻，若平仓规则未命中则按当根收盘价平仓（不是开仓信号）。",
+  batchOpen: "开仓条件命中后先开第一批；正T再跌、反T再涨达到设定幅度再开下一批，直到开满每次T数量。它不参与开仓信号的且/或判断。合批开启时，后续批次成交后并入第一笔，按最新成本重算止盈价和止损价；合批关闭时，各批独立持仓，各自按自己的开仓价止盈止损。",
   move: "持仓浮盈达到单股浮度阈值；盘中触及目标价即按目标价成交，不用收盘价。开仓当根也可以止盈平仓。",
   profit: "从开仓价起算扣费后的净盈亏达到阈值即平仓。正T按卖出价、反T按回补价计算；盘中触及目标价按目标价成交。只用于平仓规则。",
   stop: "持仓浮亏达到逆向止损阈值即平仓，优先于盈利条件。冷却按开仓之后的K线根数计算，开仓当根不算。默认 2：开仓当根和下一根都不止损。",
@@ -3821,7 +4253,7 @@ const stepChart = computed(() => {
               <input v-model="settings.tradableQuantity" inputmode="numeric" />
             </label>
           </div>
-          <label class="lab-field" title="每一笔开仓使用的股数，不能超过可做T数量。数量越大，同样涨跌幅下的盈亏越大。">
+          <label class="lab-field" title="每一轮做T的总股数，不能超过可做T数量。添加分批开仓规则后，这一数量会拆成多批。数量越大，同样涨跌幅下的盈亏越大。">
             <span>每次T数量（不超过可做T数量）</span>
             <input v-model="settings.quantity" inputmode="numeric" />
           </label>
@@ -3852,6 +4284,175 @@ const stepChart = computed(() => {
 
         <button
           class="lab-collapse-toggle"
+          :aria-expanded="showGlobalRules"
+          @click="showGlobalRules = !showGlobalRules"
+        >
+          <span class="lab-collapse-arrow">{{ showGlobalRules ? "▾" : "▸" }}</span>
+          <span>全局规则</span>
+          <span class="lab-collapse-tag" :class="{ off: !globalRuleRows.length }">
+            {{ globalRuleRows.length ? `已添加 ${globalRuleRows.length} 条` : "未添加" }}
+          </span>
+        </button>
+        <div v-show="showGlobalRules" class="lab-rules lab-global-rules">
+          <div class="lab-group-title">
+            <span>全局规则列表（对当前证券和周期生效）</span>
+          </div>
+          <div v-for="(rule, gi) in globalRuleRows" :key="`global-${gi}`" class="lab-rule-group">
+            <div class="lab-rule-head">
+              <div class="lab-rule-meta">
+                <span class="lab-kind-wrap">
+                  <span class="lab-kind-ghost" aria-hidden="true">{{ globalRuleLabels[rule.kind] }}</span>
+                  <select
+                    class="lab-rule-kind"
+                    :value="rule.kind"
+                    title="选择全局规则"
+                    @change="changeGlobalRuleKind(gi, ($event.target as HTMLSelectElement).value as GlobalRuleKindConfig)"
+                  >
+                    <option v-for="k in globalRuleKindsForRow(rule)" :key="k" :value="k">{{ globalRuleLabels[k] }}</option>
+                  </select>
+                </span>
+                <label class="lab-inline-field">
+                  <span>子规则关系</span>
+                  <select class="lab-group-logic" v-model="rule.logic" title="全局子规则比较类型">
+                    <option value="and">且（全部满足）</option>
+                    <option value="or">或（任一满足）</option>
+                  </select>
+                </label>
+              </div>
+              <div class="lab-rule-params">
+                <button class="lab-rule-remove" @click="globalRuleRows.splice(gi, 1)">删除规则</button>
+              </div>
+            </div>
+            <small v-if="rule.kind === 'entry'" class="lab-field-hint">组合规则命中后，还必须满足这里的开仓条件才会开仓。可添加全部开仓规则。开仓委托超时未成交自动撤单也放在这里，只处理招商证券实盘委托，不参与且/或判断。</small>
+            <small v-else-if="rule.kind === 'exit'" class="lab-field-hint">持仓期间始终检查。命中后直接平仓，不依赖平仓组合。可添加全部平仓规则。</small>
+            <fieldset class="lab-subrules-box">
+              <legend>子规则（{{ rule.logic === "or" ? "或" : "且" }}）</legend>
+              <div v-for="(sub, ri) in rule.rules ?? []" :key="`global-${gi}-r${ri}`" class="lab-rule-row">
+                <div class="lab-rule-head">
+                  <div class="lab-rule-meta">
+                    <span class="lab-kind-wrap">
+                      <span class="lab-kind-ghost" aria-hidden="true">{{ ruleOptionLabels[sub.kind] }}</span>
+                      <select
+                        class="lab-rule-kind"
+                        :value="sub.kind"
+                        title="子规则类型"
+                        @change="changeGlobalSubRuleKind(rule, ri, ($event.target as HTMLSelectElement).value as GlobalSubRuleKindConfig)"
+                      >
+                        <option v-for="k in globalSubKinds(rule, sub)" :key="k" :value="k">{{ ruleOptionLabels[k] }}</option>
+                      </select>
+                    </span>
+                  </div>
+                  <div class="lab-rule-params">
+                    <label
+                      v-if="sub.kind === 'openCancel'"
+                      class="lab-field lab-field-inline lab-rule-param"
+                      title="从提交开仓委托开始计时。超时仍未全部成交则自动撤单。默认 30 秒。"
+                    >
+                      <span>未成交秒数</span>
+                      <input
+                        :value="sub.seconds ?? 30"
+                        inputmode="numeric"
+                        :style="{ width: paramInputWidth(sub.seconds ?? 30) }"
+                        @input="sub.seconds = Math.min(3600, Math.max(1, Number(($event.target as HTMLInputElement).value) || 30))"
+                      />
+                    </label>
+                    <label
+                      v-if="sub.kind === 'change' || sub.kind === 'deviation' || sub.kind === 'volume' || sub.kind === 'move' || sub.kind === 'profit' || sub.kind === 'stop'"
+                      class="lab-field lab-field-inline lab-rule-param"
+                      :title="ruleThresholdHint(sub)"
+                    >
+                      <span>{{ ruleParamLabel(sub) }}</span>
+                      <input v-model="sub.threshold" inputmode="decimal" :style="{ width: paramInputWidth(sub.threshold) }" />
+                    </label>
+                    <label v-if="sub.kind === 'stop'" class="lab-field lab-field-inline lab-rule-param" title="开仓之后再过这么多根K线才允许逆向止损。">
+                      <span>冷却K线根数</span>
+                      <input
+                        :value="sub.cooldownBars ?? 2"
+                        inputmode="numeric"
+                        :style="{ width: paramInputWidth(sub.cooldownBars ?? 2) }"
+                        @input="setRuleNumber(sub, 'cooldownBars', ($event.target as HTMLInputElement).value)"
+                      />
+                    </label>
+                    <label v-if="sub.kind === 'hold'" class="lab-field lab-field-inline lab-rule-param" title="持仓达到这么多根K线后平仓。">
+                      <span>根数</span>
+                      <input :value="sub.bars ?? 4" inputmode="numeric" :style="{ width: paramInputWidth(sub.bars ?? 4) }" @input="setRuleNumber(sub, 'bars', ($event.target as HTMLInputElement).value)" />
+                    </label>
+                    <label v-if="sub.kind === 'holdDays'" class="lab-field lab-field-inline lab-rule-param" title="持仓满这么多个自然日后平仓，可跨夜。">
+                      <span>天数</span>
+                      <input :value="sub.bars ?? 5" inputmode="numeric" :style="{ width: paramInputWidth(sub.bars ?? 5) }" @input="setRuleNumber(sub, 'bars', ($event.target as HTMLInputElement).value)" />
+                    </label>
+                    <label v-if="sub.kind === 'deadline'" class="lab-field lab-field-inline lab-rule-param" title="开仓后到达该时刻，若平仓规则未命中则按收盘价平仓。">
+                      <span>截止</span>
+                      <input v-model="sub.deadline" inputmode="text" placeholder="14:45" :style="{ width: paramInputWidth(sub.deadline || '14:45') }" />
+                    </label>
+                    <template v-if="sub.kind === 'streak'">
+                      <label class="lab-field lab-field-inline lab-rule-param">
+                        <span>幅度 %</span>
+                        <input v-model="sub.threshold" inputmode="decimal" :style="{ width: paramInputWidth(sub.threshold) }" />
+                      </label>
+                      <label class="lab-field lab-field-inline lab-rule-param">
+                        <span>连续根数</span>
+                        <input :value="sub.bars ?? 3" inputmode="numeric" :style="{ width: paramInputWidth(sub.bars ?? 3) }" @input="setRuleNumber(sub, 'bars', ($event.target as HTMLInputElement).value)" />
+                      </label>
+                      <label class="lab-field lab-field-inline lab-rule-param lab-rule-period-field">
+                        <span>周期</span>
+                        <select class="lab-rule-period" :value="sub.period || period" @change="sub.period = ($event.target as HTMLSelectElement).value">
+                          <option v-for="p in KLINE_PERIODS" :key="p.value" :value="p.value">{{ p.label }}</option>
+                        </select>
+                      </label>
+                    </template>
+                    <template v-if="sub.kind === 'stagnation'">
+                      <label class="lab-field lab-field-inline lab-rule-param">
+                        <span>从第N根</span>
+                        <input :value="sub.startBar ?? 1" inputmode="numeric" :style="{ width: paramInputWidth(sub.startBar ?? 1) }" @input="setRuleNumber(sub, 'startBar', ($event.target as HTMLInputElement).value)" />
+                      </label>
+                      <label class="lab-field lab-field-inline lab-rule-param">
+                        <span>连续X根</span>
+                        <input :value="sub.bars ?? 3" inputmode="numeric" :style="{ width: paramInputWidth(sub.bars ?? 3) }" @input="setRuleNumber(sub, 'bars', ($event.target as HTMLInputElement).value)" />
+                      </label>
+                    </template>
+                    <button v-if="!ruleIsTime(sub)" class="lab-rule-remove" @click="rule.rules?.splice(ri, 1)">删除规则</button>
+                  </div>
+                </div>
+                <div v-if="ruleIsTime(sub)" class="lab-rule-windows">
+                  <div v-for="(w, wi) in ruleWindowRows(sub)" :key="`global-${gi}-r${ri}-w${wi}`" class="lab-window-row">
+                    <input :value="w.from" inputmode="text" placeholder="09:38" @input="setRuleWindow(sub, wi, 'from', ($event.target as HTMLInputElement).value)" />
+                    <span>→</span>
+                    <input :value="w.to" inputmode="text" placeholder="15:00 或 -" @input="setRuleWindow(sub, wi, 'to', ($event.target as HTMLInputElement).value)" />
+                    <button @click="removeRuleWindow(sub, wi)">删除</button>
+                  </div>
+                  <div class="lab-rule-actions">
+                    <button class="lab-add-row" @click="addRuleWindow(sub, rule.kind === 'exit' ? 'exit' : 'entry')">+ 添加时间</button>
+                    <button class="lab-rule-remove" @click="rule.rules?.splice(ri, 1)">删除规则</button>
+                  </div>
+                </div>
+              </div>
+              <button class="lab-add-row" @click="addGlobalSubRule(rule)">+ 添加子规则</button>
+            </fieldset>
+          </div>
+          <div class="lab-rule-actions">
+            <select
+              class="lab-rule-kind"
+              v-model="globalRuleAddKind"
+              title="选择要添加的全局规则"
+              :disabled="!availableGlobalRuleKinds.length"
+            >
+              <option v-for="k in availableGlobalRuleKinds" :key="k" :value="k">{{ globalRuleLabels[k] }}</option>
+            </select>
+            <button
+              type="button"
+              class="lab-add-row"
+              :disabled="!availableGlobalRuleKinds.length || globalRuleRows.length >= 8"
+              @click="addGlobalRule"
+            >
+              + 添加全局规则
+            </button>
+          </div>
+          <p class="lab-window-hint">先选择规则，再点“添加全局规则”。可选：全局开仓规则、平仓全局规则。全局开仓规则里可加入全部开仓规则，以及开仓委托超时未成交自动撤单；平仓全局规则里可加入全部平仓规则。</p>
+        </div>
+
+        <button
+          class="lab-collapse-toggle"
           :aria-expanded="showRules"
           @click="showRules = !showRules"
         >
@@ -3865,7 +4466,7 @@ const stepChart = computed(() => {
             {{ rulesSummary }}
           </span>
         </button>
-        <div v-show="showRules" class="lab-rules">
+        <div v-show="showRules" class="lab-rules lab-entry-rules">
           <div class="lab-rules-title" :title="ruleLogicLabel">
             <span>做T规则组合：</span>
             <span class="lab-rules-sub">{{ ruleLogicLabel }}</span>
@@ -3986,6 +4587,23 @@ const stepChart = computed(() => {
                       <span>截止</span>
                       <input v-model="rule.deadline" inputmode="text" placeholder="14:45" :style="{ width: paramInputWidth(rule.deadline || '14:45') }" />
                     </label>
+                    <template v-if="rule.kind === 'batchOpen'">
+                      <label class="lab-field lab-field-inline lab-rule-param" title="每次T数量按次数均分，每批至少 100 股，除不尽的余数放在最后一批。">
+                        <span>分几次</span>
+                        <input :value="rule.bars ?? 2" inputmode="numeric" :style="{ width: paramInputWidth(rule.bars ?? 2) }" @input="setRuleNumber(rule, 'bars', ($event.target as HTMLInputElement).value)" />
+                      </label>
+                      <label class="lab-field lab-field-inline lab-rule-param" title="相对上一批成交价。正T再跌这么多才开下一批，反T再涨这么多才开下一批。">
+                        <span>再跌/涨 %</span>
+                        <input v-model="rule.threshold" inputmode="decimal" :style="{ width: paramInputWidth(rule.threshold) }" />
+                      </label>
+                      <label class="lab-field lab-field-inline lab-rule-param" title="开启后，后续批次成交并入第一笔，按最新成本重算止盈价和止损价。关闭后各批独立持仓，各自止盈止损。">
+                        <span>合批</span>
+                        <select :value="rule.merge === false ? '0' : '1'" @change="rule.merge = ($event.target as HTMLSelectElement).value !== '0'">
+                          <option value="1">开启</option>
+                          <option value="0">关闭</option>
+                        </select>
+                      </label>
+                    </template>
                     <template v-if="rule.kind === 'streak'">
                       <label class="lab-field lab-field-inline lab-rule-param" title="连续涨跌的累计幅度阈值，单位%。">
                         <span>幅度 %</span>
@@ -4789,16 +5407,16 @@ const stepChart = computed(() => {
                 <tr>
                   <th>#</th><th>类型</th><th>开仓数量</th><th>开仓时间</th><th>开仓价</th>
                   <th v-if="mode === 'backtest'">确认周期</th>
-                  <th>平仓时间</th><th>平仓价</th><th>价差收益</th><th>费用</th><th>净收益</th><th>开仓原因</th><th>平仓原因</th>
+                  <th>平仓时间</th><th>平仓价</th><th>价差收益</th><th>费用</th><th>净收益</th><th>开仓原因</th><th>平仓原因</th><th>操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="c in displayCycles" :key="`${c.index}-${c.openTime}-${c.closeTime}`">
+                <tr v-for="c in displayCycles" :key="c.manualId || `${c.index}-${c.openTime}-${c.closeTime}`">
                   <td>{{ c.index }}</td>
                   <td>{{ c.type === "forward" ? "正T" : "反T" }}</td>
                   <td class="mono">{{ fmt(c.quantity, 0) }}</td>
                   <td>{{ tradeTimeText(c.openTime) }}</td>
-                  <td class="mono">{{ c.openPrice }}</td>
+                  <td class="mono">{{ c.avgOpenPrice || c.openPrice }}</td>
                   <td v-if="mode === 'backtest'">{{ cycleConfirmPeriodText(c) }}</td>
                   <td>{{ tradeTimeText(c.closeTime) }}</td>
                   <td class="mono">{{ c.closePrice }}</td>
@@ -4807,6 +5425,9 @@ const stepChart = computed(() => {
                   <td class="mono" :class="tone(c.net)">{{ fmt(c.net) }}</td>
                   <td>{{ c.openReason }}</td>
                   <td>{{ c.closeReason }}</td>
+                  <td>
+                    <button type="button" class="lab-pair-delete" @click="deletePairCycle(c)">删除</button>
+                  </td>
                 </tr>
               </tbody>
             </table>

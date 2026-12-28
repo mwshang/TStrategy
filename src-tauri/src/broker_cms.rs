@@ -12,6 +12,7 @@ const CMS_COOKIE_ORIGIN: &str = "https://t.cmschina.com/";
 const CAPTCHA_BRIDGE_HOST: &str = "cms-bridge.invalid";
 const CAPTCHA_EVENT: &str = "cms-login-captcha";
 const LOGIN_ACTION_EVENT: &str = "cms-login-action";
+const LOGIN_PROBE_EVENT: &str = "cms-login-probe";
 /// 单张验证码图片的最大 data URL 长度（招商验证码约 20KB，留足余量并防滥用）
 const CAPTCHA_MAX_BYTES: usize = 300 * 1024;
 const CHROME_WIN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -156,6 +157,36 @@ fn handle_login_action_bridge(app: &AppHandle, url: &Url) {
     );
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CmsLoginProbePayload {
+    pub still_login: bool,
+    pub error_hint: String,
+    pub page_text: String,
+}
+
+fn handle_login_probe_bridge(app: &AppHandle, url: &Url) {
+    let mut still_login = false;
+    let mut error_hint = String::new();
+    let mut page_text = String::new();
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "stillLogin" => still_login = value == "1" || value.eq_ignore_ascii_case("true"),
+            "errorHint" => error_hint = value.into_owned(),
+            "pageText" => page_text = value.into_owned(),
+            _ => {}
+        }
+    }
+    let _ = app.emit(
+        LOGIN_PROBE_EVENT,
+        CmsLoginProbePayload {
+            still_login,
+            error_hint,
+            page_text,
+        },
+    );
+}
+
 /// 将登录窗口可靠唤起到前台（短时置顶再取消，避免 09:00 后台自动登录时被系统防抢焦点拦截）。
 fn bring_login_window_to_front(window: tauri::WebviewWindow) {
     let _ = window.unminimize();
@@ -215,6 +246,8 @@ pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
             if target.host_str() == Some(CAPTCHA_BRIDGE_HOST) {
                 if target.path().contains("login-action") {
                     handle_login_action_bridge(&nav_app, target);
+                } else if target.path().contains("login-probe") {
+                    handle_login_probe_bridge(&nav_app, target);
                 } else {
                     handle_captcha_bridge(&nav_app, target);
                 }
@@ -229,6 +262,29 @@ pub async fn cms_open_login_window(app: AppHandle) -> Result<(), String> {
         .map_err(|e| format!("打开招商登录窗口失败：{e}"))?;
     bring_login_window_to_front(win);
     Ok(())
+}
+
+/// 桌面版：回读登录页是否仍停在登录表单，以及是否出现验证码/短信校验失败提示。
+#[tauri::command]
+pub async fn cms_probe_login_page(app: AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window(CMS_LOGIN_WINDOW_LABEL)
+        .ok_or_else(|| "未找到招商登录窗口，请先点击“打开招商登录页”".to_string())?;
+    let script = r#"
+    (() => {
+      const text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 1200);
+      const stillLogin = !!document.querySelector('input[type="password"]')
+        && /获取验证码|请输入验证码|计算结果|发送验证码|\d+s/.test(text);
+      const errMatch = text.match(/(验证码|短信|图形码|校验码|动态码).{0,8}(错误|不正确|有误|失效|过期|失败)|(错误|不正确|有误).{0,6}(验证码|短信)/);
+      const errorHint = errMatch ? errMatch[0] : '';
+      location.href = 'https://cms-bridge.invalid/login-probe?stillLogin=' + (stillLogin ? '1' : '0')
+        + '&errorHint=' + encodeURIComponent(errorHint)
+        + '&pageText=' + encodeURIComponent(text);
+    })();
+    "#;
+    window
+        .eval(script)
+        .map_err(|e| format!("读取登录页状态失败：{e}"))
 }
 
 /// 桌面版：让登录窗口截取当前图形验证码，结果以 `cms-login-captcha` 事件回传给主窗口。

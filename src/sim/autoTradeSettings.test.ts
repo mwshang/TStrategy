@@ -16,6 +16,8 @@ import {
   resolveImportedScopeParams,
   encodeRuleGroups,
   parseRuleGroups,
+  parseGlobalRules,
+  encodeGlobalRules,
   encodeExitGroups,
   parseExitGroups,
   defaultExitGroups,
@@ -71,6 +73,24 @@ describe("按证券 + 周期隔离的做T参数", () => {
       JSON.stringify({ "sh600519|5": raw }),
     );
     expect(loadScopeParams("sh600519", "5")?.openCooldownBars).toBe("1");
+  });
+
+  it("旧的开仓超时撤单勾选会迁移成全局规则", () => {
+    const p = periodParamsFrom(autoTradeDefaults());
+    const raw = { ...p, ruleOpenCancel: "1", openCancelSeconds: "45" } as Record<string, string>;
+    delete raw.globalRules;
+    localStorage.setItem(
+      "t-calculator.autotrade.scopes.v1",
+      JSON.stringify({ "sh600519|5": raw }),
+    );
+    const migrated = parseGlobalRules(loadScopeParams("sh600519", "5")?.globalRules || "[]");
+    expect(migrated).toEqual([
+      {
+        kind: "entry",
+        logic: "and",
+        rules: [{ kind: "openCancel", seconds: 45 }],
+      },
+    ]);
   });
 
   it("同一证券同一周期再次保存会覆盖", () => {
@@ -584,6 +604,52 @@ describe("跨面板组合类型与旧存档兼容", () => {
     expect(parseRuleGroups(encoded)).toEqual(groups);
   });
 
+  it("超时撤单作为全局开仓子规则保存，且不会进入组合规则", () => {
+    const rules = [
+      {
+        kind: "entry" as const,
+        logic: "and" as const,
+        rules: [{ kind: "openCancel" as const, seconds: 20, name: "超时撤单" }],
+      },
+    ];
+    expect(parseGlobalRules(encodeGlobalRules(rules))).toEqual(rules);
+    expect(parseGlobalRules('[{"kind":"openCancel","seconds":20,"name":"超时撤单"}]')).toEqual([
+      {
+        kind: "entry",
+        logic: "and",
+        rules: [{ kind: "openCancel", seconds: 20 }],
+      },
+    ]);
+    expect(parseRuleGroups('[{"logic":"and","rules":[{"kind":"openCancel","seconds":20}]}]')).toEqual([]);
+    expect(parseGlobalRules('[{"kind":"exit","logic":"or","rules":[{"kind":"openCancel","seconds":20}]}]')).toEqual([
+      { kind: "exit", logic: "or", rules: [] },
+    ]);
+  });
+
+  it("开仓和平仓全局规则可保存全部对应子规则", () => {
+    const rules = [
+      {
+        kind: "entry" as const,
+        logic: "and" as const,
+        rules: [
+          { kind: "change" as const, threshold: "1.7" },
+          { kind: "time" as const, windows: "09:38~09:45;13:04~13:20" },
+          { kind: "openCancel" as const, seconds: 30 },
+        ],
+      },
+      {
+        kind: "exit" as const,
+        logic: "or" as const,
+        rules: [
+          { kind: "stop" as const, threshold: "1", cooldownBars: 2 },
+          { kind: "move" as const, threshold: "1.5" },
+        ],
+      },
+    ];
+    expect(parseGlobalRules(encodeGlobalRules(rules))).toEqual(rules);
+    expect(parseGlobalRules('[{"kind":"entry","logic":"and","rules":[{"kind":"stop","threshold":"1"}]}]')[0].rules).toEqual([]);
+  });
+
   it("策略参数可导出后再导入，并保留未出现在文件里的本机参数", () => {
     localStorage.clear();
     const base = periodParamsFrom(autoTradeDefaults());
@@ -632,6 +698,34 @@ describe("跨面板组合类型与旧存档兼容", () => {
     const explicitLive = resolveImportedScopeParams(backup, "sh600519", "15", "backtest", "live");
     expect(explicitLive?.fromMode).toBe("live");
     expect(explicitLive?.params.quantity).toBe("200");
+  });
+
+  it("分批开仓参数按证券和周期隔离，旧存档默认关闭", () => {
+    const first = periodParamsFrom(autoTradeDefaults());
+    first.batchOpen = "1";
+    first.batchCount = "4";
+    first.batchStepPercent = "1.5";
+    saveScopeParams("sh600519", "5", first);
+    const other = periodParamsFrom(autoTradeDefaults());
+    saveScopeParams("sh600519", "15", other);
+    const migrated = loadScopeParams("sh600519", "5");
+    expect(migrated?.batchOpen).toBe("0");
+    expect(migrated?.ruleGroups).toContain('"kind":"batchOpen"');
+    expect(migrated?.ruleGroups).toContain('"bars":4');
+    expect(migrated?.ruleGroups).toContain('"threshold":"1.5"');
+    expect(migrated?.ruleGroups).toContain('"merge":true');
+    expect(loadScopeParams("sh600519", "15")?.batchOpen).toBe("0");
+    expect(loadScopeParams("sh600519", "15")?.batchCount).toBe("2");
+    expect(loadScopeParams("sh600519", "15")?.ruleGroups).not.toContain('"kind":"batchOpen"');
+
+    localStorage.setItem(
+      "t-calculator.autotrade.scopes.v1",
+      JSON.stringify({ "sh600519|5": { ...periodParamsFrom(autoTradeDefaults()), batchOpen: undefined } }),
+    );
+    const legacy = loadScopeParams("sh600519", "5");
+    expect(legacy?.batchOpen).toBe("0");
+    expect(legacy?.batchCount).toBe("2");
+    expect(legacy?.batchStepPercent).toBe("1");
   });
 
   it("历史回测与实时模式各自独立记忆 K 线周期", () => {

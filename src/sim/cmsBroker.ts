@@ -647,6 +647,37 @@ export async function fillCmsLoginFormWhenReady(
 }
 
 /** 图形验证码填好后立即点击“获取验证码”；未点到则短间隔重试，避免验证码过期。 */
+export interface CmsLoginPageProbe {
+  stillLogin: boolean;
+  errorHint: string;
+  pageText: string;
+}
+
+/** 桌面端：回读登录页是否仍停在登录表单，以及是否出现验证码/短信校验失败提示。 */
+export async function probeCmsLoginPage(): Promise<CmsLoginPageProbe | null> {
+  if (!isTauri()) return null;
+  const { listen } = await import("@tauri-apps/api/event");
+  return new Promise<CmsLoginPageProbe | null>((resolve) => {
+    let unlisten: (() => void) | undefined;
+    let settled = false;
+    const finish = (value: CmsLoginPageProbe | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unlisten?.();
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), 2500);
+    void listen<CmsLoginPageProbe>("cms-login-probe", (event) => finish(event.payload)).then((fn) => {
+      unlisten = fn;
+      if (settled) fn();
+      else {
+        invoke("cms_probe_login_page").catch(() => finish(null));
+      }
+    });
+  });
+}
+
 export async function clickCmsGetSmsWhenReady(opts: {
   account?: string;
   password?: string;

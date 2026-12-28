@@ -17,6 +17,7 @@ import {
   loadCmsBrokerConfig,
   openCmsLoginWindow,
   openCmsLogDir,
+  probeCmsLoginPage,
   openMacosFdaSettings,
   publishCmsConnectionStatus,
   readMacosCmsSmsCode,
@@ -50,7 +51,16 @@ let cmsMacSmsPollTimer: ReturnType<typeof setInterval> | null = null;
 let cmsMacSmsPollInFlight = false;
 let lastHandledMacSmsRowId = 0;
 let cmsLoginTimeoutEmailTimer: ReturnType<typeof setTimeout> | null = null;
+let cmsLoginRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let cmsLoginResultWatchTimer: ReturnType<typeof setInterval> | null = null;
+let cmsCaptchaErrorProbeTimer: ReturnType<typeof setTimeout> | null = null;
+let cmsLoginFailCount = 0;
+let cmsLoginRetryInFlight = false;
+let cmsLoginAttemptActive = false;
 let lastSeenSmsStamp = "";
+
+const CMS_LOGIN_RETRY_DELAY_MS = 60_000;
+const CMS_LOGIN_MAX_FAILS = 3;
 
 const CMS_DAILY_LOGIN_DATE_KEY = "t-calculator:cms-daily-login-date";
 let cmsDailyLoginTimer: ReturnType<typeof setInterval> | null = null;
@@ -325,6 +335,8 @@ async function runCmsDailyAutoLoginIfDue() {
     }
     appendCmsLog("09:00 检查：隔夜会话已失效，开始自动重新登录");
   }
+  cmsLoginFailCount = 0;
+  stopCmsLoginRetryTimer();
   cmsDailyLoginInFlight = true;
   cmsBusy.value = true;
   cmsStatus.value = "已到交易日 09:00，正在自动打开招商登录页并发送手机验证码…";
@@ -361,9 +373,11 @@ async function runCmsDailyAutoLoginIfDue() {
     });
     cmsStatus.value = `09:00 自动登录：${res.message}${captchaNote}${smsRes.clickedSms ? "，已触发发送手机短信验证码" : "，请检查登录页获取短信按钮"}`;
     appendCmsLog(cmsStatus.value);
+    cmsLoginAttemptActive = true;
     startMacSmsAutoLoginPoll(smsSinceUnixSec);
     startCmsLoginPollTimer();
     startCmsLoginTimeoutEmailTimer("09:00 自动登录");
+    scheduleCmsCaptchaErrorProbe();
   } catch (e) {
     cmsStatus.value = `09:00 自动登录失败：${e instanceof Error ? e.message : String(e)}`;
     appendCmsLog(cmsStatus.value);
@@ -472,8 +486,157 @@ function startCmsLoginTimeoutEmailTimer(triggerLabel: string) {
 }
 
 watch(cmsConnected, (ok) => {
-  if (ok) stopCmsLoginTimeoutEmailTimer();
+  if (ok) {
+    stopCmsLoginTimeoutEmailTimer();
+    markCmsLoginAttemptSuccess();
+  }
 });
+
+function stopCmsLoginResultWatch() {
+  if (cmsLoginResultWatchTimer !== null) {
+    clearInterval(cmsLoginResultWatchTimer);
+    cmsLoginResultWatchTimer = null;
+  }
+}
+
+function stopCmsCaptchaErrorProbe() {
+  if (cmsCaptchaErrorProbeTimer !== null) {
+    clearTimeout(cmsCaptchaErrorProbeTimer);
+    cmsCaptchaErrorProbeTimer = null;
+  }
+}
+
+function stopCmsLoginRetryTimer() {
+  if (cmsLoginRetryTimer !== null) {
+    clearTimeout(cmsLoginRetryTimer);
+    cmsLoginRetryTimer = null;
+  }
+}
+
+function markCmsLoginAttemptSuccess() {
+  cmsLoginAttemptActive = false;
+  cmsLoginFailCount = 0;
+  cmsLoginRetryInFlight = false;
+  stopCmsLoginResultWatch();
+  stopCmsCaptchaErrorProbe();
+  stopCmsLoginRetryTimer();
+}
+
+function isCmsCaptchaOrSmsError(hint: string, pageText: string): boolean {
+  const text = `${hint} ${pageText}`;
+  return /(验证码|短信|图形码|校验码|动态码).{0,8}(错误|不正确|有误|失效|过期|失败)|(错误|不正确|有误).{0,6}(验证码|短信)/.test(
+    text,
+  );
+}
+
+async function sendCmsLoginFailEmail(reason: string) {
+  const emailCfg = loadTradeEmailConfig();
+  if (!emailCfg.from.trim() || !emailCfg.authCode.trim()) {
+    appendCmsLog("招商登录连续 3 次失败，但未配置发件邮箱或授权码，跳过邮件通知");
+    return;
+  }
+  const recentLogs = cmsLogs.value.slice(0, 8).join("\n");
+  const subject = "[T刻] 招商证券连续 3 次自动登录失败";
+  const body = [
+    `失败原因：${reason}`,
+    `连续失败次数：${cmsLoginFailCount}`,
+    `当前时间：${nowText()}`,
+    `资金账号：${cmsConfig.fundAccount || "未填写"}`,
+    `当前状态：${cmsStatus.value || "未连接"}`,
+    "",
+    "最近登录日志：",
+    recentLogs || "（无）",
+    "",
+    "请尽快检查图形验证码识别、手机短信验证码和登录窗口，以免影响实盘交易。",
+  ].join("\n");
+  try {
+    await sendTradeEmail(emailCfg, subject, body);
+    appendCmsLog(`招商登录连续 3 次失败，已发送邮件通知至 ${emailCfg.to.trim() || emailCfg.from.trim()}`);
+  } catch (e) {
+    appendCmsLog(`招商登录失败邮件发送失败：${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+async function handleCmsLoginVerifyFailure(reason: string) {
+  if (cmsConnected.value || cmsLoginRetryInFlight) return;
+  cmsLoginAttemptActive = false;
+  stopCmsLoginResultWatch();
+  stopCmsCaptchaErrorProbe();
+  stopMacSmsAutoLoginPoll();
+  cmsLoginFailCount += 1;
+  appendCmsLog(`招商登录失败（第 ${cmsLoginFailCount}/${CMS_LOGIN_MAX_FAILS} 次）：${reason}`);
+  if (cmsLoginFailCount >= CMS_LOGIN_MAX_FAILS) {
+    cmsStatus.value = `招商登录连续 ${CMS_LOGIN_MAX_FAILS} 次失败：${reason}`;
+    appendCmsLog(cmsStatus.value);
+    await sendCmsLoginFailEmail(reason);
+    return;
+  }
+  cmsStatus.value = `${reason}，1 分钟后重新执行登录流程（已失败 ${cmsLoginFailCount}/${CMS_LOGIN_MAX_FAILS} 次）`;
+  appendCmsLog(cmsStatus.value);
+  stopCmsLoginRetryTimer();
+  cmsLoginRetryTimer = setTimeout(() => {
+    cmsLoginRetryTimer = null;
+    void retryCmsAutoLoginFlow();
+  }, CMS_LOGIN_RETRY_DELAY_MS);
+}
+
+async function probeCmsLoginFailureOnce(): Promise<string | null> {
+  if (cmsConnected.value) return null;
+  try {
+    const probe = await probeCmsLoginPage();
+    if (!probe) return null;
+    if (isCmsCaptchaOrSmsError(probe.errorHint, probe.pageText)) {
+      return probe.errorHint || "图形验证码或手机验证码校验失败";
+    }
+  } catch {
+    /* 登录窗口可能正在跳转 */
+  }
+  return null;
+}
+
+function scheduleCmsCaptchaErrorProbe() {
+  if (!isTauri()) return;
+  stopCmsCaptchaErrorProbe();
+  cmsCaptchaErrorProbeTimer = setTimeout(() => {
+    cmsCaptchaErrorProbeTimer = null;
+    void (async () => {
+      if (!cmsLoginAttemptActive || cmsConnected.value) return;
+      const reason = await probeCmsLoginFailureOnce();
+      if (reason) await handleCmsLoginVerifyFailure(reason);
+    })();
+  }, 3500);
+}
+
+function startCmsLoginResultWatch() {
+  if (!isTauri()) return;
+  cmsLoginAttemptActive = true;
+  stopCmsLoginResultWatch();
+  const startedAt = Date.now();
+  cmsLoginResultWatchTimer = setInterval(() => {
+    void (async () => {
+      if (!cmsLoginAttemptActive || cmsConnected.value) {
+        stopCmsLoginResultWatch();
+        return;
+      }
+      const reason = await probeCmsLoginFailureOnce();
+      if (reason) {
+        await handleCmsLoginVerifyFailure(reason);
+        return;
+      }
+      if (Date.now() - startedAt < 40_000) return;
+      try {
+        const probe = await probeCmsLoginPage();
+        if (probe?.stillLogin) {
+          await handleCmsLoginVerifyFailure("提交登录后仍停留在登录页，验证码或手机验证码可能识别错误");
+          return;
+        }
+      } catch {
+        /* ignore */
+      }
+      stopCmsLoginResultWatch();
+    })();
+  }, 2000);
+}
 
 function stopMacSmsAutoLoginPoll() {
   if (cmsMacSmsPollTimer !== null) {
@@ -530,6 +693,7 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
         cmsStatus.value = tip;
         appendCmsLog(tip);
         stopMacSmsAutoLoginPoll();
+        startCmsLoginResultWatch();
       }
     } catch (e) {
       appendCmsLog(`Mac 信息自动读取短信暂未成功，继续监听：${e instanceof Error ? e.message : String(e)}`);
@@ -548,6 +712,7 @@ function startMacSmsAutoLoginPoll(sinceUnixSec: number) {
         cmsStatus.value = tip;
         appendCmsLog(tip);
         stopMacSmsAutoLoginPoll();
+        startCmsLoginResultWatch();
       }
     } catch (e) {
       appendCmsLog(`Mac 信息自动读取短信暂未成功，继续监听：${e instanceof Error ? e.message : String(e)}`);
@@ -586,9 +751,28 @@ function startCmsLoginPollTimer() {
   }, 3000);
 }
 
-async function handleOpenCmsLogin() {
+async function retryCmsAutoLoginFlow() {
+  if (cmsConnected.value || cmsBusy.value) return;
+  cmsLoginRetryInFlight = true;
+  appendCmsLog("验证码或手机验证码校验失败，开始重新执行登录流程");
+  try {
+    await handleOpenCmsLogin(true);
+  } finally {
+    cmsLoginRetryInFlight = false;
+  }
+}
+
+async function handleOpenCmsLogin(isRetry = false) {
+  if (!isRetry) {
+    cmsLoginFailCount = 0;
+    stopCmsLoginRetryTimer();
+    stopCmsLoginResultWatch();
+    stopCmsCaptchaErrorProbe();
+  }
   cmsBusy.value = true;
-  cmsStatus.value = "正在打开招商登录页并自动填充账号与手机号…";
+  cmsStatus.value = isRetry
+    ? "验证码校验失败，正在重新打开招商登录页并自动填充…"
+    : "正在打开招商登录页并自动填充账号与手机号…";
   const smsSinceUnixSec = Math.floor(Date.now() / 1000) - 30;
   try {
     const res = await openCmsLoginWindow({
@@ -632,9 +816,13 @@ async function handleOpenCmsLogin() {
     }
     cmsStatus.value = `${res.message}${fillNote}${captchaNote}${smsNote}（登录成功后将自动检测并连接）`;
     appendCmsLog(cmsStatus.value);
+    if (cmsConfig.oneClickLogin || cmsConfig.autoDailyLogin) {
+      cmsLoginAttemptActive = true;
+      scheduleCmsCaptchaErrorProbe();
+    }
     startMacSmsAutoLoginPoll(smsSinceUnixSec);
     startCmsLoginPollTimer();
-    startCmsLoginTimeoutEmailTimer("手动打开登录页");
+    startCmsLoginTimeoutEmailTimer(isRetry ? "登录失败后重试" : "手动打开登录页");
   } catch (e) {
     cmsStatus.value = e instanceof Error ? e.message : "打开登录页失败";
   } finally {
@@ -865,6 +1053,9 @@ onBeforeUnmount(() => {
   stopMacSmsAutoLoginPoll();
   stopCmsLoginPollTimer();
   stopCmsLoginTimeoutEmailTimer();
+  stopCmsLoginRetryTimer();
+  stopCmsLoginResultWatch();
+  stopCmsCaptchaErrorProbe();
 });
 </script>
 
@@ -884,7 +1075,7 @@ onBeforeUnmount(() => {
       </label>
 
       <div class="cms-btn-grid">
-        <button type="button" class="primary" :disabled="cmsBusy" @click="handleOpenCmsLogin">
+        <button type="button" class="primary" :disabled="cmsBusy" @click="() => void handleOpenCmsLogin()">
           打开招商登录页
         </button>
         <button type="button" :disabled="cmsBusy" @click="handleReadCmsCookie">

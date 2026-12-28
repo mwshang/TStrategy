@@ -35,11 +35,11 @@ export interface PricePoint {
 export type AutoTDirection = "both" | "forward" | "reverse";
 
 export type AutoRuleScope = "entry" | "exit" | "both";
-export type AutoEntryRuleKind = "change" | "volume" | "deviation" | "time" | "streak" | "deadline";
+export type AutoEntryRuleKind = "change" | "volume" | "deviation" | "time" | "streak" | "deadline" | "batchOpen";
 export type AutoExitRuleKind = "move" | "profit" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
 export type AutoRuleKind = AutoEntryRuleKind | AutoExitRuleKind;
 
-const ENTRY_RULE_KINDS: AutoRuleKind[] = ["change", "volume", "deviation", "time", "streak", "deadline"];
+const ENTRY_RULE_KINDS: AutoRuleKind[] = ["change", "volume", "deviation", "time", "streak", "deadline", "batchOpen"];
 const EXIT_RULE_KINDS: AutoRuleKind[] = ["move", "profit", "exitTime", "stagnation", "stop", "hold", "holdDays"];
 const ALL_RULE_KINDS: AutoRuleKind[] = [...ENTRY_RULE_KINDS, ...EXIT_RULE_KINDS];
 const RULE_SCOPES: AutoRuleScope[] = ["entry", "exit", "both"];
@@ -66,6 +66,8 @@ export interface AutoRuleDef {
   deadline?: string;
   /** Bars after open before adverse stop may trigger (stop rules only, default 1). */
   cooldownBars?: number;
+  /** 分批开仓：后续批次成交后是否并入第一笔。缺省合并。 */
+  merge?: boolean;
 }
 
 /** One composite rule (formerly rule group). Composites are OR'ed within the
@@ -118,7 +120,7 @@ interface CompiledGroup {
   name?: string;
   scope: AutoRuleScope;
   rules: CompiledRule[];
-  source: "entry" | "exit";
+  source: "entry" | "exit" | "globalEntry" | "globalExit";
   index: number;
 }
 
@@ -217,6 +219,10 @@ export interface AutoTConfig {
    * own AND/OR logic, and every rule carries its own threshold/windows/bars.
    * The session-end force-close remains a global hard condition.
    */
+  /** 全局开仓规则：组合规则命中后仍须满足，不能单独开仓。 */
+  globalEntry?: AutoTRuleGroup;
+  /** 平仓全局规则：持仓期间始终检查，命中即平仓。 */
+  globalExit?: AutoTRuleGroup;
   exitGroups?: AutoExitRuleGroup[];
   /**
    * True when the caller manages exit conditions only through composite rules.
@@ -252,6 +258,25 @@ export interface AutoTConfig {
   liveSeriesLength?: number;
   /** Continue from a previous live checkpoint instead of replaying earlier bars. */
   resume?: AutoTResume;
+  /**
+   * 券商实盘：开仓委托尚未成交前，策略不得平仓，也不能写入配对明细。
+   * 仅 `liveFilledOpens` 里的开仓腿允许按平仓规则了结。
+   */
+  holdLiveExit?: boolean;
+  /** 已确认成交的开仓腿。首批为 `开仓时间|开仓价|方向`，后续批次追加 `|批次`。 */
+  liveFilledOpens?: string[];
+  /**
+   * 分批开仓。开启后总数量仍是 quantity，首批在开仓条件命中时成交，
+   * 之后正T再跌、反T再涨达到 stepPercent 才加下一批。关闭或不传时仍一次开满。
+   */
+  batchOpen?: { count: number; stepPercent: string; merge?: boolean };
+}
+
+/** 一笔开仓成交。分批开仓时一腿可以有多笔。 */
+export interface OpenFill {
+  price: string;
+  quantity: string;
+  time: string;
 }
 
 export interface PathSeriesItem {
@@ -276,6 +301,10 @@ export interface SimCycle {
   quantity: string;
   openTime: string;
   openPrice: string;
+  /** 分批开仓后的加权均价；未分批时省略，配对仍按首笔开仓价核对券商。 */
+  avgOpenPrice?: string;
+  /** 分批开仓的各笔成交；未分批时省略。 */
+  fills?: OpenFill[];
   closeTime: string;
   closePrice: string;
   gross: string;
@@ -295,6 +324,10 @@ export interface OpenPosition {
   quantity: string;
   openTime: string;
   openPrice: string;
+  /** 分批开仓后的加权均价；未分批时省略。 */
+  avgOpenPrice?: string;
+  /** 已成交的各批开仓，供实盘按批次下单和超时撤单回退。 */
+  fills?: OpenFill[];
   lastTime: string;
   lastPrice: string;
   /** Floating P&L of this leg at the last price, before exit fees. */
@@ -377,6 +410,8 @@ export interface AutoTResult {
   cycles: SimCycle[];
   /** Unclosed leg at the end of the run; null when flat. */
   openPosition: OpenPosition | null;
+  /** 不合批时，尚未平仓的各批都会列在这里；合批或单笔时只有一项。 */
+  openPositions?: OpenPosition[];
   equity: EquityPoint[];
   summary: AutoTSummary;
   notes: string[];
@@ -401,7 +436,23 @@ export interface AutoTCheckpoint {
     cycle: number;
     reason: string;
     openPathPeriod?: string;
+    quantity?: string;
+    avgPrice?: string;
+    batches?: number;
+    batchCount?: number;
+    lastBatchPrice?: string;
+    lastBatchIndex?: number;
+    fills?: OpenFill[];
+    favorableSeen?: boolean;
+    stagnationCount?: number;
   } | null;
+  /** 不合批时的全部未平仓批次。缺省时沿用 open。 */
+  opens?: AutoTCheckpoint["open"][];
+  batchFilled?: number;
+  lastBatchPrice?: string;
+  lastBatchIndex?: number;
+  /** 已开始的做T轮数。不合批时一批也只算一轮。 */
+  roundsStarted?: number;
   cycles: SimCycle[];
   trades: SimTrade[];
   cumulativeNet: string;
@@ -816,19 +867,25 @@ export function stampResultTimes<T extends {
     changed = true;
     return { ...cycle, openTime, closeTime };
   });
-  const openPosition = result.openPosition
-    ? {
-        ...result.openPosition,
-        openTime: stamp(result.openPosition.openTime),
-        lastTime: stamp(result.openPosition.lastTime),
-      }
-    : null;
+  const stampPosition = <P extends { openTime: string; lastTime: string }>(pos: P): P => ({
+    ...pos,
+    openTime: stamp(pos.openTime),
+    lastTime: stamp(pos.lastTime),
+  });
+  const openPosition = result.openPosition ? stampPosition(result.openPosition) : null;
+  const openPositions = (result as { openPositions?: Array<{ openTime: string; lastTime: string }> }).openPositions
+    ?.map((pos) => stampPosition(pos));
   if (
     openPosition &&
     result.openPosition &&
     (openPosition.openTime !== result.openPosition.openTime ||
       openPosition.lastTime !== result.openPosition.lastTime)
   )
+    changed = true;
+  if (openPositions?.some((pos, index) => {
+    const prev = (result as { openPositions?: Array<{ openTime: string; lastTime: string }> }).openPositions?.[index];
+    return !prev || prev.openTime !== pos.openTime || prev.lastTime !== pos.lastTime;
+  }))
     changed = true;
   const trades = result.trades?.map((trade) => {
     const time = stamp(trade.time);
@@ -837,7 +894,7 @@ export function stampResultTimes<T extends {
     return { ...trade, time };
   });
   if (!changed) return result;
-  return { ...result, cycles, openPosition, ...(trades ? { trades } : {}) };
+  return { ...result, cycles, openPosition, ...(openPositions ? { openPositions } : {}), ...(trades ? { trades } : {}) };
 }
 
 function exitTargetPrice(
@@ -866,9 +923,14 @@ function exitTargetPrice(
 function entryCapableKind(kind: AutoRuleKind): boolean {
   return ENTRY_RULE_KINDS.includes(kind);
 }
+/** 分批开仓只决定怎么开，不参与开仓信号的且/或判断。 */
+function signalEntryKind(kind: AutoRuleKind): boolean {
+  return entryCapableKind(kind) && kind !== "deadline" && kind !== "batchOpen";
+}
 /** Sub-rule applicability: exit-only kinds are always exit; universal kinds
  * default to both so they work wherever their composite applies. */
 function effectiveRuleScope(rule: AutoRuleDef): AutoRuleScope {
+  if (rule.kind === "batchOpen" || rule.kind === "deadline") return "entry";
   if (!entryCapableKind(rule.kind)) return "exit";
   return rule.type === "entry" || rule.type === "exit" || rule.type === "both"
     ? rule.type
@@ -885,6 +947,14 @@ function validateRuleDef(rule: AutoRuleDef, label: string): void {
     throw new Error(`${label}适用类型无效`);
   if (rule.kind === "deadline") {
     clockMinutes(rule.deadline, "14:45", `${label}截止时间`);
+    return;
+  }
+  if (rule.kind === "batchOpen") {
+    const count = rule.bars ?? 2;
+    if (!Number.isInteger(count) || count < 2 || count > 10)
+      throw new Error(`${label}分批开仓次数须为 2 至 10 的整数`);
+    const step = num(rule.threshold ?? "", `${label}加仓幅度`);
+    if (step.lte(0) || step.gt(50)) throw new Error(`${label}加仓幅度须在 0 至 50 之间`);
     return;
   }
   if (rule.kind === "time" || rule.kind === "exitTime") {
@@ -969,8 +1039,8 @@ function validateCompositeArray(
         (rule) =>
           // The entry-side deadline only participates in the entry context;
           // its presence alone is enough to make a composite usable there.
-          (rule.kind === "deadline" && scope !== "exit") ||
-          (rule.kind !== "deadline" && scopeAllows(effectiveRuleScope(rule), context)),
+          ((rule.kind === "deadline" || rule.kind === "batchOpen") && scope !== "exit") ||
+          (rule.kind !== "deadline" && rule.kind !== "batchOpen" && scopeAllows(effectiveRuleScope(rule), context)),
       );
       if (!applicable)
         throw new Error(
@@ -1056,6 +1126,43 @@ function validateConfig(config: AutoTConfig): void {
       requireRules: true,
     });
   }
+  if (config.globalEntry?.rules?.length) {
+    validateCompositeArray([{ ...config.globalEntry, type: "entry" }], {
+      arrayLabel: "全局开仓规则无效",
+      groupLabel: () => "全局开仓规则",
+      defaultScope: "entry",
+      requireRules: true,
+    });
+  }
+  if (config.globalExit?.rules?.length) {
+    validateCompositeArray([{ ...config.globalExit, type: "exit" }], {
+      arrayLabel: "平仓全局规则无效",
+      groupLabel: () => "平仓全局规则",
+      defaultScope: "exit",
+      requireRules: true,
+    });
+  }
+  const batchRules = (config.rules?.groups ?? [])
+    .filter((group) => group.enabled !== false)
+    .flatMap((group) => group.rules ?? [])
+    .filter((rule) => rule.kind === "batchOpen");
+  if (batchRules.length > 1) throw new Error("分批开仓规则只能添加一条");
+  const batchCfg = batchRules[0]
+    ? {
+        count: batchRules[0].bars ?? 2,
+        stepPercent: batchRules[0].threshold ?? "1",
+        merge: batchRules[0].merge !== false,
+      }
+    : config.batchOpen;
+  if (batchCfg) {
+    const count = batchCfg.count;
+    if (!Number.isInteger(count) || count < 2 || count > 10)
+      throw new Error("分批开仓次数须为 2 至 10 的整数");
+    const step = num(batchCfg.stepPercent, "分批开仓加仓幅度");
+    if (step.lte(0) || step.gt(50)) throw new Error("分批开仓加仓幅度须在 0 至 50 之间");
+    if (qty.lt(count * 100))
+      throw new Error("每次T数量不足以按设定次数分批，每批至少 100 股");
+  }
   timeWindowRanges(config.entryWindows ?? "", "开仓时间段");
   timeWindowRanges(config.exitWindows ?? "", "平仓时间段");
   if (config.stagnation?.enabled) {
@@ -1110,6 +1217,104 @@ interface OpenLeg {
   cycle: number;
   reason: string;
   openPathPeriod?: string;
+  quantity?: string;
+  avgPrice?: string;
+  batches?: number;
+  batchCount?: number;
+  lastBatchPrice?: string;
+  lastBatchIndex?: number;
+  fills?: OpenFill[];
+  favorableSeen?: boolean;
+  stagnationCount?: number;
+}
+
+/** 把总开仓数量按 100 股整手拆成 count 批，余数放在最后一批。 */
+export function splitBatchQuantities(total: string, count: number): string[] {
+  const qty = quantityInput(total);
+  if (!Number.isInteger(count) || count < 1) throw new Error("分批开仓次数须为正整数");
+  if (count === 1) return [qty.toString()];
+  const lots = qty.div(100);
+  if (lots.lt(count)) throw new Error("每次T数量不足以按设定次数分批，每批至少 100 股");
+  const baseLots = lots.div(count).floor();
+  const parts: string[] = [];
+  let used = D(0);
+  for (let i = 0; i < count - 1; i++) {
+    const part = baseLots.mul(100);
+    parts.push(part.toString());
+    used = used.plus(part);
+  }
+  parts.push(qty.minus(used).toString());
+  return parts;
+}
+
+export function averageFillPrice(fills: OpenFill[], digits: number): string {
+  let notional = D(0);
+  let qty = D(0);
+  for (const fill of fills) {
+    notional = notional.plus(D(fill.price).mul(fill.quantity));
+    qty = qty.plus(fill.quantity);
+  }
+  return qty.gt(0) ? notional.div(qty).toFixed(digits) : (fills[0]?.price ?? "0");
+}
+
+/** 按实际成交批次结算一轮做T。只有一笔时沿用原来的整笔口径。 */
+export function settleOpenFills(
+  type: "forward" | "reverse",
+  fills: OpenFill[],
+  closePrice: string,
+  asset: Asset,
+  fees: FeeProfile,
+): { gross: string; fees: string; net: string } {
+  const totalQty = fills.reduce((sum, fill) => sum.plus(fill.quantity), D(0)).toString();
+  if (fills.length <= 1) {
+    const openPrice = fills[0]?.price ?? closePrice;
+    if (type === "forward") {
+      const trip = calculateRoundTrip({
+        asset,
+        buyPrice: openPrice,
+        sellPrice: closePrice,
+        quantity: totalQty,
+        fees,
+      });
+      return { gross: trip.gross, fees: trip.totalFees, net: trip.net };
+    }
+    const plan = estimatePlan({
+      asset,
+      buyPrice: closePrice,
+      sellPrice: openPrice,
+      buyQty: totalQty,
+      sellQty: totalQty,
+      fees,
+    });
+    return { gross: plan.gross, fees: plan.allocatedFees, net: plan.exactProfit };
+  }
+  let openAmount = D(0);
+  let openFees = D(0);
+  for (const fill of fills) {
+    const fee = calculateFee({
+      asset,
+      side: type === "forward" ? "buy" : "sell",
+      price: fill.price,
+      quantity: fill.quantity,
+      fees,
+    });
+    openAmount = openAmount.plus(fee.amount);
+    openFees = openFees.plus(fee.total);
+  }
+  const closeFee = calculateFee({
+    asset,
+    side: type === "forward" ? "sell" : "buy",
+    price: closePrice,
+    quantity: totalQty,
+    fees,
+  });
+  const gross = type === "forward" ? D(closeFee.amount).minus(openAmount) : openAmount.minus(closeFee.amount);
+  const feeTotal = openFees.plus(closeFee.total);
+  return {
+    gross: gross.toFixed(2),
+    fees: feeTotal.toFixed(2),
+    net: gross.minus(feeTotal).toFixed(2),
+  };
 }
 
 /**
@@ -1156,6 +1361,30 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const stopPct = stopEnabled ? num(rules.stopPercent ?? "0", "逆向止损浮度") : D(0);
   const lateBars = rules.lateBars ?? 0;
   const maxShared = tradable.div(qty).floor().toNumber();
+  const batchRule = (config.rules?.groups ?? [])
+    .filter((group) => group.enabled !== false)
+    .flatMap((group) => group.rules ?? [])
+    .find((rule) => rule.kind === "batchOpen");
+  const batchOpenCfg = batchRule
+    ? {
+        count: batchRule.bars ?? 2,
+        stepPercent: batchRule.threshold ?? "1",
+        merge: batchRule.merge !== false,
+      }
+    : config.batchOpen;
+  const batchMerge = batchOpenCfg ? batchOpenCfg.merge !== false : true;
+  const batchPlan = batchOpenCfg
+    ? splitBatchQuantities(config.quantity, batchOpenCfg.count)
+    : [config.quantity];
+  const batchStep = batchOpenCfg ? num(batchOpenCfg.stepPercent, "分批开仓加仓幅度") : D(0);
+  const firstQtyText = batchPlan[0];
+  const firstQty = quantityInput(firstQtyText);
+  const legQtyText = (leg: OpenLeg) => leg.quantity ?? config.quantity;
+  const legRefPrice = (leg: OpenLeg) => leg.avgPrice ?? leg.price;
+  const legFills = (leg: OpenLeg): OpenFill[] =>
+    leg.fills?.length
+      ? leg.fills
+      : [{ price: leg.price, quantity: legQtyText(leg), time: leg.time }];
 
   // Normalise session boundaries: last bar always closes the final session.
   const breaks = [
@@ -1186,8 +1415,17 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     throw new Error("续跑起点无效");
   let cash = resume ? D(resume.cash) : D(config.cash);
   let available = resume ? D(resume.available) : tradable;
-  let open: OpenLeg | null = resume?.open ? { ...resume.open } : null;
+  let legs: OpenLeg[] = resume?.opens?.length
+    ? resume.opens.filter((item): item is NonNullable<typeof item> => !!item).map((item) => ({ ...item }))
+    : resume?.open
+      ? [{ ...resume.open }]
+      : [];
+  let open: OpenLeg | null = legs[0] ?? null;
+  let batchFilled = resume?.batchFilled ?? (legs.length ? (legs[0].batches ?? legs.length) : 0);
+  let lastBatchPrice = resume?.lastBatchPrice ?? legs[legs.length - 1]?.lastBatchPrice ?? legs[legs.length - 1]?.price ?? "";
+  let lastBatchIndex = resume?.lastBatchIndex ?? legs[legs.length - 1]?.lastBatchIndex ?? legs[legs.length - 1]?.index ?? -1;
   let cycleNo = resume ? resume.cycleNo : 0;
+  let roundsStarted = resume?.roundsStarted ?? resume?.cycleNo ?? 0;
   // Profit-protection exit state, reset on every new leg and every close.
   let favorableSeen = resume ? resume.favorableSeen : false;
   let stagnationCount = resume ? resume.stagnationCount : 0;
@@ -1218,62 +1456,46 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       (config.forceCloseAtEnd === false && config.liveExecutionTime && index === liveLastIndex
         ? config.liveExecutionTime
         : p.time);
-    let gross: Decimal, fees: Decimal, net: Decimal, buyPrice: string, sellPrice: string;
+    const fills = legFills(leg);
+    const fillQtyText = fills.reduce((sum, fill) => sum.plus(fill.quantity), D(0)).toString();
+    const settled = settleOpenFills(leg.type, fills, price, config.asset, config.fees);
+    const gross = D(settled.gross);
+    const fees = D(settled.fees);
+    const net = D(settled.net);
     if (leg.type === "forward") {
-      buyPrice = leg.price;
-      sellPrice = price;
-      const trip = calculateRoundTrip({
-        asset: config.asset,
-        buyPrice,
-        sellPrice,
-        quantity: config.quantity,
-        fees: config.fees,
+      available = available.minus(fillQtyText);
+      const sell = calculateFee({
+        asset: config.asset, side: "sell", price, quantity: fillQtyText, fees: config.fees,
       });
-      gross = D(trip.gross);
-      fees = D(trip.totalFees);
-      net = D(trip.net);
-      available = available.minus(qty);
-      cash = cash.plus(D(trip.sell.cash));
+      cash = cash.plus(D(sell.cash));
       trades.push({
-        index, time: closeTime, side: "sell", price, quantity: config.quantity, avg,
+        index, time: closeTime, side: "sell", price, quantity: fillQtyText, avg,
         cycle: leg.cycle, reason: closeReason,
       });
     } else {
-      sellPrice = leg.price;
-      buyPrice = price;
-      const plan = estimatePlan({
-        asset: config.asset,
-        buyPrice,
-        sellPrice,
-        buyQty: config.quantity,
-        sellQty: config.quantity,
-        fees: config.fees,
-      });
-      gross = D(plan.gross);
-      fees = D(plan.allocatedFees);
-      net = D(plan.exactProfit);
       const buy = calculateFee({
-        asset: config.asset, side: "buy", price, quantity: config.quantity, fees: config.fees,
+        asset: config.asset, side: "buy", price, quantity: fillQtyText, fees: config.fees,
       });
       if (cash.lt(D(buy.cash)))
         notes.push(`${closeTime} 现金不足以回补反T卖出，按模拟口径允许资金为负，请核对资金`);
       cash = cash.minus(D(buy.cash));
       trades.push({
-        index, time: closeTime, side: "buy", price, quantity: config.quantity, avg,
+        index, time: closeTime, side: "buy", price, quantity: fillQtyText, avg,
         cycle: leg.cycle, reason: closeReason,
       });
     }
     cycles.push({
       index: leg.cycle,
       type: leg.type,
-      quantity: config.quantity,
+      quantity: fillQtyText,
       openTime: leg.time,
       openPrice: leg.price,
+      ...(fills.length > 1 ? { avgOpenPrice: legRefPrice(leg), fills: fills.map((fill) => ({ ...fill })) } : {}),
       closeTime,
       closePrice: price,
-      gross: gross.toFixed(2),
-      fees: fees.toFixed(2),
-      net: net.toFixed(2),
+      gross: settled.gross,
+      fees: settled.fees,
+      net: settled.net,
       closeReason,
       openReason: leg.reason,
       ...(leg.openPathPeriod ? { openPathPeriod: leg.openPathPeriod } : {}),
@@ -1281,7 +1503,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     cumulativeNet = cumulativeNet.plus(net);
     peak = Decimal.max(peak, cumulativeNet);
     maxDrawdown = Decimal.max(maxDrawdown, peak.minus(cumulativeNet));
-    open = null;
+    legs = legs.filter((item) => item !== leg);
+    open = legs[0] ?? null;
+    if (!legs.length) {
+      batchFilled = 0;
+      lastBatchPrice = "";
+      lastBatchIndex = -1;
+    }
     favorableSeen = false;
     stagnationCount = 0;
   };
@@ -1315,6 +1543,128 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   };
   const priceDigits = config.asset === "stock" ? 2 : 3;
   const formatPrice = (value: Decimal) => value.toFixed(priceDigits);
+
+  /** 已开仓后，正T再跌、反T再涨达到加仓幅度时补下一批。平仓优先，同一根回测K线不加仓。 */
+  const tryAddBatches = (i: number, p: PricePoint, price: Decimal, avgText: string): boolean => {
+    if (!legs.length || batchPlan.length <= 1) return false;
+    const leg = legs[0];
+    open = leg;
+    let added = false;
+    const liveLastIndex = (config.liveSeriesLength ?? points.length) - 1;
+    const liveLast = live && i === liveLastIndex;
+    const filledBatches = () => (batchMerge ? (leg.batches ?? 1) : batchFilled);
+    while (filledBatches() < batchPlan.length) {
+      if (live && config.holdLiveExit) {
+        const filled = config.liveFilledOpens ?? [];
+        const waitLeg = batchMerge ? leg : legs[legs.length - 1];
+        const count = waitLeg.fills?.length ?? 1;
+        let ready = true;
+        for (let fillIndex = 0; fillIndex < count; fillIndex++) {
+          if (!filled.includes(batchFillKey(waitLeg, fillIndex))) ready = false;
+        }
+        if (!ready) break;
+      }
+      const nextIndex = filledBatches();
+      const nextQty = batchPlan[nextIndex];
+      const lastPrice = D(batchMerge ? (leg.lastBatchPrice ?? leg.price) : (lastBatchPrice || leg.price));
+      const trigger = entryTriggerPrice(lastPrice, batchStep, leg.type, config.asset);
+      const lastIndex = batchMerge ? (leg.lastBatchIndex ?? leg.index) : (lastBatchIndex >= 0 ? lastBatchIndex : leg.index);
+      let fill: Decimal | null = null;
+      let fillTime = p.time;
+      if (liveLast && lastIndex === i) {
+        const moved = leg.type === "forward" ? price.lte(trigger) : price.gte(trigger);
+        if (moved) fill = price;
+        if (config.liveExecutionTime) fillTime = config.liveExecutionTime;
+      } else if (i > lastIndex) {
+        fill = touchFillPrice(
+          trigger,
+          barOpenPx(i),
+          barHighPx(i),
+          barLowPx(i),
+          leg.type === "forward" ? "down" : "up",
+        );
+      } else break;
+      if (!fill) break;
+      const fillText = formatPrice(fill);
+      if (leg.type === "forward") {
+        const buy = calculateFee({
+          asset: config.asset, side: "buy", price: fillText, quantity: nextQty, fees: config.fees,
+        });
+        if (cash.lt(D(buy.cash))) {
+          notes.push(`${fillTime} 现金不足，分批开仓第${nextIndex + 1}批未执行`);
+          break;
+        }
+        cash = cash.minus(D(buy.cash));
+      } else {
+        if (available.lt(quantityInput(nextQty))) {
+          notes.push(`${fillTime} 可做T数量不足，分批开仓第${nextIndex + 1}批未执行`);
+          break;
+        }
+        const sell = calculateFee({
+          asset: config.asset, side: "sell", price: fillText, quantity: nextQty, fees: config.fees,
+        });
+        cash = cash.plus(D(sell.cash));
+        available = available.minus(nextQty);
+      }
+      if (!batchMerge) {
+        cycleNo++;
+        const nextLeg: OpenLeg = {
+          type: leg.type,
+          price: fillText,
+          time: fillTime,
+          index: i,
+          cycle: cycleNo,
+          reason: `分批开仓第${nextIndex + 1}批`,
+          ...(leg.openPathPeriod ? { openPathPeriod: leg.openPathPeriod } : {}),
+          quantity: nextQty,
+          avgPrice: fillText,
+          batches: 1,
+          fills: [{ price: fillText, quantity: nextQty, time: fillTime }],
+        };
+        legs.push(nextLeg);
+        batchFilled = nextIndex + 1;
+        lastBatchPrice = fillText;
+        lastBatchIndex = i;
+        trades.push({
+          index: i,
+          time: fillTime,
+          side: leg.type === "forward" ? "buy" : "sell",
+          price: fillText,
+          quantity: nextQty,
+          avg: avgText,
+          cycle: cycleNo,
+          reason: nextLeg.reason,
+        });
+        added = true;
+        continue;
+      }
+      const fills = [
+        ...(leg.fills ?? [{ price: leg.price, quantity: leg.quantity ?? firstQtyText, time: leg.time }]),
+        { price: fillText, quantity: nextQty, time: fillTime },
+      ];
+      leg.fills = fills;
+      leg.quantity = fills.reduce((sum, item) => sum.plus(item.quantity), D(0)).toString();
+      leg.avgPrice = averageFillPrice(fills, priceDigits);
+      leg.batches = nextIndex + 1;
+      leg.lastBatchPrice = fillText;
+      leg.lastBatchIndex = i;
+      batchFilled = nextIndex + 1;
+      lastBatchPrice = fillText;
+      lastBatchIndex = i;
+      trades.push({
+        index: i,
+        time: fillTime,
+        side: leg.type === "forward" ? "buy" : "sell",
+        price: fillText,
+        quantity: nextQty,
+        avg: avgText,
+        cycle: leg.cycle,
+        reason: `分批开仓第${nextIndex + 1}批`,
+      });
+      added = true;
+    }
+    return added;
+  };
 
   const barChangePct = (i: number): Decimal | null => changeAt(i, num(points[i].price, "价格"));
 
@@ -1583,6 +1933,26 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     devs: Decimal[];
   };
   const live = config.forceCloseAtEnd === false;
+  const batchFillKey = (leg: OpenLeg, fillIndex: number) => {
+    const fill = leg.fills?.[fillIndex];
+    if (!fill || fillIndex === 0) return `${leg.time}|${leg.price}|${leg.type}`;
+    return `${leg.time}|${fill.price}|${leg.type}|${fillIndex + 1}`;
+  };
+  const liveExitHeld = (leg: OpenLeg | null) => {
+    if (!live || !config.holdLiveExit || !leg) return false;
+    const filled = config.liveFilledOpens ?? [];
+    const count = leg.fills?.length ?? 1;
+    for (let fillIndex = 0; fillIndex < count; fillIndex++) {
+      if (!filled.includes(batchFillKey(leg, fillIndex))) return true;
+    }
+    return false;
+  };
+  /** 实盘最后一根未走完时，K线时间是该根收盘时刻，开仓窗口必须按当前成交时间判断。 */
+  const liveWindowTime = (i: number): string => {
+    const liveLastIndex = (config.liveSeriesLength ?? points.length) - 1;
+    if (live && config.liveExecutionTime && i === liveLastIndex) return config.liveExecutionTime;
+    return points[i].time;
+  };
   const pathDevCache = new Map<number, PathDevView | null>();
   const getPathDevView = (i: number): PathDevView | null => {
     if (live) return null;
@@ -1690,7 +2060,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     const src = located.source;
     const ids = src.slice(i);
     if (!ids) return null;
-    const openPrice = D(leg.price);
+    const openPrice = D(legRefPrice(leg));
+    const openQty = legQtyText(leg);
     for (const id of ids) {
       if (id <= located.entryPath) continue;
       const bar = src.points[id];
@@ -1722,12 +2093,12 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             const need = rule.threshold!;
             const profitAt = (at: Decimal) =>
               rule.kind === "profit"
-                ? legProfitPct(leg.price, formatPrice(at), leg.type, config.asset, config.quantity, config.fees)
+                ? legProfitPct(legRefPrice(leg), formatPrice(at), leg.type, config.asset, openQty, config.fees)
                 : movePct(at);
             const ok = profitAt(close).gte(need) || (hasRange && profitAt(extreme).gte(need));
             const targetText =
               rule.kind === "profit"
-                ? positionProfitPrice(leg.price, need.toString(), leg.type, config.asset, config.quantity, config.fees)
+                ? positionProfitPrice(legRefPrice(leg), need.toString(), leg.type, config.asset, openQty, config.fees)
                 : null;
             const target = targetText ? D(targetText) : exitTargetPrice(openPrice, need, leg.type, config.asset);
             return {
@@ -1767,7 +2138,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     i: number,
     held: number,
   ): { reason: string; price: string; time: string } | null => {
-    const openPrice = D(leg.price);
+    const openPrice = D(legRefPrice(leg));
+    const openQty = legQtyText(leg);
     const legacyStopCooldown = config.stopCooldownBars ?? 2;
     for (const src of pathSources) {
       const ids = src.slice(i);
@@ -1806,9 +2178,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               } else if (rule.kind === "profit") {
                 const need = rule.threshold!;
                 const profitAt = (at: Decimal) =>
-                  legProfitPct(leg.price, formatPrice(at), leg.type, config.asset, config.quantity, config.fees);
+                  legProfitPct(legRefPrice(leg), formatPrice(at), leg.type, config.asset, openQty, config.fees);
                 const hitNow = profitAt(close).gte(need) || (hasFav && profitAt(fav).gte(need));
-                const tgtText = positionProfitPrice(leg.price, need.toString(), leg.type, config.asset, config.quantity, config.fees);
+                const tgtText = positionProfitPrice(legRefPrice(leg), need.toString(), leg.type, config.asset, openQty, config.fees);
                 if (hitNow && tgtText) {
                   ok = true;
                   moveFill = hasFav ? fillTouch(D(tgtText), leg.type === "forward" ? "up" : "down") : formatPrice(close);
@@ -1834,7 +2206,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             if (!fill) continue;
             const labels: Record<AutoRuleKind, string> = {
               change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
-              time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓",
+              time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓", batchOpen: "分批开仓",
               move: "达到涨跌幅度", profit: "盈利", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
               stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
             };
@@ -1875,7 +2247,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     avg: Decimal,
   ): EntryHit | null => {
     // Legacy global windows gate every mode; rule definitions carry their own.
-    if (!entryCompositeMode && entryRanges.length && !inWindows(points[i].time, entryRanges, true))
+    if (!entryCompositeMode && entryRanges.length && !inWindows(liveWindowTime(i), entryRanges, true))
       return null;
     const extreme = type === "forward" ? barLowPx(i) : barHighPx(i);
     const change = changeAt(i, extreme);
@@ -2129,9 +2501,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (entryCompositeMode) {
       const labels: Record<AutoEntryRuleKind, string> = {
         change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
-        streak: "连续涨跌", deadline: "截止时间",
+        streak: "连续涨跌", deadline: "截止时间", batchOpen: "分批开仓",
       };
-      for (const group of entryGroups) {
+      const matchEntryGroup = (group: CompiledGroup, prefix: string): EntryHit | null => {
         const groupRules = entryRulesOf(group);
         const groupName = () => {
           const defaultName = groupRules
@@ -2145,6 +2517,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             .join(group.logic === "and" ? "且" : "或");
           return group.name?.trim() || defaultName;
         };
+        if (!groupRules.length) return null;
         const hasDeviation = groupRules.some((r) => r.kind === "deviation");
         const groupWindowRanges =
           group.logic === "and"
@@ -2209,7 +2582,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           const timeOk =
             devView && hasDeviation && group.logic === "and"
               ? devView.ids.some((j) => inWindows(devView.source.points[j].time, rule.ranges, true))
-              : inWindows(points[i].time, rule.ranges, true);
+              : inWindows(liveWindowTime(i), rule.ranges, true);
           return {
             kind: rule.kind,
             ok: timeOk,
@@ -2220,13 +2593,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           };
         });
         const passed = checks.filter((c) => c.ok);
-        if (group.logic === "and" ? passed.length !== checks.length : !passed.length) continue;
+        if (group.logic === "and" ? passed.length !== checks.length : !passed.length) return null;
         const directional = checks.some(
           (c) => c.kind === "change" || c.kind === "deviation" || c.kind === "streak",
         );
         const passedVolumeOrTime = passed.filter((c) => c.kind === "volume" || c.kind === "time");
         if (!directional && passedVolumeOrTime.length === passed.length) {
-          if (!volumeDirectionOk) continue;
+          if (!volumeDirectionOk) return null;
           passed[passed.length - 1].reason += type === "forward" ? "·当根下跌" : "·当根上涨";
         }
         const name = groupName();
@@ -2242,10 +2615,10 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
                 triggers,
                 groupWindowRanges,
               );
-              if (!matched) continue;
+              if (!matched) return null;
               return {
                 reasons: [
-                  `组[${name}]`,
+                  `${prefix}[${name}]`,
                   ...used.map((c) =>
                     c.kind === "deviation" ? `偏离${matched.devPct.toFixed(2)}%` : c.reason,
                   ),
@@ -2257,7 +2630,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               };
             }
             return {
-              reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+              reasons: [`${prefix}[${name}]`, ...used.map((c) => c.reason)],
               fill: formatPrice(price),
               triggers: [],
               logic: group.logic,
@@ -2273,7 +2646,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             const staticLoc = locateStaticOnView(devView, triggers, "or");
             if (earliestDev && (!staticLoc || earliestDev.entryPath < staticLoc.entryPath)) {
               return {
-                reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+                reasons: [`${prefix}[${name}]`, ...used.map((c) => c.reason)],
                 fill: earliestDev.fill,
                 triggers: [],
                 logic: group.logic,
@@ -2282,7 +2655,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             }
             if (staticLoc) {
               return {
-                reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+                reasons: [`${prefix}[${name}]`, ...used.map((c) => c.reason)],
                 fill: staticLoc.fill,
                 triggers,
                 logic: group.logic,
@@ -2293,9 +2666,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         }
         if (devView && groupWindowRanges.length && triggers.length) {
           const located = locateStaticOnView(devView, triggers, group.logic, groupWindowRanges);
-          if (!located) continue;
+          if (!located) return null;
           return {
-            reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+            reasons: [`${prefix}[${name}]`, ...used.map((c) => c.reason)],
             fill: located.fill,
             triggers,
             logic: group.logic,
@@ -2304,11 +2677,24 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           };
         }
         return {
-          reasons: [`组[${name}]`, ...used.map((c) => c.reason)],
+          reasons: [`${prefix}[${name}]`, ...used.map((c) => c.reason)],
           fill: entryFillFromTriggers(type, i, triggers, group.logic),
           triggers,
           logic: group.logic,
           ...(groupWindowRanges.length ? { timeRanges: groupWindowRanges } : {}),
+        };
+      };
+      const globalGate = globalEntryGroup ? matchEntryGroup(globalEntryGroup, "全局开仓") : null;
+      if (globalEntryGroup && !globalGate) return null;
+      for (const group of entryGroups) {
+        const hit = matchEntryGroup(group, "组");
+        if (!hit) continue;
+        if (!globalGate) return hit;
+        const timeRanges = [...(globalGate.timeRanges ?? []), ...(hit.timeRanges ?? [])];
+        return {
+          ...hit,
+          reasons: [...globalGate.reasons, ...hit.reasons],
+          ...(timeRanges.length ? { timeRanges } : {}),
         };
       }
       return null;
@@ -2362,14 +2748,24 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const compiledGroupsAll: CompiledGroup[] = [
     ...(rules.groups ?? []).map((group, index) => ({ group, source: "entry" as const, index })),
     ...(config.exitGroups ?? []).map((group, index) => ({ group, source: "exit" as const, index })),
+    ...(config.globalEntry?.rules?.length
+      ? [{ group: { ...config.globalEntry, type: "entry" as const }, source: "globalEntry" as const, index: 0 }]
+      : []),
+    ...(config.globalExit?.rules?.length
+      ? [{ group: { ...config.globalExit, type: "exit" as const }, source: "globalExit" as const, index: 0 }]
+      : []),
   ]
     .filter(({ group }) => group?.rules?.length && group.enabled !== false)
     .map(({ group, source, index }) => {
       const rules: CompiledRule[] = group.rules!.map((rule, ruleIndex) => {
         const label =
-          source === "entry"
-            ? `规则组${index + 1}规则${ruleIndex + 1}`
-            : `平仓规则组${index + 1}规则${ruleIndex + 1}`;
+          source === "globalEntry"
+            ? `全局开仓规则${ruleIndex + 1}`
+            : source === "globalExit"
+              ? `平仓全局规则${ruleIndex + 1}`
+              : source === "entry"
+                ? `规则组${index + 1}规则${ruleIndex + 1}`
+                : `平仓规则组${index + 1}规则${ruleIndex + 1}`;
         const isTime = rule.kind === "time" || rule.kind === "exitTime";
         const numeric =
           rule.kind === "change" ||
@@ -2409,8 +2805,10 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       });
       return {
         logic: group.logic,
-        name: group.name?.trim() || undefined,
-        scope: (group.type ?? (source === "entry" ? "entry" : "exit")) as AutoRuleScope,
+        name:
+          group.name?.trim() ||
+          (source === "globalEntry" ? "全局开仓" : source === "globalExit" ? "全局平仓" : undefined),
+        scope: (group.type ?? (source === "entry" || source === "globalEntry" ? "entry" : "exit")) as AutoRuleScope,
         rules,
         source,
         index,
@@ -2421,15 +2819,24 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   const entryRulesOf = (group: CompiledGroup): CompiledRule[] =>
     group.rules.filter(
       (rule) =>
-        rule.kind !== "deadline" && scopeAllows(rule.scope, "entry") && entryCapableKind(rule.kind),
+        signalEntryKind(rule.kind) && scopeAllows(rule.scope, "entry"),
     );
   const exitRulesOf = (group: CompiledGroup): CompiledRule[] =>
     group.rules.filter((rule) => rule.kind !== "deadline" && scopeAllows(rule.scope, "exit"));
   const entryGroups = compiledGroupsAll.filter(
-    (group) => scopeAllows(group.scope, "entry") && entryRulesOf(group).length > 0,
+    (group) =>
+      group.source !== "globalEntry" &&
+      group.source !== "globalExit" &&
+      scopeAllows(group.scope, "entry") &&
+      entryRulesOf(group).length > 0,
   );
+  const globalEntryGroup =
+    compiledGroupsAll.find((group) => group.source === "globalEntry" && entryRulesOf(group).length > 0) ?? null;
   const exitGroups = compiledGroupsAll.filter(
-    (group) => scopeAllows(group.scope, "exit") && exitRulesOf(group).length > 0,
+    (group) =>
+      group.source !== "globalEntry" &&
+      scopeAllows(group.scope, "exit") &&
+      exitRulesOf(group).length > 0,
   );
   const entryCompositeMode =
     (rules.groups ?? []).some((group) => group?.rules?.length) ||
@@ -2438,7 +2845,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     );
   /** Entry-side "force close by this clock time" rules; the earliest wins. */
   const deadlineRules = compiledGroupsAll
-    .filter((group) => scopeAllows(group.scope, "entry"))
+    .filter((group) => group.source !== "globalExit" && scopeAllows(group.scope, "entry"))
     .flatMap((group) => group.rules)
     .filter((rule) => rule.kind === "deadline");
   const deadlineMinute = deadlineRules.length
@@ -2452,7 +2859,15 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       (group) => group?.rules?.length && scopeAllows(group.type ?? "entry", "exit"),
     );
   /** Per-rule stagnation state, reset whenever a new leg opens. */
-  const exitStates = new Map<object, { seen: boolean; count: number }>();
+  const exitStatesByCycle = new Map<number, Map<object, { seen: boolean; count: number }>>();
+  const exitStatesOf = (cycle: number) => {
+    let states = exitStatesByCycle.get(cycle);
+    if (!states) {
+      states = new Map();
+      exitStatesByCycle.set(cycle, states);
+    }
+    return states;
+  };
   /** A configured calendar-day exit replaces the session-end force-close,
    * allowing an open leg to be carried over trading days (overnight). */
   const overnightExit = exitGroups.some((group) =>
@@ -2492,9 +2907,9 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     if (entryCompositeMode) {
         const labels: Record<AutoEntryRuleKind, string> = {
           change: "涨跌", volume: "量", deviation: "偏离", time: "时间", streak: "连续",
-          deadline: "截止时间",
+          deadline: "截止时间", batchOpen: "分批开仓",
         };
-      const groupDetails = entryGroups.map((group) => {
+      const groupDetails = [...(globalEntryGroup ? [globalEntryGroup] : []), ...entryGroups].map((group) => {
         const checks = entryRulesOf(group).map((rule) => {
           let ok: boolean;
           let text: string;
@@ -2527,7 +2942,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             ok = !!info && (info.up || info.down) && info.pct.abs().gte(rule.threshold!);
             text = `${name}${info ? (info.up ? "涨" : info.down ? "跌" : "—") + info.pct.toFixed(2) : "无"}%/${rule.threshold}%/${bars}根·${streakPeriodLabel(rule.period)}`;
           } else {
-            ok = inWindows(p.time, rule.ranges, true);
+            ok = inWindows(liveWindowTime(i), rule.ranges, true);
             text = `${name}${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
           }
           return `${text}${ok ? "✓" : "✗"}`;
@@ -2539,7 +2954,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       });
       detailParts.push(
         groupDetails.length
-          ? `规则组 ${groupDetails.map((g) => g.text).join(" | ")} 任一组命中`
+          ? `${globalEntryGroup ? "全局开仓且" : ""}规则组 ${groupDetails.map((g) => g.text).join(" | ")} 任一组命中`
           : "规则组无可用规则",
       );
       // The log's ✓ above is a direction-free value check; the real signal is
@@ -2641,7 +3056,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       );
     if (entryRanges.length)
       detailParts.push(
-        `开仓时段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join(",") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`} ${inWindows(p.time, entryRanges, true) ? "✓" : "✗"}`,
+        `开仓时段 ${windowTexts.length ? windowTexts.map(timeWindowLabel).join(",") : `${formatClock(timeFrom)}–${formatClock(timeTo)}`} ${inWindows(liveWindowTime(i), entryRanges, true) ? "✓" : "✗"}`,
       );
     const barClockMinutes = barClock(p.time);
     const deadlineHit =
@@ -2663,270 +3078,283 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     let exitDetail: string | null = null;
     let closedThisBar = false;
 
-    if (open) {
+    if (legs.length) {
+      for (const leg of [...legs]) {
+      open = leg;
+      favorableSeen = leg.favorableSeen ?? false;
+      stagnationCount = leg.stagnationCount ?? 0;
       const held = i - open.index;
-      // Gate on per-share percent move, not absolute yuan: gross ≈ move% ×
-      // price × quantity, so a larger T quantity produces a larger profit.
-      // Real K-lines carry high/low: a standing exit order can fill intrabar
-      // even when the bar's close never reached the target.
-      const openPrice = D(open.price);
-      const extremeText = open.type === "forward" ? p.high : p.low;
-      const hasRange = extremeText != null && extremeText !== "";
-      const extreme = hasRange ? D(extremeText!) : price;
-      const movePct = (at: Decimal) =>
-        open!.type === "forward"
-          ? at.minus(openPrice).div(openPrice).mul(100)
-          : openPrice.minus(at).div(openPrice).mul(100);
-      const closeHit = movePct(price).gte(minMove);
-      const intrabarHit = hasRange && movePct(extreme).gte(minMove);
-      const thresholdHit = closeHit || intrabarHit;
-      const target = exitTargetPrice(openPrice, minMove, open.type, config.asset);
-      const liveExitFill = (trigger: Decimal, side: "up" | "down") => {
-        const filled = touchFillPrice(trigger, barOpenPx(i), barHighPx(i), barLowPx(i), side);
-        return formatPrice(filled ?? trigger);
-      };
-      const exitParts: string[] = [];
-      if (hasRange)
-        exitParts.push(`盘中${open.type === "forward" ? "最高" : "最低"} ${extreme.toFixed(
-          config.asset === "stock" ? 2 : 3,
-        )}/目标 ${target.toFixed(config.asset === "stock" ? 2 : 3)} ${movePct(extreme).gte(minMove) ? "✓" : "✗"}`);
-
-      // Adverse stop: check the bar's opposite extreme so a stop cannot be
-      // hidden by a favourable close. Both touch and fill round against us.
-      const adverseText = open.type === "forward" ? p.low : p.high;
-      const hasAdverse = adverseText != null && adverseText !== "";
-      const adverse = hasAdverse ? D(adverseText!) : price;
-      const stopTarget = stopEnabled
-        ? exitTargetPrice(openPrice, stopPct, open.type, config.asset, true)
-        : null;
-      const legacyStopCooldown = config.stopCooldownBars ?? 2;
-      const stopHit =
-        stopEnabled &&
-        held >= legacyStopCooldown &&
-        movePct(adverse).lte(stopPct.neg());
-      if (stopEnabled && stopTarget)
-        exitParts.push(
-          `止损${open.type === "forward" ? "最低" : "最高"} ${adverse.toFixed(
-            config.asset === "stock" ? 2 : 3,
-          )}/目标 ${stopTarget.toFixed(config.asset === "stock" ? 2 : 3)} ${stopHit ? "✓" : "✗"}`,
-        );
-
-      // Profit-protection rule: from the Nth bar after the open, once an
-      // intrabar price better than the open price has appeared, count bars
-      // that fail to reach the movePercent target; close on X consecutive ones.
-      let stagnationHit = false;
-      if (stagnation && held >= stagnation.startBar) {
-        const inProfit =
-          open!.type === "forward" ? extreme.gt(openPrice) : extreme.lt(openPrice);
-        if (inProfit) favorableSeen = true;
-        const reached = movePct(extreme).gte(minMove) || movePct(price).gte(minMove);
-        stagnationCount = favorableSeen && !reached ? stagnationCount + 1 : 0;
-        stagnationHit =
-          favorableSeen && stagnationCount >= stagnation.bars && !thresholdHit && !stopHit;
-        exitParts.push(
-          `盈利回落 ${stagnationCount}/${stagnation.bars}${favorableSeen ? "" : "（未出现盈利价）"}`,
-        );
-      }
-      // Independent exit rule groups: OR between groups, each group uses its
-      // own AND/OR logic. A matched group decides the close reason and fill;
-      // the session-end force-close stays a global hard condition.
-      let groupReason: string | null = null;
-      let groupExitPrice: string | null = null;
-      if (exitCompositeMode) {
-        const digits = config.asset === "stock" ? 2 : 3;
-        const labels: Record<AutoRuleKind, string> = {
-          change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
-          time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓",
-          move: "达到涨跌幅度", profit: "盈利", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
-          stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
+        // Gate on per-share percent move, not absolute yuan: gross ≈ move% ×
+        // price × quantity, so a larger T quantity produces a larger profit.
+        // Real K-lines carry high/low: a standing exit order can fill intrabar
+        // even when the bar's close never reached the target.
+        const openPrice = D(legRefPrice(open));
+        const openQty = legQtyText(open);
+        const extremeText = open.type === "forward" ? p.high : p.low;
+        const hasRange = extremeText != null && extremeText !== "";
+        const extreme = hasRange ? D(extremeText!) : price;
+        const movePct = (at: Decimal) =>
+          open!.type === "forward"
+            ? at.minus(openPrice).div(openPrice).mul(100)
+            : openPrice.minus(at).div(openPrice).mul(100);
+        const closeHit = movePct(price).gte(minMove);
+        const intrabarHit = hasRange && movePct(extreme).gte(minMove);
+        const thresholdHit = closeHit || intrabarHit;
+        const target = exitTargetPrice(openPrice, minMove, open.type, config.asset);
+        const liveExitFill = (trigger: Decimal, side: "up" | "down") => {
+          const filled = touchFillPrice(trigger, barOpenPx(i), barHighPx(i), barLowPx(i), side);
+          return formatPrice(filled ?? trigger);
         };
-        const detailGroups: string[] = [];
-        for (let gi = 0; gi < exitGroups.length; gi++) {
-          const group = exitGroups[gi];
-          const checks = exitRulesOf(group).map((rule) => {
-            let ok = false;
-            let stopFill: string | null = null;
-            let moveFill: string | null = null;
-            let text = "";
-            if (rule.kind === "move") {
-              const need = rule.threshold!;
-              const closeOk = movePct(price).gte(need);
-              const intrabar = hasRange && movePct(extreme).gte(need);
-              ok = closeOk || intrabar;
-              const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset);
-              if (ok)
-                moveFill = hasRange
-                  ? liveExitFill(tgt, open!.type === "forward" ? "up" : "down")
-                  : price.toFixed(digits);
-              text = `浮度${movePct(hasRange ? extreme : price).toFixed(2)}%/${need}%`;
-            } else if (rule.kind === "profit") {
-              const need = rule.threshold!;
-              const profitAt = (at: Decimal) =>
-                legProfitPct(open!.price, formatPrice(at), open!.type, config.asset, config.quantity, config.fees);
-              const closeOk = profitAt(price).gte(need);
-              const intrabar = hasRange && profitAt(extreme).gte(need);
-              ok = closeOk || intrabar;
-              const targetText = positionProfitPrice(
-                open!.price,
-                need.toString(),
-                open!.type,
-                config.asset,
-                config.quantity,
-                config.fees,
-              );
-              if (ok && targetText)
-                moveFill = hasRange
-                  ? liveExitFill(D(targetText), open!.type === "forward" ? "up" : "down")
-                  : price.toFixed(digits);
-              else ok = false;
-              text = `盈利${profitAt(hasRange ? extreme : price).toFixed(2)}%/${need}%`;
-            } else if (rule.kind === "stop") {
-              const need = rule.threshold!;
-              const cooled = held >= rule.stopCooldown;
-              ok = cooled && movePct(adverse).lte(need.neg());
-              const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset, true);
-              if (ok)
-                stopFill = hasAdverse
-                  ? liveExitFill(tgt, open!.type === "forward" ? "down" : "up")
-                  : price.toFixed(digits);
-              text = cooled
-                ? `止损${movePct(adverse).toFixed(2)}%/-${need}%`
-                : `止损冷却${held}/${rule.stopCooldown}根`;
-            } else if (rule.kind === "exitTime" || rule.kind === "time") {
-              ok = inWindows(p.time, rule.ranges, false);
-              text = `时间${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
-            } else if (rule.kind === "hold") {
-              ok = held >= rule.bars;
-              text = `持有${held}/${rule.bars}根`;
-            } else if (rule.kind === "holdDays") {
-              const days = elapsedCalendarDays(open!.time, p.time);
-              ok = days >= rule.bars;
-              text = `持有${days}/${rule.bars}天`;
-            } else if (rule.kind === "change") {
-              const favorable = open!.type === "forward" ? changeAt(i, barHighPx(i)) : changeAt(i, barLowPx(i));
-              const barMove = favorable ? (open!.type === "forward" ? favorable : favorable.neg()) : null;
-              const need = rule.threshold!;
-              ok = barMove !== null && barMove.gte(need);
-              text = `涨跌${favorable ? favorable.abs().toFixed(2) : "无"}%/${need}%`;
-            } else if (rule.kind === "volume") {
-              const need = rule.threshold!;
-              ok = times !== null && times.gte(need);
-              text = `量${times ? times.toFixed(2) : "无"}/${need}倍`;
-            } else if (rule.kind === "deviation") {
-              const need = rule.threshold!;
-              const devMove = open!.type === "forward" ? deviationPct : deviationPct.neg();
-              ok = devMove.gte(need);
-              text = `偏离${deviationPct.toFixed(2)}%/${need}%`;
-            } else if (rule.kind === "streak") {
-              const bars = rule.bars || 3;
-              const info = streakInfo(i, bars, rule.period);
-              const need = rule.threshold!;
-              // Exit on a favourable streak: up closes a long, down closes a short.
-              const directionOk = open!.type === "forward" ? info?.up : info?.down;
-              ok = !!directionOk && info!.pct.abs().gte(need);
-              text = `连续${open!.type === "forward" ? "涨" : "跌"}${bars}根${info ? info.pct.toFixed(2) : "无"}%/${need}%`;
-            } else {
-              const state = exitStates.get(rule) ?? { seen: false, count: 0 };
-              if (held >= rule.startBar) {
-                const inProfit =
-                  open!.type === "forward" ? extreme.gt(openPrice) : extreme.lt(openPrice);
-                if (inProfit) state.seen = true;
-                const reached = movePct(extreme).gte(minMove) || movePct(price).gte(minMove);
-                state.count = state.seen && !reached ? state.count + 1 : 0;
-                ok = state.seen && state.count >= rule.bars;
-              }
-              exitStates.set(rule, state);
-              text = `盈利回落${state.count}/${rule.bars}${state.seen ? "" : "（未出现盈利价）"}`;
-            }
-            return {
-              rule,
-              ok,
-              text,
-              stopFill,
-              moveFill,
-              label: rule.name || labels[rule.kind],
-            };
-          });
-          const passed = checks.filter((c) => c.ok);
-          const hit = group.logic === "and" ? passed.length === checks.length : passed.length > 0;
-          detailGroups.push(
-            `${checks.map((c) => `${c.label}${c.ok ? "✓" : "✗"}`).join(group.logic === "and" ? "且" : "或")}=>${hit ? "✓" : "✗"}`,
+        const exitParts: string[] = [];
+        if (hasRange)
+          exitParts.push(`盘中${open.type === "forward" ? "最高" : "最低"} ${extreme.toFixed(
+            config.asset === "stock" ? 2 : 3,
+          )}/目标 ${target.toFixed(config.asset === "stock" ? 2 : 3)} ${movePct(extreme).gte(minMove) ? "✓" : "✗"}`);
+
+        // Adverse stop: check the bar's opposite extreme so a stop cannot be
+        // hidden by a favourable close. Both touch and fill round against us.
+        const adverseText = open.type === "forward" ? p.low : p.high;
+        const hasAdverse = adverseText != null && adverseText !== "";
+        const adverse = hasAdverse ? D(adverseText!) : price;
+        const stopTarget = stopEnabled
+          ? exitTargetPrice(openPrice, stopPct, open.type, config.asset, true)
+          : null;
+        const legacyStopCooldown = config.stopCooldownBars ?? 2;
+        const stopHit =
+          stopEnabled &&
+          held >= legacyStopCooldown &&
+          movePct(adverse).lte(stopPct.neg());
+        if (stopEnabled && stopTarget)
+          exitParts.push(
+            `止损${open.type === "forward" ? "最低" : "最高"} ${adverse.toFixed(
+              config.asset === "stock" ? 2 : 3,
+            )}/目标 ${stopTarget.toFixed(config.asset === "stock" ? 2 : 3)} ${stopHit ? "✓" : "✗"}`,
           );
-          if (hit && !groupReason) {
-            const shown = group.logic === "and" ? checks : passed;
-            const groupPrefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
-            groupReason = `${groupPrefix}[${shown.map((c) => c.label).join(group.logic === "and" ? "且" : "或")}]`;
-            // Worst-case fill first: a stop target beats an intrabar profit target.
-            groupExitPrice = passed.find((c) => c.stopFill)?.stopFill
-              ?? passed.find((c) => c.moveFill)?.moveFill
-              ?? null;
-          }
+
+        // Profit-protection rule: from the Nth bar after the open, once an
+        // intrabar price better than the open price has appeared, count bars
+        // that fail to reach the movePercent target; close on X consecutive ones.
+        let stagnationHit = false;
+        if (stagnation && held >= stagnation.startBar) {
+          const inProfit =
+            open!.type === "forward" ? extreme.gt(openPrice) : extreme.lt(openPrice);
+          if (inProfit) favorableSeen = true;
+          const reached = movePct(extreme).gte(minMove) || movePct(price).gte(minMove);
+          stagnationCount = favorableSeen && !reached ? stagnationCount + 1 : 0;
+          stagnationHit =
+            favorableSeen && stagnationCount >= stagnation.bars && !thresholdHit && !stopHit;
+          exitParts.push(
+            `盈利回落 ${stagnationCount}/${stagnation.bars}${favorableSeen ? "" : "（未出现盈利价）"}`,
+          );
         }
-        exitParts.push(`平仓规则组 ${detailGroups.join(" | ")} 任一组命中`);
-      }
-      exitDetail = exitParts.length ? exitParts.join(" · ") : null;
-      if (exitDetail) detailParts.push(exitDetail);
+        // Independent exit rule groups: OR between groups, each group uses its
+        // own AND/OR logic. A matched group decides the close reason and fill;
+        // the session-end force-close stays a global hard condition.
+        let groupReason: string | null = null;
+        let groupExitPrice: string | null = null;
+        if (exitCompositeMode) {
+          const digits = config.asset === "stock" ? 2 : 3;
+          const labels: Record<AutoRuleKind, string> = {
+            change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
+            time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓", batchOpen: "分批开仓",
+            move: "达到涨跌幅度", profit: "盈利", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
+            stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
+          };
+          const detailGroups: string[] = [];
+          for (let gi = 0; gi < exitGroups.length; gi++) {
+            const group = exitGroups[gi];
+            const checks = exitRulesOf(group).map((rule) => {
+              let ok = false;
+              let stopFill: string | null = null;
+              let moveFill: string | null = null;
+              let text = "";
+              if (rule.kind === "move") {
+                const need = rule.threshold!;
+                const closeOk = movePct(price).gte(need);
+                const intrabar = hasRange && movePct(extreme).gte(need);
+                ok = closeOk || intrabar;
+                const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset);
+                if (ok)
+                  moveFill = hasRange
+                    ? liveExitFill(tgt, open!.type === "forward" ? "up" : "down")
+                    : price.toFixed(digits);
+                text = `浮度${movePct(hasRange ? extreme : price).toFixed(2)}%/${need}%`;
+              } else if (rule.kind === "profit") {
+                const need = rule.threshold!;
+                const profitAt = (at: Decimal) =>
+                  legProfitPct(legRefPrice(open!), formatPrice(at), open!.type, config.asset, openQty, config.fees);
+                const closeOk = profitAt(price).gte(need);
+                const intrabar = hasRange && profitAt(extreme).gte(need);
+                ok = closeOk || intrabar;
+                const targetText = positionProfitPrice(
+                  legRefPrice(open!),
+                  need.toString(),
+                  open!.type,
+                  config.asset,
+                  openQty,
+                  config.fees,
+                );
+                if (ok && targetText)
+                  moveFill = hasRange
+                    ? liveExitFill(D(targetText), open!.type === "forward" ? "up" : "down")
+                    : price.toFixed(digits);
+                else ok = false;
+                text = `盈利${profitAt(hasRange ? extreme : price).toFixed(2)}%/${need}%`;
+              } else if (rule.kind === "stop") {
+                const need = rule.threshold!;
+                const cooled = held >= rule.stopCooldown;
+                ok = cooled && movePct(adverse).lte(need.neg());
+                const tgt = exitTargetPrice(openPrice, need, open!.type, config.asset, true);
+                if (ok)
+                  stopFill = hasAdverse
+                    ? liveExitFill(tgt, open!.type === "forward" ? "down" : "up")
+                    : price.toFixed(digits);
+                text = cooled
+                  ? `止损${movePct(adverse).toFixed(2)}%/-${need}%`
+                  : `止损冷却${held}/${rule.stopCooldown}根`;
+              } else if (rule.kind === "exitTime" || rule.kind === "time") {
+                ok = inWindows(p.time, rule.ranges, false);
+                text = `时间${parseTimeWindows(rule.windows).map(timeWindowLabel).join(",") || "未设置"}`;
+              } else if (rule.kind === "hold") {
+                ok = held >= rule.bars;
+                text = `持有${held}/${rule.bars}根`;
+              } else if (rule.kind === "holdDays") {
+                const days = elapsedCalendarDays(open!.time, p.time);
+                ok = days >= rule.bars;
+                text = `持有${days}/${rule.bars}天`;
+              } else if (rule.kind === "change") {
+                const favorable = open!.type === "forward" ? changeAt(i, barHighPx(i)) : changeAt(i, barLowPx(i));
+                const barMove = favorable ? (open!.type === "forward" ? favorable : favorable.neg()) : null;
+                const need = rule.threshold!;
+                ok = barMove !== null && barMove.gte(need);
+                text = `涨跌${favorable ? favorable.abs().toFixed(2) : "无"}%/${need}%`;
+              } else if (rule.kind === "volume") {
+                const need = rule.threshold!;
+                ok = times !== null && times.gte(need);
+                text = `量${times ? times.toFixed(2) : "无"}/${need}倍`;
+              } else if (rule.kind === "deviation") {
+                const need = rule.threshold!;
+                const devMove = open!.type === "forward" ? deviationPct : deviationPct.neg();
+                ok = devMove.gte(need);
+                text = `偏离${deviationPct.toFixed(2)}%/${need}%`;
+              } else if (rule.kind === "streak") {
+                const bars = rule.bars || 3;
+                const info = streakInfo(i, bars, rule.period);
+                const need = rule.threshold!;
+                // Exit on a favourable streak: up closes a long, down closes a short.
+                const directionOk = open!.type === "forward" ? info?.up : info?.down;
+                ok = !!directionOk && info!.pct.abs().gte(need);
+                text = `连续${open!.type === "forward" ? "涨" : "跌"}${bars}根${info ? info.pct.toFixed(2) : "无"}%/${need}%`;
+              } else {
+                const state = exitStatesOf(open!.cycle).get(rule) ?? { seen: false, count: 0 };
+                if (held >= rule.startBar) {
+                  const inProfit =
+                    open!.type === "forward" ? extreme.gt(openPrice) : extreme.lt(openPrice);
+                  if (inProfit) state.seen = true;
+                  const reached = movePct(extreme).gte(minMove) || movePct(price).gte(minMove);
+                  state.count = state.seen && !reached ? state.count + 1 : 0;
+                  ok = state.seen && state.count >= rule.bars;
+                }
+                exitStatesOf(open!.cycle).set(rule, state);
+                text = `盈利回落${state.count}/${rule.bars}${state.seen ? "" : "（未出现盈利价）"}`;
+              }
+              return {
+                rule,
+                ok,
+                text,
+                stopFill,
+                moveFill,
+                label: rule.name || labels[rule.kind],
+              };
+            });
+            const passed = checks.filter((c) => c.ok);
+            const hit = group.logic === "and" ? passed.length === checks.length : passed.length > 0;
+            detailGroups.push(
+              `${checks.map((c) => `${c.label}${c.ok ? "✓" : "✗"}`).join(group.logic === "and" ? "且" : "或")}=>${hit ? "✓" : "✗"}`,
+            );
+            if (hit && !groupReason) {
+              const shown = group.logic === "and" ? checks : passed;
+              const groupPrefix = group.name ? `组[${group.name}]` : `组${gi + 1}`;
+              groupReason = `${groupPrefix}[${shown.map((c) => c.label).join(group.logic === "and" ? "且" : "或")}]`;
+              // Worst-case fill first: a stop target beats an intrabar profit target.
+              groupExitPrice = passed.find((c) => c.stopFill)?.stopFill
+                ?? passed.find((c) => c.moveFill)?.moveFill
+                ?? null;
+            }
+          }
+          exitParts.push(`平仓规则组 ${detailGroups.join(" | ")} 任一组命中`);
+        }
+        exitDetail = exitParts.length ? exitParts.join(" · ") : null;
+        if (exitDetail) detailParts.push(exitDetail);
 
-      // Fill at the standing target price, clamped inside the bar's range so
-      // the simulated fill is actually attainable. A close-based hit keeps
-      // the original close-price exit.
-      let exitPrice = p.price;
-      if (stopHit && stopTarget) {
-        exitPrice = hasAdverse
-          ? liveExitFill(stopTarget, open.type === "forward" ? "down" : "up")
-          : formatPrice(stopTarget);
-      } else if (thresholdHit) {
-        exitPrice = hasRange
-          ? liveExitFill(target, open.type === "forward" ? "up" : "down")
-          : p.price;
-      }
+        // Fill at the standing target price, clamped inside the bar's range so
+        // the simulated fill is actually attainable. A close-based hit keeps
+        // the original close-price exit.
+        let exitPrice = p.price;
+        if (stopHit && stopTarget) {
+          exitPrice = hasAdverse
+            ? liveExitFill(stopTarget, open.type === "forward" ? "down" : "up")
+            : formatPrice(stopTarget);
+        } else if (thresholdHit) {
+          exitPrice = hasRange
+            ? liveExitFill(target, open.type === "forward" ? "up" : "down")
+            : p.price;
+        }
 
-      if (exitCompositeMode) exitPrice = groupExitPrice ?? p.price;
+        if (exitCompositeMode) exitPrice = groupExitPrice ?? p.price;
 
-      const exitWindowHit = inWindows(p.time, exitRanges, false) && !thresholdHit && !stopHit;
-      const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
-      const atEnd = isSessionEnd[i] && !live && !overnightExit;
-      const legacyReason = stopHit
-        ? "达到逆向止损"
-        : thresholdHit
-          ? intrabarHit
-            ? "达到涨跌幅度（盘中触价）"
-            : "达到涨跌幅度"
-        : exitWindowHit
-          ? "到达平仓时间"
-          : stagnationHit
-            ? `盈利回落平仓（连续${stagnation!.bars}根未达浮度）`
-            : timeStop
-              ? "时间止损"
-              : deadlineReason
-                ? deadlineReason
-                : atEnd
-                  ? closeAtDayEnd
-                  : null;
-      const reason = exitCompositeMode
-        ? groupReason ?? deadlineReason ?? (atEnd ? closeAtDayEnd : null)
-        : legacyReason;
-      if (reason) {
-        const intrabarExit = exitCompositeMode ? Boolean(groupReason) : (stopHit || thresholdHit);
-        const confirmed = !live && intrabarExit ? pathExitOnBar(open, i, held) : null;
-        const finalReason = confirmed?.reason ?? reason;
-        const finalPrice = confirmed?.price ?? exitPrice;
-        const finalTime = confirmed?.time;
-        closeLeg(p, i, avgText, finalReason, finalPrice, finalTime);
-        closed = finalReason;
-        closedThisBar = true;
+        const exitWindowHit = inWindows(p.time, exitRanges, false) && !thresholdHit && !stopHit;
+        const timeStop = config.maxHoldBars > 0 && held >= config.maxHoldBars;
+        const atEnd = isSessionEnd[i] && !live && !overnightExit;
+        const legacyReason = stopHit
+          ? "达到逆向止损"
+          : thresholdHit
+            ? intrabarHit
+              ? "达到涨跌幅度（盘中触价）"
+              : "达到涨跌幅度"
+          : exitWindowHit
+            ? "到达平仓时间"
+            : stagnationHit
+              ? `盈利回落平仓（连续${stagnation!.bars}根未达浮度）`
+              : timeStop
+                ? "时间止损"
+                : deadlineReason
+                  ? deadlineReason
+                  : atEnd
+                    ? closeAtDayEnd
+                    : null;
+        const reason = exitCompositeMode
+          ? groupReason ?? deadlineReason ?? (atEnd ? closeAtDayEnd : null)
+          : legacyReason;
+        if (reason && liveExitHeld(open)) {
+          detailParts.push("等待券商开仓成交，暂不平仓");
+        } else if (reason) {
+          const intrabarExit = exitCompositeMode ? Boolean(groupReason) : (stopHit || thresholdHit);
+          const confirmed = !live && intrabarExit ? pathExitOnBar(open, i, held) : null;
+          const finalReason = confirmed?.reason ?? reason;
+          const finalPrice = confirmed?.price ?? exitPrice;
+          const finalTime = confirmed?.time;
+          closeLeg(p, i, avgText, finalReason, finalPrice, finalTime);
+          exitStatesByCycle.delete(leg.cycle);
+          closed = finalReason;
+          closedThisBar = true;
+        } else if (legs.includes(leg)) {
+          leg.favorableSeen = favorableSeen;
+          leg.stagnationCount = stagnationCount;
+        }
       }
+      open = legs[0] ?? null;
     }
 
     const cooling = lastOpenIndex !== null && i < lastOpenIndex + openCooldown;
     const canOpen: boolean =
-      !open &&
+      !legs.length &&
       !closedThisBar &&
       !cooling &&
       (live || !isSessionEnd[i]) &&
       !lateBlocked &&
-      (config.maxCycles === 0 || cycleNo < config.maxCycles) &&
-      available.gte(qty);
+      (config.maxCycles === 0 || roundsStarted < config.maxCycles) &&
+      available.gte(firstQty);
     const forwardHit: EntryHit | null =
       canOpen && (config.direction === "both" || config.direction === "forward")
         ? entrySignal("forward", i, price, avg)
@@ -2950,12 +3378,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           ? config.liveExecutionTime
           : (entryLocated?.time ?? p.time);
       const buy = calculateFee({
-        asset: config.asset, side: "buy", price: fill, quantity: config.quantity, fees: config.fees,
+        asset: config.asset, side: "buy", price: fill, quantity: firstQtyText, fees: config.fees,
       });
       if (cash.gte(D(buy.cash))) {
         cash = cash.minus(D(buy.cash));
         cycleNo++;
-        exitStates.clear();
+        roundsStarted++;
+        exitStatesByCycle.clear();
         const openReason: string = `${forwardHit.reasons.join("·")}·正T买入`;
         open = {
           type: "forward",
@@ -2965,11 +3394,26 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           cycle: cycleNo,
           reason: openReason,
           ...(entryLocated?.period ? { openPathPeriod: entryLocated.period } : {}),
+          ...(batchPlan.length > 1
+            ? {
+                quantity: firstQtyText,
+                avgPrice: fill,
+                batches: 1,
+                batchCount: batchPlan.length,
+                lastBatchPrice: fill,
+                lastBatchIndex: i,
+                fills: [{ price: fill, quantity: firstQtyText, time: openTime }],
+              }
+            : {}),
         };
+        legs = [open];
+        batchFilled = batchPlan.length > 1 ? 1 : 0;
+        lastBatchPrice = fill;
+        lastBatchIndex = i;
         lastOpenIndex = i;
         action = "正T买入";
         trades.push({
-          index: i, time: openTime, side: "buy", price: fill, quantity: config.quantity,
+          index: i, time: openTime, side: "buy", price: fill, quantity: firstQtyText,
           avg: avgText, cycle: cycleNo,
           reason: openReason,
         });
@@ -2985,12 +3429,13 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
           ? config.liveExecutionTime
           : (entryLocated?.time ?? p.time);
       const sell = calculateFee({
-        asset: config.asset, side: "sell", price: fill, quantity: config.quantity, fees: config.fees,
+        asset: config.asset, side: "sell", price: fill, quantity: firstQtyText, fees: config.fees,
       });
       cash = cash.plus(D(sell.cash));
-      available = available.minus(qty);
+      available = available.minus(firstQty);
       cycleNo++;
-      exitStates.clear();
+      roundsStarted++;
+      exitStatesByCycle.clear();
       const openReason: string = `${reverseHit.reasons.join("·")}·反T卖出`;
       open = {
         type: "reverse",
@@ -3000,11 +3445,26 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
         cycle: cycleNo,
         reason: openReason,
         ...(entryLocated?.period ? { openPathPeriod: entryLocated.period } : {}),
+        ...(batchPlan.length > 1
+          ? {
+              quantity: firstQtyText,
+              avgPrice: fill,
+              batches: 1,
+              batchCount: batchPlan.length,
+              lastBatchPrice: fill,
+              lastBatchIndex: i,
+              fills: [{ price: fill, quantity: firstQtyText, time: openTime }],
+            }
+          : {}),
       };
+      legs = [open];
+      batchFilled = batchPlan.length > 1 ? 1 : 0;
+      lastBatchPrice = fill;
+      lastBatchIndex = i;
       lastOpenIndex = i;
       action = "反T卖出";
       trades.push({
-        index: i, time: openTime, side: "sell", price: fill, quantity: config.quantity,
+        index: i, time: openTime, side: "sell", price: fill, quantity: firstQtyText,
         avg: avgText, cycle: cycleNo,
         reason: openReason,
       });
@@ -3019,7 +3479,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       let profitTime: string | undefined;
       let sameBarText = "";
       if (live) {
-        const openPrice = D(opened.price);
+        const openPrice = D(legRefPrice(opened));
+        const openQty = legQtyText(opened);
         const extremeText = opened.type === "forward" ? p.high : p.low;
         const hasRange = extremeText != null && extremeText !== "";
         const extreme = hasRange ? D(extremeText!) : price;
@@ -3042,12 +3503,12 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
               const need = rule.threshold!;
               const profitAt = (at: Decimal) =>
                 rule.kind === "profit"
-                  ? legProfitPct(opened.price, formatPrice(at), opened.type, config.asset, config.quantity, config.fees)
+                  ? legProfitPct(legRefPrice(opened), formatPrice(at), opened.type, config.asset, openQty, config.fees)
                   : movePct(at);
               const ok = profitAt(price).gte(need) || (hasRange && profitAt(extreme).gte(need));
               const targetText =
                 rule.kind === "profit"
-                  ? positionProfitPrice(opened.price, need.toString(), opened.type, config.asset, config.quantity, config.fees)
+                  ? positionProfitPrice(legRefPrice(opened), need.toString(), opened.type, config.asset, openQty, config.fees)
                   : null;
               const target = targetText ? D(targetText) : exitTargetPrice(openPrice, need, opened.type, config.asset);
               return {
@@ -3089,12 +3550,17 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       }
       exitDetail = exitDetail ? `${exitDetail} · ${sameBarText}` : sameBarText;
       detailParts.push(sameBarText);
-      if (profitReason && profitPrice) {
+      if (profitReason && profitPrice && liveExitHeld(open)) {
+        detailParts.push("等待券商开仓成交，暂不平仓");
+      } else if (profitReason && profitPrice) {
         closeLeg(p, i, avgText, profitReason, profitPrice, profitTime);
         closed = profitReason;
         closedThisBar = true;
       }
     }
+
+    if (legs.length && !closedThisBar && tryAddBatches(i, p, price, avgText) && !action)
+      action = legs[0].type === "forward" ? "正T加仓" : "反T加仓";
 
     if (!action) {
       blocked = closedThisBar
@@ -3109,12 +3575,12 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
             ? `临近收盘（最后${lateBars}根）禁止开仓`
             : config.maxCycles !== 0 && cycleNo >= config.maxCycles
             ? "已达最多次数"
-            : available.lt(qty)
+            : available.lt(firstQty)
               ? "可做T数量不足（T+1）"
               : !forwardReasons && !reverseReasons
                 ? directionMiss
                   ? "涨跌方向与做T方向不符（正T需跌/反T需涨）"
-                  : entryRanges.length && !inWindows(p.time, entryRanges, true)
+                  : entryRanges.length && !inWindows(liveWindowTime(i), entryRanges, true)
                     ? "不在开仓时间段"
                     : "规则未同时满足"
                 : "现金不足";
@@ -3139,12 +3605,14 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     });
 
     let openLegValue = D(0);
-    if (open) {
-      const l = open;
-      openLegValue =
+    for (const l of legs) {
+      const heldQty = D(legQtyText(l));
+      const heldPrice = D(legRefPrice(l));
+      openLegValue = openLegValue.plus(
         l.type === "forward"
-          ? price.minus(D(l.price)).mul(qty)
-          : D(l.price).minus(price).mul(qty);
+          ? price.minus(heldPrice).mul(heldQty)
+          : heldPrice.minus(price).mul(heldQty),
+      );
     }
     equity.push({
       index: i,
@@ -3164,27 +3632,41 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     : cumulativeNet;
 
   const lastPoint = points[points.length - 1];
-  const openPosition: OpenPosition | null = open
-    ? {
-        cycle: open.cycle,
-        type: open.type,
-        quantity: config.quantity,
-        openTime: open.time,
-        openPrice: open.price,
-        lastTime: lastPoint.time,
-        lastPrice: lastPoint.price,
-        floating: floatingNet.toFixed(2),
-        calendarDays: elapsedCalendarDays(open.time, lastPoint.time),
-        openReason: open.reason,
-        reason: live
-          ? "实时模式中，等待平仓规则"
-          : overnightExit
-            ? "时间平仓可过夜，持有满规则天数前不平仓"
-            : config.lastSessionOpen
-              ? "最新交易日尚未收盘，继续持有"
-              : "尚未触发平仓规则",
-      }
-    : null;
+  const holdReason = live
+    ? "实时模式中，等待平仓规则"
+    : overnightExit
+      ? "时间平仓可过夜，持有满规则天数前不平仓"
+      : config.lastSessionOpen
+        ? "最新交易日尚未收盘，继续持有"
+        : "尚未触发平仓规则";
+  const toOpenPosition = (leg: OpenLeg): OpenPosition => {
+    const heldQty = D(legQtyText(leg));
+    const heldPrice = D(legRefPrice(leg));
+    const last = D(lastPoint.price);
+    const floating = leg.type === "forward"
+      ? last.minus(heldPrice).mul(heldQty)
+      : heldPrice.minus(last).mul(heldQty);
+    return {
+      cycle: leg.cycle,
+      type: leg.type,
+      quantity: legQtyText(leg),
+      openTime: leg.time,
+      openPrice: leg.price,
+      ...(leg.fills && leg.fills.length > 1
+        ? { avgOpenPrice: legRefPrice(leg), fills: leg.fills.map((fill) => ({ ...fill })) }
+        : leg.fills
+          ? { fills: leg.fills.map((fill) => ({ ...fill })) }
+          : {}),
+      lastTime: lastPoint.time,
+      lastPrice: lastPoint.price,
+      floating: floating.toFixed(2),
+      calendarDays: elapsedCalendarDays(leg.time, lastPoint.time),
+      openReason: leg.reason,
+      reason: holdReason,
+    };
+  };
+  const openPositions = legs.map(toOpenPosition);
+  const openPosition: OpenPosition | null = openPositions[0] ?? null;
 
   if (multiSession)
     notes.push(
@@ -3205,7 +3687,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   if (entryGroups.length) {
     const labels: Record<AutoEntryRuleKind, string> = {
       change: "涨跌幅", volume: "量倍数", deviation: "均价线偏离", time: "开仓时间",
-      streak: "连续涨跌", deadline: "截止时间平仓",
+      streak: "连续涨跌", deadline: "截止时间平仓", batchOpen: "分批开仓",
     };
     const text = entryGroups
       .map((group, index) => {
@@ -3262,7 +3744,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
   if (exitGroups.length) {
     const labels: Record<AutoRuleKind, string> = {
       change: "单K线涨跌幅", volume: "成交量放大倍数", deviation: "均价线偏离",
-      time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓",
+      time: "时间窗口", streak: "连续涨跌", deadline: "截止时间平仓", batchOpen: "分批开仓",
       move: "达到涨跌幅度", profit: "盈利", exitTime: "到达平仓时间", stagnation: "盈利回落平仓",
       stop: "达到逆向止损", hold: "时间止损", holdDays: "时间平仓（天）",
     };
@@ -3334,6 +3816,7 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
     trades,
     cycles,
     openPosition,
+    openPositions,
     equity,
     sessionEnds: breaks,
     diagnostics,
@@ -3364,7 +3847,12 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       cash: cash.toString(),
       available: available.toString(),
       cycleNo,
+      roundsStarted,
       open: open ? { ...open } : null,
+      opens: legs.map((item) => ({ ...item })),
+      batchFilled,
+      lastBatchPrice,
+      lastBatchIndex,
       cycles: cycles.map((cycle) => ({ ...cycle })),
       trades: trades.map((trade) => ({ ...trade })),
       cumulativeNet: cumulativeNet.toString(),
@@ -3385,8 +3873,14 @@ export function closeOpenLegAtPrice(
   closePrice: string,
   closeTime: string,
   closeReason = "手动平仓",
+  targetCycle?: number,
 ): AutoTResult | null {
-  const pos = result.openPosition;
+  const positions = result.openPositions?.length
+    ? result.openPositions
+    : result.openPosition
+      ? [result.openPosition]
+      : [];
+  const pos = targetCycle == null ? positions[0] : positions.find((item) => item.cycle === targetCycle);
   if (!pos) return null;
   let price: Decimal;
   try {
@@ -3404,42 +3898,27 @@ export function closeOpenLegAtPrice(
   const avg = openTrade?.avg ?? priceText;
   const tradeIndex =
     result.trades.length > 0 ? Math.max(...result.trades.map((t) => t.index)) + 1 : 0;
-  let gross: string;
-  let fees: string;
-  let net: string;
-  let side: "buy" | "sell";
-  if (pos.type === "forward") {
-    const trip = calculateRoundTrip({
-      asset: config.asset,
-      buyPrice: pos.openPrice,
-      sellPrice: priceText,
-      quantity: config.quantity,
-      fees: config.fees,
-    });
-    gross = trip.gross;
-    fees = trip.totalFees;
-    net = trip.net;
-    side = "sell";
-  } else {
-    const plan = estimatePlan({
-      asset: config.asset,
-      buyPrice: priceText,
-      sellPrice: pos.openPrice,
-      buyQty: config.quantity,
-      sellQty: config.quantity,
-      fees: config.fees,
-    });
-    gross = plan.gross;
-    fees = plan.fees;
-    net = plan.exactProfit;
-    side = "buy";
-  }
+  const fills = pos.fills?.length
+    ? pos.fills
+    : [{ price: pos.openPrice, quantity: pos.quantity || config.quantity, time: pos.openTime }];
+  const fillQty = fills.reduce((sum, fill) => sum.plus(fill.quantity), D(0)).toString();
+  const settled = settleOpenFills(pos.type, fills, priceText, config.asset, config.fees);
+  const gross = settled.gross;
+  const fees = settled.fees;
+  const net = settled.net;
+  const side: "buy" | "sell" = pos.type === "forward" ? "sell" : "buy";
   const cycle: SimCycle = {
     index: pos.cycle,
     type: pos.type,
-    quantity: pos.quantity,
+    quantity: fillQty,
     openTime: pos.openTime,
     openPrice: pos.openPrice,
+    ...(fills.length > 1
+      ? {
+          avgOpenPrice: pos.avgOpenPrice ?? averageFillPrice(fills, config.asset === "stock" ? 2 : 3),
+          fills: fills.map((fill) => ({ ...fill })),
+        }
+      : {}),
     closeTime,
     closePrice: priceText,
     gross,
@@ -3455,7 +3934,7 @@ export function closeOpenLegAtPrice(
       time: closeTime,
       side,
       price: priceText,
-      quantity: config.quantity,
+      quantity: fillQty,
       avg,
       cycle: pos.cycle,
       reason: closeReason,
@@ -3469,11 +3948,22 @@ export function closeOpenLegAtPrice(
   const losses = result.summary.losses + (D(net).lt(0) ? 1 : 0);
   const flats = result.summary.flats + (D(net).eq(0) ? 1 : 0);
   const cycleCount = cycles.length;
+  const remaining = positions
+    .filter((item) => item.cycle !== pos.cycle)
+    .map((item) => ({ ...item }));
+  const remainingLegs = (result.checkpoint.opens?.length
+    ? result.checkpoint.opens
+    : result.checkpoint.open
+      ? [result.checkpoint.open]
+      : []
+  ).filter((item) => item && item.cycle !== pos.cycle);
+  const floating = remaining.reduce((sum, item) => sum.plus(item.floating), D(0));
   return {
     ...result,
     trades,
     cycles,
-    openPosition: null,
+    openPosition: remaining[0] ?? null,
+    openPositions: remaining,
     summary: {
       ...result.summary,
       cycles: cycleCount,
@@ -3485,17 +3975,88 @@ export function closeOpenLegAtPrice(
       totalGross: totalGross.toFixed(2),
       totalFees: totalFees.toFixed(2),
       avgNetPerCycle: cycleCount ? totalNet.div(cycleCount).toFixed(2) : "0.00",
-      floatingNet: "0.00",
-      cumulativeWithFloating: totalNet.toFixed(2),
+      floatingNet: floating.toFixed(2),
+      cumulativeWithFloating: totalNet.plus(floating).toFixed(2),
     },
     checkpoint: {
       ...result.checkpoint,
-      open: null,
+      open: remainingLegs[0] ? { ...remainingLegs[0] } : null,
+      opens: remainingLegs.map((item) => ({ ...item! })),
       cycles: cycles.map((c) => ({ ...c })),
       trades: trades.map((t) => ({ ...t })),
       cumulativeNet: totalNet.toString(),
       favorableSeen: false,
       stagnationCount: 0,
+    },
+  };
+}
+
+/** 券商撤掉尚未成交的后续批次时，回退策略里对应的那一笔加仓。首批仍用整腿撤销。 */
+export function dropLastOpenBatch(
+  result: AutoTResult,
+  config: AutoTConfig,
+  batchPrice: string,
+  batchIndex: number,
+): AutoTResult | null {
+  const pos = result.openPosition;
+  const leg = result.checkpoint.open;
+  if (!pos?.fills || !leg?.fills || batchIndex < 2 || pos.fills.length !== batchIndex) return null;
+  const last = pos.fills[pos.fills.length - 1];
+  if (last.price !== batchPrice) return null;
+  const fills = pos.fills.slice(0, -1).map((fill) => ({ ...fill }));
+  const digits = config.asset === "stock" ? 2 : 3;
+  const fee = calculateFee({
+    asset: config.asset,
+    side: pos.type === "forward" ? "buy" : "sell",
+    price: last.price,
+    quantity: last.quantity,
+    fees: config.fees,
+  });
+  const cash = pos.type === "forward"
+    ? D(result.checkpoint.cash).plus(fee.cash)
+    : D(result.checkpoint.cash).minus(fee.cash);
+  const available = pos.type === "reverse"
+    ? D(result.checkpoint.available).plus(last.quantity)
+    : D(result.checkpoint.available);
+  const quantity = fills.reduce((sum, fill) => sum.plus(fill.quantity), D(0)).toString();
+  const avgOpenPrice = averageFillPrice(fills, digits);
+  const trades = [...result.trades];
+  for (let i = trades.length - 1; i >= 0; i--) {
+    const trade = trades[i];
+    if (trade.cycle === pos.cycle && trade.price === last.price && trade.quantity === last.quantity) {
+      trades.splice(i, 1);
+      break;
+    }
+  }
+  const openPosition: OpenPosition = {
+    ...pos,
+    quantity,
+    fills,
+    ...(fills.length > 1 ? { avgOpenPrice } : { avgOpenPrice: undefined }),
+  };
+  if (fills.length <= 1) delete openPosition.avgOpenPrice;
+  const nextOpen = {
+    ...leg,
+    quantity,
+    avgPrice: avgOpenPrice,
+    batches: fills.length,
+    lastBatchPrice: fills[fills.length - 1]?.price ?? leg.price,
+    fills,
+  };
+  return {
+    ...result,
+    trades,
+    openPosition,
+    openPositions: [openPosition],
+    checkpoint: {
+      ...result.checkpoint,
+      cash: cash.toString(),
+      available: available.toString(),
+      trades: trades.map((trade) => ({ ...trade })),
+      open: nextOpen,
+      opens: [nextOpen],
+      batchFilled: fills.length,
+      lastBatchPrice: nextOpen.lastBatchPrice,
     },
   };
 }
@@ -3543,4 +4104,64 @@ export function demoPoints(options: {
 
 function configDecimals(asset: Asset): number {
   return asset === "stock" ? 2 : 3;
+}
+
+/** 配对明细删除用的稳定键：序号、方向、开平仓时间和价格、数量。 */
+export function cyclePairKey(cycle: Pick<SimCycle, "index" | "type" | "openTime" | "openPrice" | "closeTime" | "closePrice" | "quantity">): string {
+  return [cycle.index, cycle.type, cycle.openTime, cycle.openPrice, cycle.closeTime, cycle.closePrice, cycle.quantity].join("|");
+}
+
+/** 从结果里去掉已删除的配对，并按剩余配对重算收益汇总。持仓和检查点现金保持不变。 */
+export function removePairedCycles(result: AutoTResult, keys: Iterable<string>): AutoTResult {
+  const deleted = new Set(keys);
+  if (!deleted.size) return result;
+  const removed = result.cycles.filter((cycle) => deleted.has(cyclePairKey(cycle)));
+  if (!removed.length) return result;
+  const removedIndexes = new Set(removed.map((cycle) => cycle.index));
+  const cycles = result.cycles.filter((cycle) => !removedIndexes.has(cycle.index));
+  const trades = result.trades.filter((trade) => !removedIndexes.has(trade.cycle));
+  const wins = cycles.filter((cycle) => D(cycle.net).gt(0)).length;
+  const losses = cycles.filter((cycle) => D(cycle.net).lt(0)).length;
+  const flats = cycles.length - wins - losses;
+  const totalNet = cycles.reduce((sum, cycle) => sum.plus(cycle.net), D(0));
+  const totalGross = cycles.reduce((sum, cycle) => sum.plus(cycle.gross), D(0));
+  const totalFees = cycles.reduce((sum, cycle) => sum.plus(cycle.fees), D(0));
+  let cumulative = D(0);
+  let peak = D(0);
+  let maxDrawdown = D(0);
+  for (const cycle of cycles) {
+    cumulative = cumulative.plus(cycle.net);
+    peak = Decimal.max(peak, cumulative);
+    maxDrawdown = Decimal.max(maxDrawdown, peak.minus(cumulative));
+  }
+  const floating = D(result.summary.floatingNet);
+  const buyHold = D(result.summary.buyHoldNet);
+  return {
+    ...result,
+    cycles,
+    trades,
+    summary: {
+      ...result.summary,
+      cycles: cycles.length,
+      wins,
+      losses,
+      flats,
+      winRate: cycles.length ? D(wins).div(cycles.length).mul(100).toFixed(1) : "0.0",
+      totalNet: totalNet.toFixed(2),
+      totalGross: totalGross.toFixed(2),
+      totalFees: totalFees.toFixed(2),
+      avgNetPerCycle: cycles.length ? totalNet.div(cycles.length).toFixed(2) : "0.00",
+      maxDrawdown: maxDrawdown.toFixed(2),
+      excessNet: totalNet.minus(buyHold).toFixed(2),
+      cumulativeWithFloating: totalNet.plus(floating).toFixed(2),
+    },
+    checkpoint: {
+      ...result.checkpoint,
+      cycles: cycles.map((cycle) => ({ ...cycle })),
+      trades: trades.map((trade) => ({ ...trade })),
+      cumulativeNet: totalNet.toString(),
+      peak: peak.toString(),
+      maxDrawdown: maxDrawdown.toString(),
+    },
+  };
 }

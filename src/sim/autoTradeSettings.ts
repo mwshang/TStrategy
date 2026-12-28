@@ -41,6 +41,18 @@ export interface AutoTradeSettings {
   maxHoldBars: string;
   /** Bars after an open before another open is allowed. Default "1". */
   openCooldownBars: string;
+  /** 开仓委托超时未成交则自动撤单。保留给旧参数迁移。 */
+  ruleOpenCancel: string;
+  /** 开仓委托等待成交的秒数，超时后自动撤单。保留给旧参数迁移。 */
+  openCancelSeconds: string;
+  /** 全局规则，JSON 编码。不参与开平仓信号组合。 */
+  globalRules: string;
+  /** 分批开仓开关。"1" 开启。 */
+  batchOpen: string;
+  /** 分批开仓次数，2 至 10。 */
+  batchCount: string;
+  /** 首批之后，正T再跌、反T再涨达到该百分比才开下一批。 */
+  batchStepPercent: string;
   demoCount: string;
   startPrice: string;
   volatility: string;
@@ -52,11 +64,21 @@ export interface AutoTradeSettings {
 }
 
 export type RuleScopeConfig = "entry" | "exit" | "both";
-export type EntryRuleKindConfig = "change" | "volume" | "deviation" | "time" | "streak" | "deadline";
+export type EntryRuleKindConfig = "change" | "volume" | "deviation" | "time" | "streak" | "deadline" | "batchOpen";
 export type ExitRuleKindConfig = "move" | "profit" | "exitTime" | "stagnation" | "stop" | "hold" | "holdDays";
 export type RuleKindConfig = EntryRuleKindConfig | ExitRuleKindConfig;
+export type GlobalRuleKindConfig = "entry" | "exit";
+/** 仅全局开仓规则可放入的执行子规则，不参与开仓信号判断。 */
+export type OpenCancelKindConfig = "openCancel";
+export type GlobalSubRuleKindConfig = RuleKindConfig | OpenCancelKindConfig;
 export const RULE_KINDS: RuleKindConfig[] = [
-  "change", "volume", "deviation", "time", "streak", "deadline",
+  "change", "volume", "deviation", "time", "streak", "deadline", "batchOpen",
+  "move", "profit", "exitTime", "stagnation", "stop", "hold", "holdDays",
+];
+export const GLOBAL_RULE_KINDS: GlobalRuleKindConfig[] = ["entry", "exit"];
+export const ENTRY_GLOBAL_KINDS: RuleKindConfig[] = ["change", "volume", "deviation", "time", "streak", "deadline"];
+export const EXIT_GLOBAL_KINDS: RuleKindConfig[] = [
+  "change", "volume", "deviation", "time", "streak",
   "move", "profit", "exitTime", "stagnation", "stop", "hold", "holdDays",
 ];
 const EXIT_ONLY_KINDS: RuleKindConfig[] = ["move", "profit", "exitTime", "stagnation", "stop", "hold", "holdDays"];
@@ -64,11 +86,35 @@ const RULE_SCOPES: RuleScopeConfig[] = ["entry", "exit", "both"];
 export function isExitOnlyKind(kind: RuleKindConfig): boolean {
   return EXIT_ONLY_KINDS.includes(kind);
 }
-export function ruleKindScope(kind: RuleKindConfig): "both" | "exit" {
+export function isGlobalRuleKind(kind: string): kind is GlobalRuleKindConfig {
+  return GLOBAL_RULE_KINDS.includes(kind as GlobalRuleKindConfig);
+}
+
+export interface OpenCancelRuleDef {
+  kind: OpenCancelKindConfig;
+  name?: string;
+  /** 开仓委托提交后，超过该秒数仍未全部成交则自动撤单。 */
+  seconds?: number;
+}
+export type GlobalSubRuleDef = RuleDefConfig | OpenCancelRuleDef;
+export interface GlobalRuleDef {
+  kind: GlobalRuleKindConfig;
+  name?: string;
+  /** 开仓/平仓全局规则内部的子规则关系。开仓默认且，平仓默认或。超时撤单不参与该判断。 */
+  logic?: "and" | "or";
+  /** 全局开仓规则可放入全部开仓规则和超时撤单；平仓全局规则可放入全部平仓规则。 */
+  rules?: GlobalSubRuleDef[];
+}
+export function isOpenCancelRule(rule: GlobalSubRuleDef): rule is OpenCancelRuleDef {
+  return rule.kind === "openCancel";
+}
+export function ruleKindScope(kind: RuleKindConfig): "both" | "exit" | "entry" {
+  if (kind === "batchOpen" || kind === "deadline") return "entry";
   return isExitOnlyKind(kind) ? "exit" : "both";
 }
 /** A sub-rule's effective applicability; exit-only kinds are always exit. */
 export function ruleTypeOf(rule: RuleDefConfig): RuleScopeConfig {
+  if (rule.kind === "batchOpen" || rule.kind === "deadline") return "entry";
   if (isExitOnlyKind(rule.kind)) return "exit";
   return rule.type === "entry" || rule.type === "exit" || rule.type === "both"
     ? rule.type
@@ -96,6 +142,8 @@ export interface RuleDefConfig {
   cooldownBars?: number;
   /** "HH:MM" force-close deadline for the entry-side deadline rule. */
   deadline?: string;
+  /** 分批开仓：后续批次成交后是否合并到第一笔。缺省为合并。 */
+  merge?: boolean;
 }
 export interface RuleGroupConfig {
   logic: "and" | "or";
@@ -134,8 +182,14 @@ function encodeRuleDef(rule: RuleDefConfig): Record<string, unknown> {
     ...(type !== kindDefault ? { type } : {}),
     ...(rule.kind === "time" || rule.kind === "exitTime"
       ? { windows: rule.windows ?? (rule.kind === "exitTime" ? "14:45~-" : "09:38~-") }
-      : rule.kind === "deadline"
+        : rule.kind === "deadline"
         ? { deadline: rule.deadline ?? "14:45" }
+        : rule.kind === "batchOpen"
+          ? {
+              bars: rule.bars ?? 2,
+              threshold: rule.threshold ?? "1",
+              merge: rule.merge !== false,
+            }
         : rule.kind === "stagnation"
         ? { startBar: rule.startBar ?? 1, bars: rule.bars ?? 3 }
         : rule.kind === "hold"
@@ -221,6 +275,176 @@ function legacyGroups(text: string, values: LegacyRuleValues): RuleGroupConfig[]
   return groups;
 }
 
+function globalSubRuleAllowed(kind: RuleKindConfig, scope: "entry" | "exit"): boolean {
+  return (scope === "entry" ? ENTRY_GLOBAL_KINDS : EXIT_GLOBAL_KINDS).includes(kind);
+}
+
+function normalizeCancelSeconds(value: unknown): number {
+  const seconds = Number(value);
+  return Number.isInteger(seconds) && seconds > 0 ? Math.min(seconds, 3600) : 30;
+}
+
+function parseOpenCancelRule(raw: unknown): OpenCancelRuleDef | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  if (String(item.kind) !== "openCancel") return null;
+  return {
+    kind: "openCancel",
+    ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
+    seconds: normalizeCancelSeconds(item.seconds),
+  };
+}
+
+function parseGlobalSubRules(raw: unknown, scope: "entry" | "exit"): GlobalSubRuleDef[] {
+  if (!Array.isArray(raw)) return [];
+  const rules: GlobalSubRuleDef[] = [];
+  let sawCancel = false;
+  for (const item of raw) {
+    if (scope === "entry") {
+      const cancel = parseOpenCancelRule(item);
+      if (cancel) {
+        if (sawCancel) continue;
+        sawCancel = true;
+        rules.push(cancel);
+        if (rules.length >= 8) break;
+        continue;
+      }
+    }
+    const parsed = parseRuleDef(item);
+    if (!parsed || !globalSubRuleAllowed(parsed.kind, scope)) continue;
+    rules.push(parsed);
+    if (rules.length >= 8) break;
+  }
+  return rules;
+}
+
+function encodeGlobalSubRule(rule: GlobalSubRuleDef): Record<string, unknown> {
+  if (isOpenCancelRule(rule)) {
+    return {
+      kind: "openCancel",
+      ...(rule.name?.trim() ? { name: rule.name.trim() } : {}),
+      seconds: normalizeCancelSeconds(rule.seconds),
+    };
+  }
+  return encodeRuleDef(rule);
+}
+
+/** 旧存档把超时撤单放在全局规则顶层，迁入全局开仓规则的子规则。 */
+function foldOpenCancelIntoEntry(rules: GlobalRuleDef[], seconds: number | null): GlobalRuleDef[] {
+  const next = rules.filter((rule) => rule.kind === "entry" || rule.kind === "exit");
+  if (seconds == null) return next;
+  let entry = next.find((rule) => rule.kind === "entry");
+  if (!entry) {
+    entry = { kind: "entry", logic: "and", rules: [] };
+    next.unshift(entry);
+  }
+  const subs = [...(entry.rules ?? [])];
+  if (!subs.some((rule) => rule.kind === "openCancel")) {
+    subs.push({ kind: "openCancel", seconds: normalizeCancelSeconds(seconds) });
+  }
+  entry.rules = subs;
+  return next;
+}
+
+function entryHasOpenCancel(rules: GlobalRuleDef[]): boolean {
+  return rules.some(
+    (rule) => rule.kind === "entry" && (rule.rules ?? []).some((item) => item.kind === "openCancel"),
+  );
+}
+
+export function encodeGlobalRules(rules: GlobalRuleDef[]): string {
+  return JSON.stringify(
+    rules
+      .filter((rule) => isGlobalRuleKind(rule.kind))
+      .slice(0, 8)
+      .map((rule) => {
+        const scope = rule.kind === "exit" ? "exit" : "entry";
+        const logic = rule.logic === "or" || rule.logic === "and"
+          ? rule.logic
+          : scope === "exit" ? "or" : "and";
+        const subs = rule.rules ?? [];
+        const cancel = scope === "entry" ? subs.find(isOpenCancelRule) : undefined;
+        const signal = subs.filter((item): item is RuleDefConfig => !isOpenCancelRule(item) && globalSubRuleAllowed(item.kind, scope));
+        const kept: GlobalSubRuleDef[] = signal.slice(0, cancel ? 7 : 8);
+        if (cancel) kept.push(cancel);
+        return {
+          kind: rule.kind,
+          ...(rule.name?.trim() ? { name: rule.name.trim() } : {}),
+          logic,
+          rules: kept.map(encodeGlobalSubRule),
+        };
+      }),
+  );
+}
+
+export function parseGlobalRules(text: string): GlobalRuleDef[] {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const rules: GlobalRuleDef[] = [];
+    let legacyCancelSeconds: number | null = null;
+    for (const raw of parsed) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as Record<string, unknown>;
+      const kind = String(item.kind);
+      if (kind === "openCancel") {
+        legacyCancelSeconds = normalizeCancelSeconds(item.seconds);
+        continue;
+      }
+      if (!isGlobalRuleKind(kind)) continue;
+      const logic = item.logic === "or" || item.logic === "and"
+        ? item.logic
+        : kind === "exit" ? "or" : "and";
+      rules.push({
+        kind,
+        ...(typeof item.name === "string" && item.name.trim() ? { name: item.name.trim() } : {}),
+        logic,
+        rules: parseGlobalSubRules(item.rules, kind),
+      });
+      if (rules.length >= 8) break;
+    }
+    return foldOpenCancelIntoEntry(rules, legacyCancelSeconds);
+  } catch {
+    return [];
+  }
+}
+
+/** 旧的交易基础设置分批开关，迁入做T触发规则。 */
+function migrateBatchOpenRule(params: PeriodParams): void {
+  const groups = parseRuleGroups(params.ruleGroups || "[]", params);
+  const hasRule = groups.some((group) => group.rules.some((rule) => rule.kind === "batchOpen"));
+  if (params.batchOpen === "1" && !hasRule) {
+    const count = Number(params.batchCount);
+    const rule: RuleDefConfig = {
+      kind: "batchOpen",
+      bars: Number.isInteger(count) && count >= 2 && count <= 10 ? count : 2,
+      threshold: params.batchStepPercent || "1",
+      merge: true,
+      type: "entry",
+    };
+    if (groups.length < 8) {
+      groups.push({ logic: "and", type: "entry", name: "分批开仓", rules: [rule] });
+    } else {
+      const host = groups.find((group) => (group.type ?? "entry") === "entry" && group.rules.length < 8);
+      if (host) host.rules.push(rule);
+    }
+  }
+  params.ruleGroups = encodeRuleGroups(groups);
+  params.batchOpen = "0";
+}
+
+function migrateOpenCancelRule(params: PeriodParams): void {
+  const rules = parseGlobalRules(params.globalRules || "[]");
+  if (entryHasOpenCancel(rules) || params.ruleOpenCancel !== "1") {
+    params.globalRules = encodeGlobalRules(rules);
+    return;
+  }
+  const seconds = Number(params.openCancelSeconds);
+  params.globalRules = encodeGlobalRules(
+    foldOpenCancelIntoEntry(rules, Number.isInteger(seconds) && seconds > 0 ? seconds : 30),
+  );
+}
+
 function parseRuleDef(raw: unknown): RuleDefConfig | null {
   if (!raw || typeof raw !== "object") return null;
   const rule = raw as Record<string, unknown>;
@@ -233,6 +457,13 @@ function parseRuleDef(raw: unknown): RuleDefConfig | null {
   if (kind === "time") parsed.windows = String(rule.windows ?? "09:38~-");
   else if (kind === "exitTime") parsed.windows = String(rule.windows ?? "14:45~-");
   else if (kind === "deadline") parsed.deadline = String(rule.deadline ?? "14:45");
+  else if (kind === "batchOpen") {
+    const count = Number(rule.bars);
+    parsed.bars = Number.isInteger(count) && count >= 2 && count <= 10 ? count : 2;
+    parsed.threshold = String(rule.threshold ?? "1");
+    parsed.merge = rule.merge !== false;
+    parsed.type = "entry";
+  }
   else if (kind === "streak") {
     parsed.threshold = String(rule.threshold ?? "5");
     parsed.bars = Number(rule.bars) || 3;
@@ -399,6 +630,12 @@ export function autoTradeDefaults(firstId = "sh510300"): AutoTradeSettings {
   maxCycles: "0",
   maxHoldBars: "0",
   openCooldownBars: "1",
+  ruleOpenCancel: "0",
+  openCancelSeconds: "30",
+  globalRules: "[]",
+  batchOpen: "0",
+  batchCount: "2",
+  batchStepPercent: "1",
   demoCount: "240",
     startPrice: "10.00",
     volatility: "0.004",
@@ -493,12 +730,30 @@ export function loadAutoTradeSettings(): AutoTradeSettings {
     // Legacy absolute thresholds (minNetProfit / perShareMove in yuan) cannot be
     // converted to a percent without a reference price, so the 1.5% default
     // stays in place when no movePercent has been saved yet.
-    for (const key of ["ruleChange", "ruleVolume", "ruleDeviation", "ruleTime", "ruleStagnation", "ruleStop", "ruleLate"] as const) {
+    for (const key of ["ruleChange", "ruleVolume", "ruleDeviation", "ruleTime", "ruleStagnation", "ruleStop", "ruleLate", "ruleOpenCancel"] as const) {
       next[key] = next[key] === "1" ? "1" : "0";
     }
+    if (!/^\d+$/.test(next.openCancelSeconds) || Number(next.openCancelSeconds) <= 0)
+      next.openCancelSeconds = defaults.openCancelSeconds;
+    next.globalRules = encodeGlobalRules(parseGlobalRules(next.globalRules || "[]"));
+    if (next.ruleOpenCancel === "1" && !entryHasOpenCancel(parseGlobalRules(next.globalRules))) {
+      next.globalRules = encodeGlobalRules(
+        foldOpenCancelIntoEntry(
+          parseGlobalRules(next.globalRules),
+          Number(next.openCancelSeconds) || 30,
+        ),
+      );
+    }
+    if (next.batchOpen !== "1") next.batchOpen = "0";
+    if (!/^\d+$/.test(next.batchCount) || Number(next.batchCount) < 2 || Number(next.batchCount) > 10)
+      next.batchCount = defaults.batchCount;
+    if (!(Number(next.batchStepPercent) > 0) || Number(next.batchStepPercent) > 50)
+      next.batchStepPercent = defaults.batchStepPercent;
     if (next.ruleLogic !== "and" && next.ruleLogic !== "or") next.ruleLogic = defaults.ruleLogic;
     if (typeof parsed.ruleGroups === "string")
       next.ruleGroups = encodeRuleGroups(parseRuleGroups(parsed.ruleGroups, next));
+    migrateBatchOpenRule(next as unknown as PeriodParams);
+    next.ruleGroups = (next as unknown as PeriodParams).ruleGroups;
     next.exitRuleGroups = encodeExitGroups(parseExitGroups(next.exitRuleGroups, next));
     if (!["auto", "eastmoney", "sina", "tencent", "chart"].includes(next.klineProvider))
       next.klineProvider = defaults.klineProvider;
@@ -560,6 +815,12 @@ export interface PeriodParams {
   maxCycles: string;
   maxHoldBars: string;
   openCooldownBars: string;
+  ruleOpenCancel: string;
+  openCancelSeconds: string;
+  globalRules: string;
+  batchOpen: string;
+  batchCount: string;
+  batchStepPercent: string;
 }
 
 const SCOPES_KEY = "t-calculator.autotrade.scopes.v1";
@@ -581,7 +842,8 @@ const OPTIONAL_FIELDS = new Set<keyof PeriodParams>([
   "ruleLogic", "ruleGroups", "exitRuleGroups", "ruleStop", "stopPercent", "ruleLate", "lateBars",
   "ruleTime", "timeFrom", "timeTo",
   "entryWindows", "exitWindows", "ruleStagnation", "stagnationStartBar", "stagnationBars",
-  "openCooldownBars", "maxHoldBars",
+  "openCooldownBars", "maxHoldBars", "ruleOpenCancel", "openCancelSeconds", "globalRules",
+  "batchOpen", "batchCount", "batchStepPercent",
 ]);
 
 /** Parse and validate a stored params map (keys are scope or legacy period keys). */
@@ -608,6 +870,17 @@ function parseParamsMap(raw: string): Record<string, PeriodParams> {
       params.ruleLogic = template.ruleLogic;
     if (!/^\d+$/.test(params.openCooldownBars))
       params.openCooldownBars = template.openCooldownBars;
+    if (params.ruleOpenCancel !== "0" && params.ruleOpenCancel !== "1")
+      params.ruleOpenCancel = template.ruleOpenCancel;
+    if (!/^\d+$/.test(params.openCancelSeconds) || Number(params.openCancelSeconds) <= 0)
+      params.openCancelSeconds = template.openCancelSeconds;
+    if (params.batchOpen !== "1") params.batchOpen = "0";
+    if (!/^\d+$/.test(params.batchCount) || Number(params.batchCount) < 2 || Number(params.batchCount) > 10)
+      params.batchCount = template.batchCount;
+    if (!(Number(params.batchStepPercent) > 0) || Number(params.batchStepPercent) > 50)
+      params.batchStepPercent = template.batchStepPercent;
+    migrateOpenCancelRule(params);
+    migrateBatchOpenRule(params);
     params.ruleGroups = encodeRuleGroups(parseRuleGroups(params.ruleGroups, params));
     params.exitRuleGroups = encodeExitGroups(parseExitGroups(params.exitRuleGroups, params));
     if (valid && ["both", "forward", "reverse"].includes(params.direction))
@@ -902,6 +1175,12 @@ export function periodParamsFrom(settings: AutoTradeSettings): PeriodParams {
     maxCycles: settings.maxCycles,
     maxHoldBars: settings.maxHoldBars,
     openCooldownBars: settings.openCooldownBars,
+    ruleOpenCancel: settings.ruleOpenCancel,
+    openCancelSeconds: settings.openCancelSeconds,
+    globalRules: settings.globalRules || "[]",
+    batchOpen: settings.batchOpen === "1" ? "1" : "0",
+    batchCount: settings.batchCount || "2",
+    batchStepPercent: settings.batchStepPercent || "1",
   };
 }
 
@@ -938,4 +1217,10 @@ export function applyPeriodParams(
   settings.maxCycles = params.maxCycles;
   settings.maxHoldBars = params.maxHoldBars;
   settings.openCooldownBars = params.openCooldownBars || "1";
+  settings.ruleOpenCancel = params.ruleOpenCancel === "0" ? "0" : "1";
+  settings.openCancelSeconds = params.openCancelSeconds || "30";
+  settings.globalRules = params.globalRules || "[]";
+  settings.batchOpen = params.batchOpen === "1" ? "1" : "0";
+  settings.batchCount = params.batchCount || "2";
+  settings.batchStepPercent = params.batchStepPercent || "1";
 }

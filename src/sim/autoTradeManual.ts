@@ -59,6 +59,35 @@ export function loadManualTrades(): ManualTrade[] {
   }
 }
 
+export const DELETED_PAIRS_KEY = "t-calculator.autotrade.deleted-pairs.v1";
+
+export function deletedPairScope(securityId: string, period: string, mode: "backtest" | "live"): string {
+  return `${securityId}|${period}|${mode}`;
+}
+
+export function loadDeletedPairKeys(scope: string): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DELETED_PAIRS_KEY) ?? "{}") as Record<string, unknown>;
+    const list = raw?.[scope];
+    if (!Array.isArray(list)) return [];
+    return list.filter((item): item is string => typeof item === "string" && item.length > 0).slice(0, 500);
+  } catch {
+    return [];
+  }
+}
+
+export function saveDeletedPairKeys(scope: string, keys: string[]): void {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DELETED_PAIRS_KEY) ?? "{}") as Record<string, unknown>;
+    const next = raw && typeof raw === "object" ? { ...raw } : {};
+    if (keys.length) next[scope] = keys.slice(0, 500);
+    else delete next[scope];
+    localStorage.setItem(DELETED_PAIRS_KEY, JSON.stringify(next));
+  } catch {
+    /* 本地存储不可用时静默跳过 */
+  }
+}
+
 export function saveManualTrades(trades: ManualTrade[]): void {
   try {
     localStorage.setItem(MANUAL_TRADES_KEY, JSON.stringify(trades));

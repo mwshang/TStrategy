@@ -867,6 +867,20 @@ button.lab-tune:disabled {
   border-color: #3268cf;
   background: #f3f7ff;
 }
+.lab-pair-delete {
+  border: 1px solid #e3c9cd;
+  border-radius: 6px;
+  background: #fff6f7;
+  color: #a4555c;
+  font-size: 12px;
+  padding: 2px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.lab-pair-delete:hover {
+  border-color: #a4555c;
+  background: #ffecee;
+}
 .gain {
   color: #c6414b !important;
 }
