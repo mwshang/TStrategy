@@ -2855,4 +2855,20 @@ describe("删除配对明细", () => {
     expect(next.summary.totalNet).toBe(next.cycles.reduce((sum, cycle) => sum.plus(cycle.net), new Decimal(0)).toFixed(2));
     expect(next.trades.every((trade) => trade.cycle !== removed.index)).toBe(true);
   });
+
+  it("补年份前后的同一笔配对仍视为已删除", () => {
+    const r = runAutoT(cfg({ direction: "forward", deviation: "0.5", movePercent: "2" }), [
+      { time: "12/17 10:00", price: "10" },
+      { time: "12/17 10:05", price: "9.8" },
+      { time: "12/17 10:10", price: "10.2" },
+    ]);
+    const cycle = r.cycles[0];
+    const stamped = cyclePairKey({ ...cycle, openTime: `2026/${cycle.openTime}`, closeTime: `2026/${cycle.closeTime}` });
+    expect(removePairedCycles(r, [stamped]).cycles).toHaveLength(0);
+    const otherYear = {
+      ...r,
+      cycles: [{ ...cycle, openTime: `2025/${cycle.openTime}`, closeTime: `2025/${cycle.closeTime}` }],
+    };
+    expect(removePairedCycles(otherYear, [stamped]).cycles).toHaveLength(1);
+  });
 });

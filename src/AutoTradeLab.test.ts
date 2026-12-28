@@ -568,7 +568,7 @@ describe("回测结果展示", () => {
   });
 
   it("配对明细可删除错误配对，并在再次回测后保持删除", async () => {
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     wrapper = mount(AutoTradeLab, {
       props: { account: makeAccount(), symbol: "", quotes: {} },
     });
@@ -601,7 +601,14 @@ describe("回测结果展示", () => {
     expect(wrapper.get(".lab-trades").text()).toContain("删除");
     await wrapper.get(".lab-trades .lab-pair-delete").trigger("click");
     await nextTick();
-    expect(confirm).toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(wrapper.get(".lab-confirm-box").text()).toContain("删除配对明细");
+    await wrapper.get(".lab-confirm-actions button").trigger("click");
+    expect(wrapper.findAll(".lab-trades tbody tr")).toHaveLength(before);
+    await wrapper.get(".lab-trades .lab-pair-delete").trigger("click");
+    await wrapper.get(".lab-confirm-actions button.primary").trigger("click");
+    await nextTick();
+    expect(wrapper.find(".lab-confirm-box").exists()).toBe(false);
     expect(wrapper.findAll(".lab-trades tbody tr")).toHaveLength(before - 1);
     const keptOpen = engineResult.cycles[1].openTime;
     expect(wrapper.get(".lab-trades").text()).toContain(keptOpen);
@@ -1184,11 +1191,10 @@ describe("组合规则适用类型与子规则命名", () => {
     const pairs = wrapper.get(".lab-trades").text();
     expect(pairs).toContain("手动开仓");
     expect(pairs).toContain("手动平仓");
-    const confirmDelete = vi.spyOn(window, "confirm").mockReturnValue(true);
     await wrapper.get(".lab-trades .lab-pair-delete").trigger("click");
+    await wrapper.get(".lab-confirm-actions button.primary").trigger("click");
     await flushPromises();
     expect(wrapper.find(".lab-trades").exists() ? wrapper.get(".lab-trades").text() : "").not.toContain("手动平仓");
-    confirmDelete.mockRestore();
     await wrapper
       .findAll("button")
       .find((b) => b.text().includes("历史回测"))!

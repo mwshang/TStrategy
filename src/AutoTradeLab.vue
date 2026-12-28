@@ -3489,7 +3489,7 @@ const liveLatestDiagnosis = computed(() => {
 });
 
 const deletedPairKeys = ref<string[]>(
-  loadDeletedPairKeys(deletedPairScope(settings.securityId, period.value, "backtest")),
+  loadDeletedPairKeys(deletedPairScope(settings.securityId, period.value, mode.value)),
 );
 function reloadDeletedPairKeys() {
   deletedPairKeys.value = loadDeletedPairKeys(
@@ -3761,16 +3761,22 @@ const displayCycles = computed((): PairCycle[] => {
 
 function deletePairCycle(cycle: PairCycle) {
   const label = `${cycle.type === "forward" ? "正T" : "反T"} ${tradeTimeText(cycle.openTime)} → ${tradeTimeText(cycle.closeTime)}`;
-  if (typeof window !== "undefined" && !window.confirm(`删除这条配对？\n${label}`)) return;
-  if (cycle.manualId) {
-    manualTrades.value = manualTrades.value.filter((trade) => trade.id !== cycle.manualId);
+  const scope = deletedPairScope(settings.securityId, period.value, mode.value);
+  // 桌面端 WebView 里 window.confirm() 可能直接返回 false，改用应用内确认弹窗
+  openCmsConfirm("删除配对明细", `确定删除这条配对？\n${label}`, "删除", () => {
+    if (cycle.manualId) {
+      manualTrades.value = manualTrades.value.filter((trade) => trade.id !== cycle.manualId);
+      status.value = "已删除配对明细";
+      return;
+    }
+    if (scope !== deletedPairScope(settings.securityId, period.value, mode.value)) return;
+    const key = cyclePairKey(cycle);
+    const stored = loadDeletedPairKeys(scope);
+    const next = [...new Set([...stored, ...deletedPairKeys.value, key])];
+    deletedPairKeys.value = next;
+    saveDeletedPairKeys(scope, next);
     status.value = "已删除配对明细";
-    return;
-  }
-  const key = cyclePairKey(cycle);
-  if (!deletedPairKeys.value.includes(key)) deletedPairKeys.value = [...deletedPairKeys.value, key];
-  saveDeletedPairKeys(deletedPairScope(settings.securityId, period.value, mode.value), deletedPairKeys.value);
-  status.value = "已删除配对明细";
+  });
 }
 
 function cycleConfirmPeriodText(cycle: SimCycle): string {
@@ -5426,7 +5432,7 @@ const stepChart = computed(() => {
                   <td>{{ c.openReason }}</td>
                   <td>{{ c.closeReason }}</td>
                   <td>
-                    <button type="button" class="lab-pair-delete" @click="deletePairCycle(c)">删除</button>
+                    <button type="button" class="lab-pair-delete" @click.stop="deletePairCycle(c)">删除</button>
                   </td>
                 </tr>
               </tbody>

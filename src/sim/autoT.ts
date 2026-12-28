@@ -4111,11 +4111,40 @@ export function cyclePairKey(cycle: Pick<SimCycle, "index" | "type" | "openTime"
   return [cycle.index, cycle.type, cycle.openTime, cycle.openPrice, cycle.closeTime, cycle.closePrice, cycle.quantity].join("|");
 }
 
+/** 同一笔配对在补年份前后的时间文本不同，比较时忽略单侧缺失的年份。 */
+function pairKeyParts(key: string): { loose: string; years: string[] } {
+  const parts = key.split("|");
+  const years: string[] = [];
+  for (const at of [2, 4]) {
+    const text = parts[at] ?? "";
+    const m = /^(?:(\d{4})[/-])?(\d{1,2})[/-](\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?/.exec(text.trim());
+    if (!m) {
+      years.push("");
+      continue;
+    }
+    years.push(m[1] ?? "");
+    const day = `${m[2].padStart(2, "0")}/${m[3].padStart(2, "0")}`;
+    parts[at] = m[4] ? `${day} ${m[4].padStart(2, "0")}:${m[5]}` : day;
+  }
+  return { loose: parts.join("|"), years };
+}
+
 /** 从结果里去掉已删除的配对，并按剩余配对重算收益汇总。持仓和检查点现金保持不变。 */
 export function removePairedCycles(result: AutoTResult, keys: Iterable<string>): AutoTResult {
-  const deleted = new Set(keys);
+  const deleted = new Map<string, string[][]>();
+  for (const key of keys) {
+    const { loose, years } = pairKeyParts(key);
+    const list = deleted.get(loose) ?? [];
+    list.push(years);
+    deleted.set(loose, list);
+  }
   if (!deleted.size) return result;
-  const removed = result.cycles.filter((cycle) => deleted.has(cyclePairKey(cycle)));
+  const removed = result.cycles.filter((cycle) => {
+    const { loose, years } = pairKeyParts(cyclePairKey(cycle));
+    return deleted.get(loose)?.some((other) =>
+      other.every((year, i) => !year || !years[i] || year === years[i]),
+    ) ?? false;
+  });
   if (!removed.length) return result;
   const removedIndexes = new Set(removed.map((cycle) => cycle.index));
   const cycles = result.cycles.filter((cycle) => !removedIndexes.has(cycle.index));
