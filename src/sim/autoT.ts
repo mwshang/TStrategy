@@ -256,6 +256,8 @@ export interface AutoTConfig {
    * 必须用完整长度判断“真正的最后一根”，避免历史成交被写成当前系统时间。
    */
   liveSeriesLength?: number;
+  /** 实盘账本缺失、只回补指标时，历史K线不得新开仓。 */
+  liveSuppressOpen?: boolean;
   /** Continue from a previous live checkpoint instead of replaying earlier bars. */
   resume?: AutoTResume;
   /**
@@ -3354,7 +3356,8 @@ export function runAutoT(config: AutoTConfig, points: PricePoint[]): AutoTResult
       (live || !isSessionEnd[i]) &&
       !lateBlocked &&
       (config.maxCycles === 0 || roundsStarted < config.maxCycles) &&
-      available.gte(firstQty);
+      available.gte(firstQty) &&
+      !(live && config.liveSuppressOpen);
     const forwardHit: EntryHit | null =
       canOpen && (config.direction === "both" || config.direction === "forward")
         ? entrySignal("forward", i, price, avg)

@@ -1843,4 +1843,77 @@ describe("实时模式最新K线与规则比较", () => {
       vi.useRealTimers();
     }
   });
+
+  it("实时模式改开仓时间时，不把已经走过的K线按新规则重放成模拟开仓", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-21T01:45:00.000Z"));
+      const saved = periodParamsFrom(autoTradeDefaults());
+      saved.quantity = "2000";
+      saved.baseQuantity = "2000";
+      saved.tradableQuantity = "2000";
+      saved.direction = "forward";
+      saved.ruleGroups = encodeRuleGroups([
+        {
+          logic: "and",
+          rules: [
+            { kind: "change", threshold: "1.7" },
+            { kind: "time", windows: "09:38~09:48" },
+          ],
+        },
+      ]);
+      saved.exitRuleGroups = encodeExitGroups([
+        { logic: "or", rules: [{ kind: "move", threshold: "8" }, { kind: "stop", threshold: "8" }] },
+      ]);
+      saveScopeParams("sh600519", "5", saved);
+      const forming = klineFixture([
+        { time: "2026/12/21 09:40", price: "10.00", high: "10.02", low: "9.98" },
+        { time: "2026/12/21 09:45", price: "9.95", high: "9.96", low: "9.94" },
+      ]);
+      const completed = klineFixture([
+        { time: "2026/12/21 09:40", price: "10.00", high: "10.02", low: "9.98" },
+        { time: "2026/12/21 09:45", price: "9.83", high: "9.96", low: "9.83" },
+        { time: "2026/12/21 09:50", price: "9.84", high: "9.86", low: "9.82" },
+      ]);
+      const later = klineFixture([
+        { time: "2026/12/21 09:40", price: "10.00", high: "10.02", low: "9.98" },
+        { time: "2026/12/21 09:45", price: "9.83", high: "9.96", low: "9.83" },
+        { time: "2026/12/21 09:50", price: "9.84", high: "9.86", low: "9.82" },
+        { time: "2026/12/30 11:00", price: "9.80", high: "9.82", low: "9.78" },
+      ]);
+      fetchKlineWithSource.mockResolvedValue(forming);
+      wrapper = mount(AutoTradeLab, {
+        props: { account: makeAccount(), symbol: "", quotes: {} },
+      });
+      await flushPromises();
+      await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+      await flushPromises();
+      await wrapper.get(".lab-actions .primary").trigger("click");
+      await flushPromises();
+      expect(wrapper.find(".lab-open-position").exists()).toBe(false);
+
+      fetchKlineWithSource.mockResolvedValue(completed);
+      await wrapper.get(".lab-live-refresh").trigger("click");
+      await flushPromises();
+      vi.setSystemTime(new Date("2026-12-30T03:00:00.000Z"));
+      fetchKlineWithSource.mockResolvedValue(later);
+      await wrapper.get(".lab-live-refresh").trigger("click");
+      await flushPromises();
+      expect(wrapper.find(".lab-open-position").exists()).toBe(false);
+
+      const rulesBtn = wrapper
+        .findAll(".lab-collapse-toggle")
+        .find((btn) => btn.text().includes("做T触发规则"))!;
+      await rulesBtn.trigger("click");
+      const endInput = wrapper.get(".lab-rule-row .lab-window-row input:nth-child(3)");
+      await endInput.setValue("09:4");
+      await flushPromises();
+      await endInput.setValue("-");
+      await flushPromises();
+      expect(wrapper.find(".lab-open-position").exists()).toBe(false);
+      expect(wrapper.text()).not.toContain("2026/12/21 09:45");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -2653,6 +2653,8 @@ watch(
       const trade = result.trades[i];
       const pos = positions.find((item) => item.cycle === trade?.cycle);
       if (!trade || !pos) continue;
+      // 只对当前最新K线上的开仓发券商委托，历史回放出来的开仓不补单。
+      if (trade.index !== livePoints.value.length - 1) continue;
       const opening = pos.type === "forward" ? trade.side === "buy" : trade.side === "sell";
       if (!opening) continue;
       const batchIndex = (pos.fills ?? []).findIndex(
@@ -2958,6 +2960,32 @@ function rebuildLiveLedger() {
   liveBeforeLast = beforeLast;
 }
 
+/** 实盘账本缺失时只判断最新K线。已经走过的K线只用来恢复指标，不能按当前规则补开历史仓。 */
+function recoverLiveLastBar() {
+  const points = livePoints.value;
+  if (points.length <= 1) {
+    rebuildLiveLedger();
+    return;
+  }
+  const prior = points.slice(0, -1);
+  const priorRun = runAutoT(
+    {
+      ...liveRunConfig(prior),
+      liveSeriesLength: prior.length,
+      liveSuppressOpen: true,
+    },
+    prior,
+  );
+  const resumed = runAutoT(
+    liveRunConfig(points, priorRun.checkpoint, points.length - 1),
+    points,
+  );
+  liveResult.value = mergeLiveRun(priorRun, resumed, points.length - 1);
+  liveLedgerLength = points.length;
+  liveLastCommitted = barCommitted(resumed, points.length - 1);
+  liveBeforeLast = priorRun.checkpoint;
+}
+
 function recomputeLiveResult() {
   if (!config.value || !livePoints.value.length) {
     liveResult.value = null;
@@ -2969,7 +2997,7 @@ function recomputeLiveResult() {
     const points = livePoints.value;
     const n = points.length;
     if (!liveResult.value || liveLedgerLength <= 0 || n < liveLedgerLength) {
-      rebuildLiveLedger();
+      recoverLiveLastBar();
       return;
     }
     if (n > liveLedgerLength) {
@@ -3001,8 +3029,7 @@ function recomputeLiveResult() {
     liveResult.value = mergeLiveRun(liveResult.value, resumed, start);
     liveLastCommitted = barCommitted(resumed, n - 1);
   } catch (e) {
-    liveResult.value = null;
-    clearLiveLedger();
+    // 输入尚未完成时保留原账本，避免下一次重算把已经走过的K线重放成开仓。
     error.value = e instanceof Error ? e.message : String(e);
   }
 }
@@ -3013,6 +3040,10 @@ function applyLiveParamChange() {
     error.value = "";
     if (liveLastCommitted && liveResult.value && liveLedgerLength === livePoints.value.length) {
       refreshLockedMark();
+      return;
+    }
+    if (!liveResult.value || liveLedgerLength !== livePoints.value.length) {
+      recoverLiveLastBar();
       return;
     }
     recomputeLiveResult();
