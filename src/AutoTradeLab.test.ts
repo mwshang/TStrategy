@@ -460,6 +460,39 @@ describe("规则勾选状态", () => {
     expect(wrapper.findAll(".lab-rule-row .lab-window-row")).toHaveLength(2);
   });
 
+  it("开仓结束时间写成 9:48 时按 09:48 识别，实时模式不再报 HH:MM 错误", async () => {
+    const saved = periodParamsFrom(autoTradeDefaults());
+    saved.ruleGroups = encodeRuleGroups([
+      {
+        logic: "and",
+        rules: [
+          { kind: "change", threshold: "1.7" },
+          { kind: "time", windows: "09:38~9:48;13:04~13:20" },
+        ],
+      },
+    ]);
+    saveScopeParams("sh600519", "5", saved);
+    fetchKlineWithSource.mockResolvedValue(
+      klineFixture([{ time: "2026/12/30 11:30", price: "4.22", high: "4.23", low: "4.21" }]),
+    );
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await flushPromises();
+    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+    await flushPromises();
+    const rulesBtn = wrapper
+      .findAll(".lab-collapse-toggle")
+      .find((btn) => btn.text().includes("做T触发规则"))!;
+    await rulesBtn.trigger("click");
+    const ends = wrapper.findAll(".lab-rule-row .lab-window-row input:nth-child(3)").map((input) =>
+      (input.element as HTMLInputElement).value,
+    );
+    expect(ends).toEqual(["09:48", "13:20"]);
+    expect(wrapper.text()).not.toContain("须为 HH:MM 格式");
+    expect(wrapper.find(".lab-error").exists()).toBe(false);
+  });
+
   it("来回切换证券后平仓规则组可反复增删并保留各自配置", async () => {
     wrapper = mount(AutoTradeLab, {
       props: { account: makeAccount(true), symbol: "", quotes: {} },
@@ -743,8 +776,9 @@ describe("回测结果展示", () => {
     (wrapper.vm as unknown as { result: AutoTResult | null }).result = engineResult;
     await nextTick();
 
-    const panel = wrapper.find(".lab-open-position");
+    const panel = wrapper.find(".lab-main .lab-open-position");
     expect(panel.exists()).toBe(true);
+    expect(wrapper.find(".lab-config .lab-open-position").exists()).toBe(false);
     expect(panel.find("h3").text()).toBe("持仓");
     expect(panel.text()).not.toContain("未平仓持仓");
     expect(panel.text()).toContain("9.8");
@@ -752,11 +786,44 @@ describe("回测结果展示", () => {
     expect(panel.findAll("th").map((th) => th.text())).toContain("持有天数");
     expect(panel.findAll("th").map((th) => th.text())).toContain("开仓原因");
     expect(panel.findAll("th").map((th) => th.text())).toEqual(
-      expect.arrayContaining(["止损价", "止盈价"]),
+      ["#", "类型", "数量", "开仓时间", "开仓价", "止损价", "止盈价", "最新时间", "最新价", "持有天数", "浮动盈亏", "开仓原因", "状态", "操作"],
     );
-    const openCells = panel.find("tbody tr").findAll("td").map((td) => td.text());
-    expect(openCells[5]).toBe("9.70");
-    expect(openCells[6]).toBe("9.95");
+    const openCells = panel.find("tbody tr").findAll("td");
+    expect(openCells[5].text()).toBe("9.70");
+    expect(openCells[6].text()).toBe("9.95");
+    expect(panel.find(".lab-exit-price").exists()).toBe(false);
+    expect(panel.find(".lab-position-edit").text()).toBe("编辑");
+    await panel.find(".lab-position-edit").trigger("click");
+    await nextTick();
+    const priceInputs = panel.findAll(".lab-exit-price");
+    expect((priceInputs[0].element as HTMLInputElement).value).toBe("9.70");
+    expect((priceInputs[1].element as HTMLInputElement).value).toBe("9.95");
+    await priceInputs[1].setValue("10.20");
+    await panel.findAll(".lab-position-edit").find((btn) => btn.text() === "保存")!.trigger("click");
+    await nextTick();
+    expect(panel.find(".lab-exit-price").exists()).toBe(false);
+    expect(panel.find("tbody tr").findAll("td")[6].text()).toBe("10.20");
+    await panel.find(".lab-position-edit").trigger("click");
+    await nextTick();
+    await panel.findAll(".lab-exit-price")[1].setValue("9.00");
+    await panel.findAll(".lab-position-edit").find((btn) => btn.text() === "保存")!.trigger("click");
+    await nextTick();
+    expect(panel.get(".lab-error").text()).toContain("正T止盈价须高于开仓价");
+    expect((panel.findAll(".lab-exit-price")[1].element as HTMLInputElement).value).toBe("9.00");
+    await panel.findAll(".lab-position-edit").find((btn) => btn.text() === "取消")!.trigger("click");
+    await nextTick();
+    expect(panel.find("tbody tr").findAll("td")[6].text()).toBe("10.20");
+    await panel.find(".lab-position-edit").trigger("click");
+    await nextTick();
+    await panel.findAll(".lab-exit-price")[1].setValue("");
+    await panel.findAll(".lab-position-edit").find((btn) => btn.text() === "保存")!.trigger("click");
+    await nextTick();
+    expect(panel.find("tbody tr").findAll("td")[6].text()).toBe("9.95");
+    await panel.find(".lab-position-edit").trigger("click");
+    await nextTick();
+    await panel.findAll(".lab-exit-price")[1].setValue("10.20");
+    await panel.findAll(".lab-position-edit").find((btn) => btn.text() === "保存")!.trigger("click");
+    await nextTick();
     expect(panel.text()).toContain("正T买入");
     expect(panel.text()).toContain("任意行可点「平仓」");
     expect(panel.find(".lab-position-close").text()).toBe("平仓");
@@ -1667,6 +1734,53 @@ describe("实时模式最新K线与规则比较", () => {
     expect(panel).not.toContain("量无");
     expect(wrapper.find(".lab-open-position").exists()).toBe(true);
     expect(wrapper.get(".lab-open-position").text()).toContain("反T");
+  });
+
+  it("实盘持仓改过的止盈价，当前K线随后触及就按该价格平仓", async () => {
+    const saved = periodParamsFrom(autoTradeDefaults());
+    saved.quantity = "100";
+    saved.baseQuantity = "1000";
+    saved.tradableQuantity = "1000";
+    saved.ruleGroups = encodeRuleGroups([
+      { logic: "and", rules: [{ kind: "volume", threshold: "0.2" }] },
+    ]);
+    saved.exitRuleGroups = encodeExitGroups([
+      { logic: "or", rules: [{ kind: "move", threshold: "50" }, { kind: "stop", threshold: "50" }] },
+    ]);
+    saveScopeParams("sh600519", "5", saved);
+    const opened = klineFixture([
+      { time: "12/17 10:00", price: "10.00", high: "10.05", low: "9.98" },
+      { time: "12/17 10:05", price: "10.18", high: "10.20", low: "10.15" },
+    ]);
+    fetchKlineWithSource.mockResolvedValue(opened);
+    wrapper = mount(AutoTradeLab, {
+      props: { account: makeAccount(), symbol: "", quotes: {} },
+    });
+    await flushPromises();
+    await wrapper.get(".segmented button:nth-child(2)").trigger("click");
+    await wrapper.get(".lab-actions .primary").trigger("click");
+    await flushPromises();
+    const panel = wrapper.get(".lab-open-position");
+    expect(panel.find("tbody tr").findAll("td")[6].text()).not.toBe("");
+    await panel.find(".lab-position-edit").trigger("click");
+    await nextTick();
+    const takeInput = panel.findAll(".lab-exit-price")[1];
+    await takeInput.setValue("10.10");
+    await panel.findAll(".lab-position-edit").find((btn) => btn.text() === "保存")!.trigger("click");
+    await nextTick();
+    expect(wrapper.find(".lab-main .lab-open-position").exists()).toBe(true);
+    expect(wrapper.get(".lab-open-position").find("tbody tr").findAll("td")[6].text()).toBe("10.10");
+
+    fetchKlineWithSource.mockResolvedValue(
+      klineFixture([
+        { time: "12/17 10:00", price: "10.00", high: "10.05", low: "9.98" },
+        { time: "12/17 10:05", price: "10.12", high: "10.20", low: "10.09" },
+      ]),
+    );
+    await wrapper.get(".lab-live-refresh").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".lab-open-position").exists()).toBe(false);
+    expect(wrapper.get(".lab-trades").text()).toContain("10.10");
   });
 
   it("实时模式切换K线周期后，按新周期重新读取最新K线", async () => {

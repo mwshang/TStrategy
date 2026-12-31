@@ -853,7 +853,27 @@ button.lab-tune:disabled {
   cursor: default;
   opacity: 0.7;
 }
-.lab-position-close {
+.lab-exit-price {
+  width: 72px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid #d6e0ed;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #3c4d61;
+}
+.lab-exit-price:focus {
+  outline: none;
+  border-color: #3268cf;
+}
+.lab-position-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.lab-position-close,
+.lab-position-edit {
   border: 1px solid #d5dde8;
   border-radius: 6px;
   background: #fff;
@@ -863,7 +883,8 @@ button.lab-tune:disabled {
   cursor: pointer;
   white-space: nowrap;
 }
-.lab-position-close:hover {
+.lab-position-close:hover,
+.lab-position-edit:hover {
   border-color: #3268cf;
   background: #f3f7ff;
 }

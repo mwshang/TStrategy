@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import Decimal from "decimal.js";
-import { averageLine, cyclePairKey, demoPoints, formatTradeTime, positionExitPrice, positionProfitPrice, removePairedCycles, runAutoT, splitBatchQuantities, timeWindowLabel, parseTimeWindows, encodeTimeWindows, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
+import { averageLine, cyclePairKey, demoPoints, formatTradeTime, positionExitPrice, positionProfitPrice, removePairedCycles, runAutoT, splitBatchQuantities, timeWindowLabel, parseTimeWindows, encodeTimeWindows, setOpenExitPrices, type AutoTConfig, type AutoTRules, type PricePoint } from "./autoT";
 import { calculateRoundTrip, type FeeProfile } from "../core/calculator";
 
 const fees: FeeProfile = {
@@ -415,6 +415,126 @@ describe("开平仓时间与持仓目标价", () => {
     expect(formatTradeTime("2026/12/14 10:45", [])).toBe("2026/12/14 10:45");
   });
 
+  it("持仓改过的止盈价按绝对价格平仓，不再套用规则浮度", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10.00" },
+      { time: "T1", price: "9.80", high: "9.85", low: "9.75" },
+      { time: "T2", price: "9.86", high: "9.92", low: "9.82" },
+    ];
+    const opened = runAutoT(
+      cfg({ direction: "forward", movePercent: "50", forceCloseAtEnd: false }),
+      bars.slice(0, 2),
+    );
+    expect(opened.openPosition).not.toBeNull();
+    const patched = setOpenExitPrices(opened, opened.openPosition!.cycle, { takeProfitPrice: "9.90" });
+    expect(patched?.openPosition?.customTakeProfitPrice).toBe("9.90");
+    const closed = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "50",
+        forceCloseAtEnd: false,
+        resume: { ...patched!.checkpoint, startIndex: 2 },
+      }),
+      bars,
+    );
+    expect(closed.cycles).toHaveLength(1);
+    expect(closed.cycles[0].closePrice).toBe("9.90");
+  });
+
+  it("平仓规则组下，改过的止盈价按绝对价格平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10.00" },
+      { time: "T1", price: "9.80", high: "9.85", low: "9.75" },
+      { time: "T2", price: "9.86", high: "9.92", low: "9.82" },
+    ];
+    const rules = {
+      direction: "forward" as const,
+      movePercent: "50",
+      forceCloseAtEnd: false,
+      exitComposite: true,
+      exitGroups: [
+        {
+          logic: "or" as const,
+          rules: [
+            { kind: "move" as const, threshold: "50" },
+            { kind: "stop" as const, threshold: "50", cooldownBars: 2 },
+          ],
+        },
+      ],
+    };
+    const opened = runAutoT(cfg(rules), bars.slice(0, 2));
+    expect(opened.openPosition).not.toBeNull();
+    const patched = setOpenExitPrices(opened, opened.openPosition!.cycle, { takeProfitPrice: "9.90" });
+    const closed = runAutoT(
+      cfg({ ...rules, resume: { ...patched!.checkpoint, startIndex: 2 } }),
+      bars,
+    );
+    expect(closed.cycles).toHaveLength(1);
+    expect(closed.cycles[0].closePrice).toBe("9.90");
+  });
+
+  it("改过的止损价仍遵守冷却，冷却结束后按绝对价格平仓", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10.00" },
+      { time: "T1", price: "9.80", high: "9.85", low: "9.75" },
+      { time: "T2", price: "9.78", high: "9.82", low: "9.74" },
+      { time: "T3", price: "9.76", high: "9.80", low: "9.72" },
+    ];
+    const rules = {
+      direction: "forward" as const,
+      movePercent: "50",
+      forceCloseAtEnd: false,
+      exitComposite: true,
+      exitGroups: [
+        {
+          logic: "or" as const,
+          rules: [
+            { kind: "move" as const, threshold: "50" },
+            { kind: "stop" as const, threshold: "50", cooldownBars: 2 },
+          ],
+        },
+      ],
+    };
+    const opened = runAutoT(cfg(rules), bars.slice(0, 2));
+    const patched = setOpenExitPrices(opened, opened.openPosition!.cycle, { stopPrice: "9.76" });
+    const cooling = runAutoT(
+      cfg({ ...rules, resume: { ...patched!.checkpoint, startIndex: 2 } }),
+      bars.slice(0, 3),
+    );
+    expect(cooling.openPosition).not.toBeNull();
+    expect(cooling.cycles).toHaveLength(0);
+    const closed = runAutoT(
+      cfg({ ...rules, resume: { ...cooling.checkpoint, startIndex: 3 } }),
+      bars,
+    );
+    expect(closed.cycles).toHaveLength(1);
+    expect(closed.cycles[0].closePrice).toBe("9.76");
+  });
+
+  it("合批加仓后清掉改过的止盈价，改回按新成本计算", () => {
+    const bars: PricePoint[] = [
+      { time: "T0", price: "10.00" },
+      { time: "T1", price: "9.80", high: "9.82", low: "9.78" },
+      { time: "T2", price: "9.70", high: "9.72", low: "9.68" },
+    ];
+    const rules = {
+      direction: "forward" as const,
+      quantity: "200",
+      movePercent: "50",
+      forceCloseAtEnd: false,
+      batchOpen: { count: 2, stepPercent: "1" },
+    };
+    const opened = runAutoT(cfg(rules), bars.slice(0, 2));
+    expect(opened.openPosition?.quantity).toBe("100");
+    const patched = setOpenExitPrices(opened, opened.openPosition!.cycle, { takeProfitPrice: "9.90" });
+    const merged = runAutoT(
+      cfg({ ...rules, resume: { ...patched!.checkpoint, startIndex: 2 } }),
+      bars,
+    );
+    expect(merged.openPosition?.quantity).toBe("200");
+    expect(merged.openPosition?.customTakeProfitPrice).toBeUndefined();
+  });
+
   it("止盈价和止损价按正T、反T方向取整", () => {
     expect(positionExitPrice("9.80", "1.5", "forward", "stock")).toBe("9.95");
     expect(positionExitPrice("9.80", "1", "forward", "stock", true)).toBe("9.70");
@@ -465,11 +585,39 @@ describe("开仓时间段规则", () => {
 
   it("时间格式与先后顺序会被校验", () => {
     expect(() =>
-      runAutoT(cfg({ rules: timed("9:38", "15:00") }), bars),
+      runAutoT(cfg({ rules: timed("9:8", "15:00") }), bars),
     ).toThrow(/HH:MM/);
     expect(() =>
       runAutoT(cfg({ rules: timed("15:00", "09:38") }), bars),
     ).toThrow(/不能晚于/);
+  });
+
+  it("开仓时间允许 9:48 这种一位小时，并按 09:48 判断窗口", () => {
+    const r = runAutoT(
+      cfg({
+        direction: "forward",
+        movePercent: "50",
+        rules: {
+          change: false,
+          changeThreshold: "0",
+          volume: false,
+          volumeMultiple: "0",
+          deviation: false,
+          groups: [
+            {
+              logic: "and",
+              rules: [
+                { kind: "change", threshold: "1.7" },
+                { kind: "time", windows: "09:38~9:48;13:04~13:20" },
+              ],
+            },
+          ],
+        },
+      }),
+      bars,
+    );
+    expect(r.cycles.length).toBeGreaterThan(0);
+    expect(r.diagnostics[1].detail).toContain("时间09:38–09:48,13:04–13:20✓");
   });
 });
 
@@ -1159,7 +1307,10 @@ describe("多开仓/平仓时间段与盈利回落平仓", () => {
       { from: "13:30", to: "14:00" },
     ]);
     expect(encodeTimeWindows(rows)).toBe("09:38~-;13:30~14:00");
+    expect(encodeTimeWindows([{ from: "9:48", to: "9:48" }])).toBe("09:48~09:48");
+    expect(parseTimeWindows("09:38~9:48")).toEqual([{ from: "09:38", to: "09:48" }]);
     expect(timeWindowLabel(rows[0])).toBe("09:38–15:00");
+    expect(timeWindowLabel({ from: "9:48", to: "9:48" })).toBe("09:48–09:48");
     expect(timeWindowLabel({ from: "13:30", to: "" })).toBe("13:30–15:00");
   });
 

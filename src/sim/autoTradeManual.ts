@@ -18,6 +18,8 @@ export interface ManualTrade {
   openPrice: string;
   quantity: string;
   note: string;
+  customStopPrice?: string;
+  customTakeProfitPrice?: string;
   closeTime?: string;
   closePrice?: string;
   closeReason?: string;
@@ -48,6 +50,12 @@ export function loadManualTrades(): ManualTrade[] {
           openPrice: String(row.openPrice ?? "0"),
           quantity: String(row.quantity ?? "100"),
           note: String(row.note ?? ""),
+          ...(typeof row.customStopPrice === "string" && row.customStopPrice
+            ? { customStopPrice: row.customStopPrice }
+            : {}),
+          ...(typeof row.customTakeProfitPrice === "string" && row.customTakeProfitPrice
+            ? { customTakeProfitPrice: row.customTakeProfitPrice }
+            : {}),
           ...(row.closeTime ? { closeTime: String(row.closeTime) } : {}),
           ...(row.closePrice ? { closePrice: String(row.closePrice) } : {}),
           ...(row.closeReason ? { closeReason: String(row.closeReason) } : {}),

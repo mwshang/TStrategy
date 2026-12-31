@@ -62,6 +62,8 @@ import {
   positionExitPrice,
   positionProfitPrice,
   closeOpenLegAtPrice,
+  setOpenExitPrices,
+  customExitTouched,
   dropLastOpenBatch,
   parseTimeWindows,
   encodeTimeWindows,
@@ -157,6 +159,10 @@ const tuneResult = ref<TuneResult | null>(null);
 const liveStartedIds = ref<string[]>([]);
 const status = ref("选择证券与参数后运行回测");
 const error = ref("");
+const exitPriceError = ref("");
+const editingExitKey = ref("");
+const exitStopDraft = ref("");
+const exitTakeDraft = ref("");
 const result = ref<AutoTResult | null>(null);
 /** K-lines kept after a backtest for the forward/backward bar-stepping view. */
 const backtestPoints = ref<PricePoint[]>([]);
@@ -1411,8 +1417,8 @@ async function notifyLiveOpenByEmail(pos: NonNullable<AutoTResult["openPosition"
   if (mode.value !== "live" || !running.value || !emailConfig.enabled) return;
   if (sentOpenEmailKeys.has(key)) return;
   sentOpenEmailKeys.add(key);
-  const take = nearestExitPrice(pos.openPrice, pos.type, "move");
-  const stop = nearestExitPrice(pos.openPrice, pos.type, "stop");
+  const take = pos.customTakeProfitPrice || nearestExitPrice(pos.openPrice, pos.type, "move");
+  const stop = pos.customStopPrice || nearestExitPrice(pos.openPrice, pos.type, "stop");
   const { subject, body } = formatOpenTradeEmail({
     securityId: settings.securityId,
     securityName: selected.value?.name || settings.securityId,
@@ -2900,14 +2906,37 @@ function mergeLiveRun(previous: AutoTResult | null, next: AutoTResult, startInde
   };
 }
 
+function liveOpenPositions(result: AutoTResult | null) {
+  if (!result) return [];
+  return result.openPositions?.length
+    ? result.openPositions
+    : result.openPosition
+      ? [result.openPosition]
+      : [];
+}
+
+/** 实盘重算最后一根K线时，把持仓上改过的止盈价、止损价带回去。 */
+function carryCustomExitPrices(previous: AutoTResult | null, next: AutoTResult): AutoTResult {
+  let result = next;
+  for (const pos of liveOpenPositions(previous)) {
+    if (!pos.customStopPrice && !pos.customTakeProfitPrice) continue;
+    const patched = setOpenExitPrices(result, pos.cycle, {
+      ...(pos.customStopPrice ? { stopPrice: pos.customStopPrice } : {}),
+      ...(pos.customTakeProfitPrice ? { takeProfitPrice: pos.customTakeProfitPrice } : {}),
+    });
+    if (patched) result = patched;
+  }
+  return result;
+}
+
+function adoptLiveResult(next: AutoTResult | null) {
+  liveResult.value = next ? carryCustomExitPrices(liveResult.value, next) : null;
+}
+
 function refreshLockedMark() {
   const current = liveResult.value;
   const last = livePoints.value[livePoints.value.length - 1];
-  const positions = current?.openPositions?.length
-    ? current.openPositions
-    : current?.openPosition
-      ? [current.openPosition]
-      : [];
+  const positions = liveOpenPositions(current);
   if (!current || !positions.length || !last || !config.value) return;
   const mark = new Decimal(last.price);
   let floating = new Decimal(0);
@@ -2937,6 +2966,7 @@ function refreshLockedMark() {
       cumulativeWithFloating: realized.plus(floating).toFixed(2),
     },
   };
+  closeTouchedCustomExits();
 }
 
 function rebuildLiveLedger() {
@@ -2954,10 +2984,11 @@ function rebuildLiveLedger() {
     if (index === points.length - 1) beforeLast = state;
     state = run.checkpoint;
   }
-  liveResult.value = shownResult;
+  adoptLiveResult(shownResult);
   liveLedgerLength = points.length;
   liveLastCommitted = shownResult ? barCommitted(shownResult, points.length - 1) : false;
   liveBeforeLast = beforeLast;
+  closeTouchedCustomExits();
 }
 
 /** 实盘账本缺失时只判断最新K线。已经走过的K线只用来恢复指标，不能按当前规则补开历史仓。 */
@@ -2980,10 +3011,11 @@ function recoverLiveLastBar() {
     liveRunConfig(points, priorRun.checkpoint, points.length - 1),
     points,
   );
-  liveResult.value = mergeLiveRun(priorRun, resumed, points.length - 1);
+  adoptLiveResult(mergeLiveRun(priorRun, resumed, points.length - 1));
   liveLedgerLength = points.length;
   liveLastCommitted = barCommitted(resumed, points.length - 1);
   liveBeforeLast = priorRun.checkpoint;
+  closeTouchedCustomExits();
 }
 
 function recomputeLiveResult() {
@@ -3010,9 +3042,10 @@ function recomputeLiveResult() {
         if (index === n - 1) liveBeforeLast = state;
         state = resumed.checkpoint;
       }
-      liveResult.value = shownResult;
+      adoptLiveResult(shownResult);
       liveLedgerLength = n;
       liveLastCommitted = barCommitted(shownResult, n - 1);
+      closeTouchedCustomExits();
       return;
     }
     if (liveLastCommitted) {
@@ -3026,8 +3059,9 @@ function recomputeLiveResult() {
     }
     const start = liveBeforeLast ? n - 1 : 0;
     const resumed = runAutoT(liveRunConfig(points, liveBeforeLast, start), points);
-    liveResult.value = mergeLiveRun(liveResult.value, resumed, start);
+    adoptLiveResult(mergeLiveRun(liveResult.value, resumed, start));
     liveLastCommitted = barCommitted(resumed, n - 1);
+    closeTouchedCustomExits();
   } catch (e) {
     // 输入尚未完成时保留原账本，避免下一次重算把已经走过的K线重放成开仓。
     error.value = e instanceof Error ? e.message : String(e);
@@ -3716,8 +3750,12 @@ const openPositionRows = computed((): OpenPositionRow[] => {
       floating: posPending ? "0.00" : pos.floating,
       openReason: pos.openReason,
       reason: posPending ? "等待券商成交" : pos.reason,
-      stopPrice: nearestExitPrice(pos.avgOpenPrice || pos.openPrice, pos.type, "stop", pos.quantity),
-      takeProfitPrice: nearestExitPrice(pos.avgOpenPrice || pos.openPrice, pos.type, "move", pos.quantity),
+      stopPrice:
+        pos.customStopPrice ||
+        nearestExitPrice(pos.avgOpenPrice || pos.openPrice, pos.type, "stop", pos.quantity),
+      takeProfitPrice:
+        pos.customTakeProfitPrice ||
+        nearestExitPrice(pos.avgOpenPrice || pos.openPrice, pos.type, "move", pos.quantity),
     });
   }
   const asset = selected.value?.asset ?? "stock";
@@ -3760,8 +3798,9 @@ const openPositionRows = computed((): OpenPositionRow[] => {
           : "0.00",
       openReason: "手动开仓",
       reason: isPending ? "等待券商成交" : "等待手动平仓",
-      stopPrice: nearestExitPrice(trade.openPrice, trade.direction, "stop"),
-      takeProfitPrice: nearestExitPrice(trade.openPrice, trade.direction, "move"),
+      stopPrice: trade.customStopPrice || nearestExitPrice(trade.openPrice, trade.direction, "stop"),
+      takeProfitPrice:
+        trade.customTakeProfitPrice || nearestExitPrice(trade.openPrice, trade.direction, "move"),
     });
   }
   return rows;
@@ -3909,6 +3948,152 @@ async function closeOpenRow(row: OpenPositionRow) {
     result.value = next;
   }
   status.value = `平仓 @ ${price}，净利 ${fmt(next.cycles[next.cycles.length - 1]?.net)} 元 · 已写入配对明细`;
+}
+
+function normalizeExitPrice(raw: string): string | null {
+  const text = raw.trim();
+  if (!text || text === "—") return null;
+  const value = Number(text);
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const digits = selected.value?.asset === "etf" ? 3 : 2;
+  return value.toFixed(digits);
+}
+
+function exitPriceSideOk(
+  openPrice: string,
+  type: "forward" | "reverse",
+  kind: "stop" | "take",
+  price: string,
+) {
+  const open = Number(openPrice);
+  const next = Number(price);
+  if (kind === "stop") return type === "forward" ? next < open : next > open;
+  return type === "forward" ? next > open : next < open;
+}
+
+function patchCheckpointExitPrices(
+  checkpoint: AutoTCheckpoint | null,
+  cycle: number,
+  prices: { stopPrice?: string | null; takeProfitPrice?: string | null },
+) {
+  if (!checkpoint) return checkpoint;
+  const patchLeg = (leg: NonNullable<AutoTCheckpoint["open"]>) => {
+    if (leg.cycle !== cycle) return leg;
+    const next = { ...leg };
+    if (prices.stopPrice === null) delete next.customStopPrice;
+    else if (prices.stopPrice) next.customStopPrice = prices.stopPrice;
+    if (prices.takeProfitPrice === null) delete next.customTakeProfitPrice;
+    else if (prices.takeProfitPrice) next.customTakeProfitPrice = prices.takeProfitPrice;
+    return next;
+  };
+  const opens = (checkpoint.opens?.length ? checkpoint.opens : checkpoint.open ? [checkpoint.open] : [])
+    .filter((item): item is NonNullable<typeof item> => !!item)
+    .map(patchLeg);
+  return { ...checkpoint, open: opens[0] ?? null, opens };
+}
+
+function closeEditedExitIfHit(cycle: number) {
+  if (mode.value !== "live" || !config.value || !liveResult.value) return;
+  const pos = liveOpenPositions(liveResult.value).find((item) => item.cycle === cycle);
+  if (!pos) return;
+  if (cmsConfig.enabled && cmsConfig.autoTrade && !isBrokerFilledRow(pos)) return;
+  const bar = livePoints.value[livePoints.value.length - 1];
+  const leg = (liveResult.value.checkpoint.opens ?? (liveResult.value.checkpoint.open ? [liveResult.value.checkpoint.open] : []))
+    .find((item) => item?.cycle === cycle);
+  if (!bar || !leg) return;
+  const held = livePoints.value.length - 1 - leg.index;
+  const stopRule = exitGroupRows.value
+    .flatMap((group) => (group.enabled === false ? [] : group.rules))
+    .find((rule) => rule.kind === "stop");
+  const cooldown = stopRule?.cooldownBars ?? 2;
+  const stopHit =
+    !!leg.customStopPrice &&
+    held >= cooldown &&
+    customExitTouched(leg.type, "stop", leg.customStopPrice, bar.price, bar.high, bar.low);
+  const takeHit =
+    !!leg.customTakeProfitPrice &&
+    customExitTouched(leg.type, "take", leg.customTakeProfitPrice, bar.price, bar.high, bar.low);
+  if (!stopHit && !takeHit) return;
+  const price = stopHit ? leg.customStopPrice! : leg.customTakeProfitPrice!;
+  const reason = stopHit ? "达到逆向止损" : "达到涨跌幅度";
+  const next = closeOpenLegAtPrice(liveResult.value, config.value, price, manualNowText(), reason, cycle);
+  if (!next) return;
+  liveResult.value = next;
+  liveLastCommitted = true;
+  persistLiveSession();
+  status.value = `平仓 @ ${price}，净利 ${fmt(next.cycles[next.cycles.length - 1]?.net)} 元 · 已写入配对明细`;
+}
+
+function closeTouchedCustomExits() {
+  if (mode.value !== "live" || !liveResult.value) return;
+  for (const pos of [...liveOpenPositions(liveResult.value)]) {
+    if (!pos.customStopPrice && !pos.customTakeProfitPrice) continue;
+    closeEditedExitIfHit(pos.cycle);
+  }
+}
+
+function beginExitEdit(row: OpenPositionRow) {
+  editingExitKey.value = row.key;
+  exitStopDraft.value = row.stopPrice === "—" ? "" : row.stopPrice;
+  exitTakeDraft.value = row.takeProfitPrice === "—" ? "" : row.takeProfitPrice;
+  exitPriceError.value = "";
+}
+
+function cancelExitEdit() {
+  editingExitKey.value = "";
+  exitPriceError.value = "";
+}
+
+function readExitDraft(raw: string): string | null | undefined {
+  const cleared = !raw.trim() || raw.trim() === "—";
+  if (cleared) return null;
+  return normalizeExitPrice(raw) ?? undefined;
+}
+
+function saveExitEdit(row: OpenPositionRow) {
+  error.value = "";
+  exitPriceError.value = "";
+  const stopPrice = readExitDraft(exitStopDraft.value);
+  const takeProfitPrice = readExitDraft(exitTakeDraft.value);
+  if (stopPrice === undefined || takeProfitPrice === undefined) {
+    exitPriceError.value = "止盈价和止损价须为大于 0 的数字";
+    return;
+  }
+  if (stopPrice && !exitPriceSideOk(row.openPrice, row.type, "stop", stopPrice)) {
+    exitPriceError.value = row.type === "forward" ? "正T止损价须低于开仓价" : "反T止损价须高于开仓价";
+    return;
+  }
+  if (takeProfitPrice && !exitPriceSideOk(row.openPrice, row.type, "take", takeProfitPrice)) {
+    exitPriceError.value = row.type === "forward" ? "正T止盈价须高于开仓价" : "反T止盈价须低于开仓价";
+    return;
+  }
+  const prices = { stopPrice, takeProfitPrice };
+  if (row.manual && row.manualId) {
+    manualTrades.value = manualTrades.value.map((trade) => {
+      if (trade.id !== row.manualId) return trade;
+      const next = { ...trade };
+      if (stopPrice) next.customStopPrice = stopPrice;
+      else delete next.customStopPrice;
+      if (takeProfitPrice) next.customTakeProfitPrice = takeProfitPrice;
+      else delete next.customTakeProfitPrice;
+      return next;
+    });
+    editingExitKey.value = "";
+    return;
+  }
+  const current = mode.value === "live" ? liveResult.value : result.value;
+  if (!current) return;
+  const next = setOpenExitPrices(current, Number(row.cycle), prices);
+  if (!next) return;
+  if (mode.value === "live") {
+    liveResult.value = next;
+    liveBeforeLast = patchCheckpointExitPrices(liveBeforeLast, Number(row.cycle), prices);
+    persistLiveSession();
+    closeEditedExitIfHit(Number(row.cycle));
+  } else {
+    result.value = next;
+  }
+  editingExitKey.value = "";
 }
 
 /** Plain-language meaning of every rule kind, shown by the 规则明细 button. */
@@ -5372,6 +5557,7 @@ const stepChart = computed(() => {
 
         <div v-if="openPositionRows.length" class="lab-panel lab-open-position">
           <div class="section-heading"><h3>持仓</h3></div>
+          <p v-if="exitPriceError" class="lab-error">{{ exitPriceError }}</p>
           <div class="lab-table-scroll">
             <table>
               <thead>
@@ -5404,8 +5590,26 @@ const stepChart = computed(() => {
                   <td class="mono">{{ fmt(row.quantity, 0) }}</td>
                   <td>{{ tradeTimeText(row.openTime) }}</td>
                   <td class="mono">{{ row.openPrice }}</td>
-                  <td class="mono">{{ row.stopPrice }}</td>
-                  <td class="mono">{{ row.takeProfitPrice }}</td>
+                  <td class="mono">
+                    <input
+                      v-if="editingExitKey === row.key"
+                      v-model="exitStopDraft"
+                      class="lab-exit-price"
+                      inputmode="decimal"
+                      title="止损价。清空后恢复按平仓规则计算。"
+                    />
+                    <template v-else>{{ row.stopPrice }}</template>
+                  </td>
+                  <td class="mono">
+                    <input
+                      v-if="editingExitKey === row.key"
+                      v-model="exitTakeDraft"
+                      class="lab-exit-price"
+                      inputmode="decimal"
+                      title="止盈价。清空后恢复按平仓规则计算。"
+                    />
+                    <template v-else>{{ row.takeProfitPrice }}</template>
+                  </td>
                   <td>{{ tradeTimeText(row.lastTime) }}</td>
                   <td class="mono">{{ row.lastPrice }}</td>
                   <td>{{ row.calendarDays }}</td>
@@ -5413,26 +5617,37 @@ const stepChart = computed(() => {
                   <td>{{ row.openReason }}</td>
                   <td>{{ row.reason }}</td>
                   <td>
-                    <button
-                      v-if="isBrokerPendingRow(row)"
-                      type="button"
-                      class="lab-position-close"
-                      style="border-color: #d97706; color: #b45309; background: #fff7ed;"
-                      :disabled="cmsBusy"
-                      @click="cancelPendingBrokerRow(row)"
-                    >
-                      撤单
-                    </button>
-                    <button v-else type="button" class="lab-position-close" @click="closeOpenRow(row)">
-                      平仓
-                    </button>
+                    <div class="lab-position-actions">
+                      <template v-if="editingExitKey === row.key">
+                        <button type="button" class="lab-position-edit" @click="saveExitEdit(row)">保存</button>
+                        <button type="button" class="lab-position-edit" @click="cancelExitEdit">取消</button>
+                      </template>
+                      <template v-else>
+                        <button type="button" class="lab-position-edit" @click="beginExitEdit(row)">
+                          编辑
+                        </button>
+                        <button
+                          v-if="isBrokerPendingRow(row)"
+                          type="button"
+                          class="lab-position-close"
+                          style="border-color: #d97706; color: #b45309; background: #fff7ed;"
+                          :disabled="cmsBusy"
+                          @click="cancelPendingBrokerRow(row)"
+                        >
+                          撤单
+                        </button>
+                        <button v-else type="button" class="lab-position-close" @click="closeOpenRow(row)">
+                          平仓
+                        </button>
+                      </template>
+                    </div>
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
           <p class="lab-note">
-            持仓中尚未平仓的记录不在「配对明细」里，浮动盈亏计入上方做T累计收益（含浮动）。止损价、止盈价按当前证券和当前周期的平仓规则计算。任意行可点「平仓」按现价了结；平仓原因为「手动平仓」并写入配对明细。
+            持仓中尚未平仓的记录不在「配对明细」里，浮动盈亏计入上方做T累计收益（含浮动）。止损价、止盈价默认按当前证券和当前周期的平仓规则计算，显示在原来的位置。点「编辑」后可调整这一笔的止损价和止盈价，清空后恢复规则价。任意行可点「平仓」按现价了结；平仓原因为「手动平仓」并写入配对明细。
           </p>
         </div>
 
